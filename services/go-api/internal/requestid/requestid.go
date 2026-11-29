@@ -14,10 +14,16 @@ import (
 	"net/http"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Header is the response header that carries the request ID.
 const Header = "X-Request-ID"
+
+// SpanAttribute is the span attribute that holds the request ID, so a trace can be found
+// from the request_id of an error body (ADR-011).
+const SpanAttribute = "request_id"
 
 type ctxKey struct{}
 
@@ -41,8 +47,9 @@ func FromContext(ctx context.Context) string {
 }
 
 // Middleware creates a new request ID for every request and replaces any incoming
-// X-Request-ID with it. The ID goes into the request context, the request header and the
-// response header.
+// X-Request-ID with it. The ID goes into the request context, the request header, the
+// response header and the current span. The tracing middleware runs outside this one, so
+// the current span is the server span of the request.
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := New()
@@ -50,6 +57,7 @@ func Middleware(next http.Handler) http.Handler {
 		// copies incoming headers to the gateway, must never see the client's value.
 		r.Header.Set(Header, id)
 		w.Header().Set(Header, id)
+		trace.SpanFromContext(r.Context()).SetAttributes(attribute.String(SpanAttribute, id))
 		next.ServeHTTP(w, r.WithContext(NewContext(r.Context(), id)))
 	})
 }

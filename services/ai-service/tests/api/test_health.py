@@ -3,6 +3,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import yaml
 from fastapi import FastAPI
@@ -16,6 +17,8 @@ from ai_service.api.health import (
     ReadinessChecks,
     ReadyChecks,
     checks_from_settings,
+    gateway_ready_url,
+    http_check,
     tcp_check,
 )
 from ai_service.api.settings import Settings
@@ -162,9 +165,54 @@ async def test_stalled_required_check_times_out_as_not_ready(make_client: Client
     assert body["checks"]["postgres"] == "fail"
 
 
-def test_checks_from_settings_adds_redis_only_when_configured() -> None:
-    assert checks_from_settings(Settings(redis_host=None)).redis is None
-    assert checks_from_settings(Settings(redis_host="redis")).redis is not None
+async def test_checks_from_settings_adds_redis_only_when_configured() -> None:
+    async with httpx.AsyncClient() as http_client:
+        assert checks_from_settings(Settings(redis_host=None), http_client).redis is None
+        assert checks_from_settings(Settings(redis_host="redis"), http_client).redis is not None
+
+
+def gateway_transport(status: int, seen: list[httpx.Request]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(status, json={})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.parametrize(
+    ("host", "url"),
+    [
+        ("gateway", "http://gateway:8081/internal/health/ready"),
+        ("::1", "http://[::1]:8081/internal/health/ready"),
+    ],
+)
+def test_gateway_ready_url_brackets_ipv6(host: str, url: str) -> None:
+    assert gateway_ready_url(Settings(gateway_host=host, gateway_port=8081)) == url
+
+
+async def test_gateway_check_calls_gateway_readiness() -> None:
+    seen: list[httpx.Request] = []
+    settings = Settings(gateway_host="gw", gateway_port=9081)
+    async with httpx.AsyncClient(transport=gateway_transport(200, seen)) as http_client:
+        assert await checks_from_settings(settings, http_client).gateway() is True
+    assert [str(r.url) for r in seen] == ["http://gw:9081/internal/health/ready"]
+
+
+@pytest.mark.parametrize("status", [503, 404, 500])
+async def test_http_check_fails_on_non_200(status: int) -> None:
+    async with httpx.AsyncClient(transport=gateway_transport(status, [])) as http_client:
+        assert await http_check(http_client, "http://gw/ready")() is False
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ConnectError("refused"), httpx.ReadTimeout("slow")], ids=["connect", "timeout"]
+)
+async def test_http_check_fails_on_transport_error(error: httpx.HTTPError) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        assert await http_check(http_client, "http://gw/ready")() is False
 
 
 def test_not_ready_checks_require_a_failed_required_check() -> None:

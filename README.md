@@ -55,7 +55,7 @@ make check-compat-test  # tests of the breaking-change script
 | Workflow       | When                       | What                                                    |
 |----------------|----------------------------|---------------------------------------------------------|
 | `ci.yaml`      | PR, push to `main`         | lint, tests, generated code, drift, contract-compat     |
-| `smoke.yml`    | PR, push to `main`         | Compose stack smoke test                                |
+| `smoke.yml`    | PR, push to `main`         | Compose stack smoke test, then `make e2e` (Playwright)  |
 | `release.yaml` | push to `main`, `v*` tags  | build images, Trivy, push to GHCR                       |
 
 - Required checks on `main` (strict, branch must be up to date): every `ci.yaml` job and
@@ -92,7 +92,57 @@ make smoke                    # scripts/smoke-test.sh
 - `docker compose down` keeps the data. `docker compose down -v` is **destructive**: it
   deletes the database volume. Roles and their passwords are created only on the first
   start of an empty volume.
-- The `events` and `observability` profiles are reserved for later stages.
+- The `events` profile is reserved for Stage 7.
+
+### E2E tests
+
+Playwright lives in `web/` (tests in `web/e2e`). It runs against the running stack:
+
+```sh
+make e2e   # npm ci + playwright test; E2E_BASE_URL overrides http://127.0.0.1:8090
+```
+
+So far there is one API test (go-api `/health/live`) and no browser; Stage 9 adds
+browser tests for the widget.
+
+### Observability (ADR-011)
+
+```sh
+make up-obs        # stack + otel-collector, tempo, grafana, with trace export on
+make trace-check   # one traced request: ai-service -> gateway, found in Tempo
+```
+
+Grafana: `http://127.0.0.1:3000` (`GRAFANA_HOST_PORT`), anonymous read-only; open
+Explore → Tempo and search a trace ID. Tempo and the Collector have no host ports, and
+traces are lost when Tempo stops.
+
+`make up-obs` runs
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile observability up --build -d`.
+A profile cannot set the apps' environment, so `docker compose --profile observability up`
+alone starts an empty Tempo. To use plain `docker compose up --build` instead, put both
+lines in `.env`:
+
+```sh
+COMPOSE_PROFILES=observability
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+```
+
+Tracing modes (standard OpenTelemetry variables, same in Go and Python):
+
+| Setting                                  | Effect                                                     |
+|------------------------------------------|------------------------------------------------------------|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` empty      | nothing recorded or exported; trace IDs still in logs and `traceparent` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` set        | spans recorded and exported over OTLP/HTTP                 |
+| `OTEL_SDK_DISABLED=true`                 | tracing off, even with an endpoint; `traceparent` passes through |
+
+- Each service logs `trace export on`, `trace export off` or `tracing disabled` at start.
+  The endpoint is never logged, and export errors have URLs replaced by `[redacted-url]`:
+  an endpoint can carry credentials in its path or query.
+- `traceparent` is W3C Trace Context only (no baggage). go-api is the public entry
+  point: it starts a new trace and links the client's one. ai-service and the gateway's
+  `:8081` join the caller's trace.
+- Health probes are traced only when the request carries `traceparent`; `/live` never.
+- Every span carries `request_id`; go-api log lines carry `trace_id`.
 
 ## License
 

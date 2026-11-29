@@ -1,14 +1,22 @@
 # Local stack for Stage 1 (spec §11). Usage: README.md, "Local stack".
 #
-# Reserved profiles (later tickets, not defined yet):
-#   events:        kafka, webhook-dispatcher, usage-consumer (ADR-010)
-#   observability: otel-collector, prometheus, grafana (ADR-011)
-# The base `docker compose up --build` must keep working without them.
+# Profiles (the base `docker compose up --build` must keep working without them):
+#   observability: otel-collector, tempo, grafana (ADR-011). Start it with `make up-obs`:
+#                  the apps export traces only when OTEL_EXPORTER_OTLP_ENDPOINT is set, and
+#                  a profile cannot set another service's environment. Prometheus is added
+#                  with the first /metrics endpoint.
+#   events:        kafka, webhook-dispatcher, usage-consumer (ADR-010), not defined yet.
 #
 # Published ports bind to 127.0.0.1 only: plain HTTP is allowed on localhost only
 # (spec §11.2).
 
 name: llm-gateway
+
+# Tracing settings for every app service (ADR-011). An empty endpoint means no export:
+# spans are not recorded, but trace IDs still reach logs and outgoing traceparent headers.
+x-otel-env: &otel-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
 
 services:
   postgres:
@@ -80,6 +88,8 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: gateway
       GATEWAY_INTERNAL_ADDR: :8081
       GATEWAY_POSTGRES_ADDR: postgres:5432
     # Ollama runs on the host (no Metal GPU in Docker on a Mac). Docker Desktop and
@@ -102,6 +112,8 @@ services:
     # No depends_on redis: Redis is optional (spec §9.3), so ai-service starts without it
     # and reports degraded: true until it is up.
     environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: ai-service
       AI_SERVICE_POSTGRES_HOST: postgres
       AI_SERVICE_GATEWAY_HOST: gateway
       AI_SERVICE_GATEWAY_PORT: "8081"
@@ -124,6 +136,8 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: go-api
       GO_API_HTTP_ADDR: :8090
       GO_API_LOG_LEVEL: ${GO_API_LOG_LEVEL:-info}
       GO_API_SHUTDOWN_TIMEOUT: ${GO_API_SHUTDOWN_TIMEOUT:-15s}
@@ -135,6 +149,50 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+
+  # --- observability profile (ADR-011) ---
+
+  # No published ports: only Grafana is reachable from the host (spec §11.1).
+  otel-collector:
+    image: otel/opentelemetry-collector:0.166.0
+    profiles: [observability]
+    command: [--config=/etc/otelcol/config.yaml]
+    volumes:
+      - ./infra/observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    depends_on:
+      - tempo
+
+  tempo:
+    image: grafana/tempo:3.1.1
+    profiles: [observability]
+    command: [-target=all, -config.file=/etc/tempo.yaml]
+    volumes:
+      - ./infra/observability/tempo.yaml:/etc/tempo.yaml:ro
+    # Traces are kept only while the container runs. Tempo runs as UID/GID 10001
+    # (since 2.5) and a tmpfs is mounted root-owned, so it is handed to that user.
+    tmpfs:
+      - /var/tempo:uid=10001,gid=10001
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    profiles: [observability]
+    depends_on:
+      - tempo
+    environment:
+      # Local, read-only access without an account: anonymous Viewer, and viewers may
+      # use Explore. No login form and no basic auth, so the built-in admin account
+      # cannot be used either; data sources come from provisioning.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_VIEWERS_CAN_EDIT: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - 127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000
 
 volumes:
   # `docker compose down` keeps it; `docker compose down -v` deletes all data.

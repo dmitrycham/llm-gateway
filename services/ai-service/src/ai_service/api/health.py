@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Literal, Self
 
+import httpx
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -90,8 +91,7 @@ class ReadinessChecks:
 def tcp_check(host: str, port: int) -> Check:
     """Pass when a TCP connection opens. The deadline comes from the caller (`_run`).
 
-    Placeholder until the PostgreSQL pool and the real GatewayClient exist; their tickets
-    replace it with `SELECT 1` and a gateway call.
+    Placeholder until the PostgreSQL pool exists; its ticket replaces it with `SELECT 1`.
     """
 
     async def check() -> bool:
@@ -107,7 +107,36 @@ def tcp_check(host: str, port: int) -> Check:
     return check
 
 
-def checks_from_settings(settings: Settings) -> ReadinessChecks:
+def http_check(client: httpx.AsyncClient, url: str) -> Check:
+    """Pass on a `200` from `url`; any other status or a transport error fails.
+
+    Used for the gateway's readiness probe: ai-service cannot serve without it. The call
+    carries `traceparent` and `X-Request-ID` (see `new_http_client`), so it joins the
+    caller's trace. The deadline comes from the caller (`_run`).
+    """
+
+    async def check() -> bool:
+        try:
+            response = await client.get(url)
+        except httpx.HTTPError:
+            return False
+        return response.status_code == HTTPStatus.OK
+
+    return check
+
+
+def gateway_ready_url(settings: Settings) -> str:
+    # Built from parts, so an IPv6 host gets its brackets (http://[::1]:8081/...).
+    url = httpx.URL(
+        scheme="http",
+        host=settings.gateway_host,
+        port=settings.gateway_port,
+        path="/internal/health/ready",
+    )
+    return str(url)
+
+
+def checks_from_settings(settings: Settings, http_client: httpx.AsyncClient) -> ReadinessChecks:
     redis = (
         tcp_check(settings.redis_host, settings.redis_port)
         if settings.redis_host is not None
@@ -115,7 +144,7 @@ def checks_from_settings(settings: Settings) -> ReadinessChecks:
     )
     return ReadinessChecks(
         postgres=tcp_check(settings.postgres_host, settings.postgres_port),
-        gateway=tcp_check(settings.gateway_host, settings.gateway_port),
+        gateway=http_check(http_client, gateway_ready_url(settings)),
         redis=redis,
     )
 

@@ -1,0 +1,15 @@
+{
+  "name": "llm-gateway-web",
+  "private": true,
+  "description": "Widget, admin UI and E2E tests (spec §12). Only the Playwright scaffold so far.",
+  "type": "module",
+  "scripts": {
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  },
+  "engines": {
+    "node": ">=26"
+  }
+}

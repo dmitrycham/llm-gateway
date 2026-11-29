@@ -1,0 +1,12 @@
+# Tempo as Grafana's trace data source (ADR-011). Grafana is the only way to read traces
+# from the host: Tempo has no published port (spec §11.1).
+apiVersion: 1
+
+datasources:
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    isDefault: true
+    editable: false
