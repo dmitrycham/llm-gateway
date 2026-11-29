@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/health"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/telemetry"
 )
 
 const (
@@ -58,6 +59,19 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
+	shutdownTracing, err := telemetry.Setup(ctx, getenv, "gateway", logger)
+	if err != nil {
+		return fmt.Errorf("telemetry: %w", err)
+	}
+	// Runs after the server has stopped, so the spans of the last requests are flushed.
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		defer cancel()
+		if err := shutdownTracing(flushCtx); err != nil {
+			logger.Warn("tracing shutdown", "error", err)
+		}
+	}()
+
 	ln, err := listen(ctx, addr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
@@ -66,7 +80,8 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 
 	var dialer net.Dialer
 	srv := &http.Server{
-		Handler:           health.Handler(health.TCPCheck(postgresAddr, dialer.DialContext), readinessTimeout),
+		Handler: health.Traced(
+			health.Handler(health.TCPCheck(postgresAddr, dialer.DialContext), readinessTimeout)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       120 * time.Second,

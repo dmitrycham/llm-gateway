@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM golang:1.27.4-alpine3.24 AS build
 WORKDIR /src
-# go.sum* matches nothing while the module has no dependencies.
-COPY go.mod go.sum* ./
+COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \

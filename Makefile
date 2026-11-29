@@ -13,7 +13,7 @@ AICLIENT   := $(GO_API)/internal/aiclient/aiclient.gen.go
 BASE       ?= origin/main
 
 .PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke \
-	generate check-generated check-drift check-compat check-compat-test
+	e2e up-obs trace-check generate check-generated check-drift check-compat check-compat-test
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -62,6 +62,18 @@ py-sync:
 
 smoke: ## Smoke-test the running Compose stack
 	scripts/smoke-test.sh
+
+e2e: ## Run the Playwright tests against the running Compose stack
+	cd web && npm ci --no-audit --no-fund && npx playwright test
+
+# A Compose profile cannot set the apps' environment, so the endpoint is set here; without
+# it the apps do not export and Tempo stays empty (ADR-011, README "Observability").
+up-obs: ## Start the stack with the observability profile and trace export on
+	OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
+		docker compose --profile observability up --build --detach
+
+trace-check: ## Check that one request is traced across ai-service and gateway (after up-obs)
+	scripts/trace-check.sh
 
 generate: ## Regenerate Go code from the OpenAPI contracts
 	cd $(GO_API) && go generate ./...

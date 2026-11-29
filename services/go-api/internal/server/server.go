@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
@@ -37,6 +39,21 @@ func NewRouter(logger *slog.Logger) *chi.Mux {
 	r.Use(requestid.Middleware, logging.AccessLog(logger), logging.Recoverer(logger))
 	r.Get("/health/live", health)
 	return r
+}
+
+// NewHandler returns the router wrapped in OpenTelemetry server spans.
+//
+// go-api is the public entry point, so an incoming traceparent is linked, not joined: a
+// client must not pick the trace ID or the sampling decision of our traces (the same
+// reason as for X-Request-ID, ADR-001). Health probes are not traced: Compose polls them
+// every few seconds, and those traces would bury the real ones.
+func NewHandler(logger *slog.Logger) http.Handler {
+	return otelhttp.NewHandler(NewRouter(logger), "go-api",
+		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }),
+		otelhttp.WithFilter(func(r *http.Request) bool {
+			return !strings.HasPrefix(r.URL.Path, "/health/")
+		}),
+	)
 }
 
 // health is the liveness probe (spec §7.1): it answers while the process can serve HTTP.

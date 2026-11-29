@@ -39,6 +39,9 @@ build/
 
 # --- Node ---
 node_modules/
+# Playwright output (web/)
+test-results/
+playwright-report/
 .next/
 .turbo/
 npm-debug.log*

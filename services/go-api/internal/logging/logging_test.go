@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 )
@@ -45,6 +47,39 @@ func mustAbort(t *testing.T, h http.Handler, r *http.Request) {
 		}
 	}()
 	h.ServeHTTP(httptest.NewRecorder(), r)
+}
+
+func TestHandlerAddsTraceID(t *testing.T) {
+	const traceHex = "4bf92f3577b34da6a3ce929d0e0e4736"
+	traceID, err := trace.TraceIDFromHex(traceHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Not sampled: the ID is logged even when the span is not recorded.
+	sc := trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: spanID})
+
+	var buf bytes.Buffer
+	logger := logging.New(&buf, slog.LevelInfo)
+	logger.InfoContext(trace.ContextWithSpanContext(context.Background(), sc), "with span")
+	logger.InfoContext(context.Background(), "without span")
+
+	lines := decodeLines(t, &buf)
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines, want 2", len(lines))
+	}
+	if got := lines[0][logging.TraceIDKey]; got != traceHex {
+		t.Errorf("trace_id = %v, want %q", got, traceHex)
+	}
+	if _, ok := lines[0][logging.RequestIDKey]; ok {
+		t.Errorf("request_id present without one in the context: %v", lines[0])
+	}
+	if _, ok := lines[1][logging.TraceIDKey]; ok {
+		t.Errorf("trace_id present without a span context: %v", lines[1])
+	}
 }
 
 func TestHandlerAddsRequestID(t *testing.T) {

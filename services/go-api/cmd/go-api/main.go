@@ -14,6 +14,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/telemetry"
 )
 
 // listenFunc opens the listener; tests pass one that needs no port.
@@ -43,6 +44,19 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	shutdownTracing, err := telemetry.Setup(ctx, getenv, "go-api", logger)
+	if err != nil {
+		return fmt.Errorf("telemetry: %w", err)
+	}
+	// Runs after the server has stopped, so the spans of the last requests are flushed.
+	defer func() {
+		flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
+		defer cancelFlush()
+		if err := shutdownTracing(flushCtx); err != nil {
+			logger.Warn("tracing shutdown", "error", err)
+		}
+	}()
 	// signal.Notify instead of signal.NotifyContext: the goroutine must tell a signal
 	// from a normal return of run, and it logs which signal arrived. Registered before
 	// the listener opens, so a signal can never hit the default handler while serving.
@@ -68,7 +82,7 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 	}
 	logger.Info("listening", "addr", ln.Addr().String())
 
-	if err := server.Run(ctx, server.New(server.NewRouter(logger), logger), ln, cfg.ShutdownTimeout); err != nil {
+	if err := server.Run(ctx, server.New(server.NewHandler(logger), logger), ln, cfg.ShutdownTimeout); err != nil {
 		return fmt.Errorf("server: %w", err)
 	}
 	logger.Info("stopped")

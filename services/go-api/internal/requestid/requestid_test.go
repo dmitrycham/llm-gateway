@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 )
@@ -67,4 +69,31 @@ func TestMiddleware(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMiddlewareSetsSpanAttribute(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	ctx, span := tp.Tracer("test").Start(t.Context(), "server")
+
+	var seen string
+	h := requestid.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		seen = requestid.FromContext(r.Context())
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "/", http.NoBody))
+	span.End()
+
+	ended := rec.Ended()
+	if len(ended) != 1 {
+		t.Fatalf("got %d spans, want 1", len(ended))
+	}
+	for _, kv := range ended[0].Attributes() {
+		if string(kv.Key) == requestid.SpanAttribute {
+			if got := kv.Value.AsString(); got != seen {
+				t.Errorf("%s = %q, want the request ID %q", requestid.SpanAttribute, got, seen)
+			}
+			return
+		}
+	}
+	t.Errorf("span has no %s attribute: %v", requestid.SpanAttribute, ended[0].Attributes())
 }

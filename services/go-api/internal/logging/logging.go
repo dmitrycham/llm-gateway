@@ -10,26 +10,34 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5/middleware"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 )
 
-// RequestIDKey is the log attribute that holds the request ID.
-const RequestIDKey = "request_id"
+// Log attributes that the handler adds from the context.
+const (
+	RequestIDKey = "request_id"
+	// TraceIDKey matches a log line to its trace in Tempo (ADR-011).
+	TraceIDKey = "trace_id"
+)
 
-// New returns a JSON logger that adds request_id to every record logged with a
-// context that carries one (the *Context methods, e.g. InfoContext).
+// New returns a JSON logger that adds request_id and trace_id to every record logged
+// with a context that carries them (the *Context methods, e.g. InfoContext).
 //
-// Do not call WithGroup on this logger yet: request_id is added to the record, so it
-// would land inside the group instead of at the top level where log searches expect it
-// (ADR-011). The fix (replaying groups after adding the ID) belongs to the structured
-// logging work. Do not pass a request_id attribute yourself either: it would be
-// duplicated.
+// Do not call WithGroup on this logger yet: the IDs are added to the record, so they
+// would land inside the group instead of at the top level where log searches expect
+// them (ADR-011). The fix (replaying groups after adding the IDs) belongs to the
+// structured logging work. Do not pass request_id or trace_id attributes yourself
+// either: they would be duplicated.
 func New(w io.Writer, level slog.Level) *slog.Logger {
 	return slog.New(NewHandler(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})))
 }
 
-// NewHandler wraps next so that records get request_id from their context.
+// NewHandler wraps next so that records get request_id and trace_id from their context.
+// trace_id is added whenever the span context is valid, also when the span is not
+// recorded: without the observability profile the ID still links log lines of one
+// request across services.
 func NewHandler(next slog.Handler) slog.Handler {
 	return contextHandler{next: next}
 }
@@ -43,9 +51,16 @@ func (h contextHandler) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (h contextHandler) Handle(ctx context.Context, r slog.Record) error {
-	if id := requestid.FromContext(ctx); id != "" {
+	id := requestid.FromContext(ctx)
+	sc := trace.SpanContextFromContext(ctx)
+	if id != "" || sc.IsValid() {
 		r = r.Clone()
-		r.AddAttrs(slog.String(RequestIDKey, id))
+		if id != "" {
+			r.AddAttrs(slog.String(RequestIDKey, id))
+		}
+		if sc.IsValid() {
+			r.AddAttrs(slog.String(TraceIDKey, sc.TraceID().String()))
+		}
 	}
 	return h.next.Handle(ctx, r) //nolint:wrapcheck // a decorator must not change the error
 }
