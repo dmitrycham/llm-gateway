@@ -1,0 +1,22 @@
+{
+  "models": [
+    {
+      "alias": "default-chat",
+      "provider": "mock",
+      "provider_model": "echo",
+      "capabilities": ["temperature", "top_p", "stop", "presence_penalty", "frequency_penalty", "seed", "name"]
+    },
+    {
+      "alias": "mock-broken-stream",
+      "provider": "mock",
+      "provider_model": "broken-stream",
+      "capabilities": []
+    },
+    {
+      "alias": "mock-error",
+      "provider": "mock",
+      "provider_model": "error",
+      "capabilities": []
+    }
+  ]
+}

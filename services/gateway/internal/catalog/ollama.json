@@ -1,0 +1,10 @@
+{
+  "models": [
+    {
+      "alias": "default-chat",
+      "provider": "ollama",
+      "provider_model": "qwen3.5:4b",
+      "capabilities": ["temperature", "top_p", "stop", "presence_penalty", "frequency_penalty", "seed"]
+    }
+  ]
+}

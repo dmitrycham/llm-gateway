@@ -93,6 +93,9 @@ services:
       OTEL_SERVICE_NAME: gateway
       GATEWAY_INTERNAL_ADDR: :8081
       GATEWAY_POSTGRES_ADDR: postgres:5432
+      # ollama (default) or mock: picks the embedded model catalog. CI uses mock.
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      GATEWAY_OLLAMA_BASE_URL: http://host.docker.internal:11434
     # Ollama runs on the host (no Metal GPU in Docker on a Mac). Docker Desktop and
     # OrbStack resolve host.docker.internal themselves; Linux (CI) needs this entry.
     extra_hosts:

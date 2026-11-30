@@ -90,6 +90,14 @@ make smoke                    # scripts/smoke-test.sh
   `NNNNNN_<name>.up.sql` / `.down.sql` (golang-migrate). Schema-qualify every name.
 - Ollama is optional and runs on the host (Docker on a Mac has no Metal GPU). Containers
   reach it at `http://host.docker.internal:11434`.
+- Models: the gateway maps public model aliases to providers through an embedded catalog
+  (`services/gateway/internal/catalog/*.json`). `LLM_PROVIDER` picks it:
+  - `ollama` (default): `default-chat` is `qwen3.5:4b`; pull it once with
+    `ollama pull qwen3.5:4b`;
+  - `mock`: deterministic fake answers for tests and CI, with the extra aliases
+    `mock-broken-stream` and `mock-error`. The gateway logs a warning while it is active.
+
+  `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead.
 - `docker compose down` keeps the data. `docker compose down -v` is **destructive**: it
   deletes the database volume. Roles and their passwords are created only on the first
   start of an empty volume.

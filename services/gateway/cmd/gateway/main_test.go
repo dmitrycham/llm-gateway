@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 )
 
 const waitLimit = 5 * time.Second
@@ -78,8 +80,8 @@ func TestRunStopsOnSignal(t *testing.T) {
 	case <-time.After(waitLimit):
 		t.Fatal("timed out waiting for the listening log line")
 	}
-	if gotAddr != defaultInternalAddr {
-		t.Errorf("listen addr = %q, want %q", gotAddr, defaultInternalAddr)
+	if gotAddr != config.DefaultInternalAddr {
+		t.Errorf("listen addr = %q, want %q", gotAddr, config.DefaultInternalAddr)
 	}
 
 	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
@@ -114,5 +116,39 @@ func TestRunListenAddrFromEnv(t *testing.T) {
 	}
 	if gotAddr != ":9999" {
 		t.Errorf("listen addr = %q, want :9999", gotAddr)
+	}
+}
+
+// A bad model config stops the gateway before it listens.
+func TestRunRejectsBadConfig(t *testing.T) {
+	listen := func(context.Context, string) (net.Listener, error) {
+		t.Fatal("run listened despite a bad config")
+		return nil, nil
+	}
+	for name, env := range map[string]map[string]string{
+		"unknown provider": {"LLM_PROVIDER": "openai"},
+		"missing catalog":  {"GATEWAY_MODEL_CATALOG": t.TempDir() + "/none.json"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := run(func(k string) string { return env[k] },
+				slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), listen)
+			if err == nil {
+				t.Fatal("run() = nil, want a config error")
+			}
+		})
+	}
+}
+
+// The mock provider is marked in the logs (spec §6.1).
+func TestRunWarnsAboutMock(t *testing.T) {
+	var buf bytes.Buffer
+	errBoom := errors.New("boom")
+	listen := func(context.Context, string) (net.Listener, error) { return nil, errBoom }
+	getenv := func(k string) string { return map[string]string{"LLM_PROVIDER": "mock"}[k] }
+	if err := run(getenv, slog.New(slog.NewJSONHandler(&buf, nil)), listen); !errors.Is(err, errBoom) {
+		t.Fatalf("run() = %v, want the listen error", err)
+	}
+	if out := buf.String(); !strings.Contains(out, `"level":"WARN","msg":"mock provider active`) {
+		t.Errorf("log output lacks the mock warning:\n%s", out)
 	}
 }
