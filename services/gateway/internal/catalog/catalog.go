@@ -28,6 +28,13 @@ var Capabilities = []string{
 	"temperature", "top_p", "stop", "presence_penalty", "frequency_penalty", "seed", "name",
 }
 
+// ReasoningEfforts are the allowed values of an entry's reasoning_effort (the OpenAI
+// set). The list is checked at load time because Ollama silently resolves an
+// unsupported name to the model's default, so a typo would leave thinking on unnoticed.
+// Which of them a model honours is checked by hand (Ollama: POST /api/show,
+// thinking.values) before a value goes into a catalog.
+var ReasoningEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh"}
+
 //go:embed ollama.json mock.json
 var embedded embed.FS
 
@@ -37,6 +44,9 @@ type Entry struct {
 	Provider      string   `json:"provider"`
 	ProviderModel string   `json:"provider_model"`
 	Capabilities  []string `json:"capabilities"`
+	// ReasoningEffort is a gateway-side setting sent with every call to this model;
+	// clients cannot set it (ADR-013 closed schema). Empty means the provider default.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // Supports reports whether the model honours the optional request field.
@@ -114,6 +124,9 @@ func (c Catalog) validate() error {
 			if !slices.Contains(Capabilities, field) {
 				errs = append(errs, fmt.Errorf("models[%d] %q: unknown capability %q", i, m.Alias, field))
 			}
+		}
+		if m.ReasoningEffort != "" && !slices.Contains(ReasoningEfforts, m.ReasoningEffort) {
+			errs = append(errs, fmt.Errorf("models[%d] %q: unknown reasoning_effort %q", i, m.Alias, m.ReasoningEffort))
 		}
 	}
 	return errors.Join(errs...)

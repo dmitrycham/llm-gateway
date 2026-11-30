@@ -153,6 +153,7 @@ func TestRequestMapping(t *testing.T) {
 	plain.Temperature = ptr(0.0) // zero is set, so it must be sent
 	plain.Stop = []string{"END"}
 	plain.Seed = ptr(int64(42))
+	plain.ReasoningEffort = "none"
 	if _, err := a.Generate(t.Context(), plain); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +174,10 @@ func TestRequestMapping(t *testing.T) {
 	if n := msgs[1].(map[string]any)["name"]; n != "ann" {
 		t.Errorf("name = %v", n)
 	}
-	want := map[string]any{"model": model, "stream": false, "max_tokens": 50.0, "temperature": 0.0, "seed": 42.0}
+	want := map[string]any{
+		"model": model, "stream": false, "max_tokens": 50.0, "temperature": 0.0, "seed": 42.0,
+		"reasoning_effort": "none",
+	}
 	for k, v := range want {
 		if got[k] != v {
 			t.Errorf("%s = %v, want %v", k, got[k], v)
@@ -189,7 +193,7 @@ func TestRequestMapping(t *testing.T) {
 	if opts["include_usage"] != true {
 		t.Errorf("stream request lacks include_usage: %v", bodies[1])
 	}
-	for _, k := range []string{"max_tokens", "temperature", "stop", "seed"} {
+	for _, k := range []string{"max_tokens", "temperature", "stop", "seed", "reasoning_effort"} {
 		if _, ok := bodies[1][k]; ok {
 			t.Errorf("unset field %s was sent on the stream request", k)
 		}

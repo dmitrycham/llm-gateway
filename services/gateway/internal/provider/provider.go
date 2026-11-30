@@ -53,6 +53,9 @@ type ChatRequest struct {
 	FrequencyPenalty *float64
 	Stop             []string
 	Seed             *int64
+	// ReasoningEffort comes from the catalog entry (Route.Entry.ReasoningEffort), never
+	// from the client (ADR-013). Empty means it is not sent and the provider default applies.
+	ReasoningEffort string
 	// Operation is the usage label (condense, generate, or empty for external clients).
 	Operation string
 }
