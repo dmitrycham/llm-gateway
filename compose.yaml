@@ -6,6 +6,7 @@
 #                  a profile cannot set another service's environment. Prometheus is added
 #                  with the first /metrics endpoint.
 #   events:        kafka, webhook-dispatcher, usage-consumer (ADR-010), not defined yet.
+#   docs:          api-docs, a dev-only Swagger UI for api/openapi/public.yaml.
 #
 # Published ports bind to 127.0.0.1 only: plain HTTP is allowed on localhost only
 # (spec §11.2).
@@ -146,6 +147,26 @@ services:
     healthcheck:
       # /health/ready comes with the database pool.
       test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8090/health/live]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # --- docs profile (dev only) ---
+
+  # Swagger UI for the committed public.yaml (ADR-005). "Try it out" goes through a
+  # same-origin /go-api proxy, so go-api needs no CORS (infra/compose/api-docs).
+  api-docs:
+    build: infra/compose/api-docs
+    profiles: [docs]
+    depends_on:
+      go-api:
+        condition: service_healthy
+    volumes:
+      - ./api/openapi/public.yaml:/usr/share/nginx/html/openapi/public.yaml:ro
+    ports:
+      - 127.0.0.1:${API_DOCS_HOST_PORT:-8091}:8080
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/]
       interval: 5s
       timeout: 3s
       retries: 12

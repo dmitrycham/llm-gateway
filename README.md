@@ -82,6 +82,7 @@ make smoke                    # scripts/smoke-test.sh
 | `gateway`    | not published                       | Health probes only; `:8080` in Stage 2   |
 | `ai-service` | not published                       | Internal API (`internal-ai.yaml`)        |
 | `redis`      | not published                       | Rate limits and cache                    |
+| `api-docs`   | `http://127.0.0.1:8091`             | Swagger UI, `docs` profile only          |
 
 - `migrate` runs once before the services start. It applies the `app`, `ai` and
   `gateway` migrations in that order as the `migrator` role, the owner of every object.
@@ -93,6 +94,19 @@ make smoke                    # scripts/smoke-test.sh
   deletes the database volume. Roles and their passwords are created only on the first
   start of an empty volume.
 - The `events` profile is reserved for Stage 7.
+
+### API docs (Swagger UI, dev only)
+
+```sh
+docker compose --profile docs up --build -d
+```
+
+Open `http://127.0.0.1:8091` (`API_DOCS_HOST_PORT`). It renders
+`api/openapi/public.yaml` as committed, mounted read-only, so edits show on reload.
+The only server in the contract is `http://go-api:8090`, so "Try it out" sends requests
+to the same origin under `/go-api/`, and nginx passes them on to go-api. go-api needs no
+CORS for this. The base `docker compose up` does not start `api-docs`, and the release
+workflow does not build it.
 
 ### E2E tests
 
