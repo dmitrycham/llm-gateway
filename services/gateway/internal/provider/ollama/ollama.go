@@ -166,6 +166,7 @@ func toWire(req provider.ChatRequest, stream bool) wireRequest {
 		FrequencyPenalty: req.FrequencyPenalty,
 		Stop:             req.Stop,
 		Seed:             req.Seed,
+		ReasoningEffort:  req.ReasoningEffort,
 	}
 	if stream {
 		// Always ask for usage, so every streamed attempt records its tokens.

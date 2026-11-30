@@ -27,6 +27,8 @@ type wireRequest struct {
 	FrequencyPenalty *float64       `json:"frequency_penalty,omitempty"`
 	Stop             []string       `json:"stop,omitempty"`
 	Seed             *int64         `json:"seed,omitempty"`
+	// ReasoningEffort "none" turns thinking off on models whose thinking is only on or off.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type wireUsage struct {

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -125,15 +127,24 @@ func TestRunRejectsBadConfig(t *testing.T) {
 		t.Fatal("run listened despite a bad config")
 		return nil, nil
 	}
+	badEffort := filepath.Join(t.TempDir(), "models.json")
+	data := `{"models":[{"alias":"default-chat","provider":"mock","provider_model":"echo","reasoning_effort":"off"}]}`
+	if err := os.WriteFile(badEffort, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for name, env := range map[string]map[string]string{
-		"unknown provider": {"LLM_PROVIDER": "openai"},
-		"missing catalog":  {"GATEWAY_MODEL_CATALOG": t.TempDir() + "/none.json"},
+		"unknown provider":         {"LLM_PROVIDER": "openai"},
+		"missing catalog":          {"GATEWAY_MODEL_CATALOG": t.TempDir() + "/none.json"},
+		"invalid reasoning_effort": {"GATEWAY_MODEL_CATALOG": badEffort},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := run(func(k string) string { return env[k] },
 				slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), listen)
 			if err == nil {
 				t.Fatal("run() = nil, want a config error")
+			}
+			if name == "invalid reasoning_effort" && !strings.Contains(err.Error(), "reasoning_effort") {
+				t.Errorf("run() = %v, want the reasoning_effort error", err)
 			}
 		})
 	}

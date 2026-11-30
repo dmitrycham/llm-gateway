@@ -109,7 +109,8 @@ type answer struct {
 }
 
 // answerFor builds the deterministic answer. Tokens are whitespace-separated words:
-// a crude count, so the usage is marked as estimated.
+// a crude count, so the usage is marked as estimated. Sampling settings and
+// ReasoningEffort are ignored: the answer depends on the messages only.
 func answerFor(req provider.ChatRequest) answer {
 	var last string
 	input := 0
