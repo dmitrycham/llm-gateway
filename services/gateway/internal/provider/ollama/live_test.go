@@ -1,0 +1,78 @@
+package ollama
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
+)
+
+// TestOllamaLive calls a real Ollama server. It is skipped unless
+// GATEWAY_OLLAMA_LIVE_URL is set (for example http://127.0.0.1:11434), so CI never
+// needs a model. GATEWAY_OLLAMA_LIVE_MODEL overrides the model (default qwen3.5:4b).
+func TestOllamaLive(t *testing.T) {
+	base := os.Getenv("GATEWAY_OLLAMA_LIVE_URL")
+	if base == "" {
+		t.Skip("GATEWAY_OLLAMA_LIVE_URL is not set")
+	}
+	m := os.Getenv("GATEWAY_OLLAMA_LIVE_MODEL")
+	if m == "" {
+		m = model
+	}
+	a := New(base, nil)
+	req := provider.ChatRequest{
+		Model:           m,
+		Messages:        []provider.Message{{Role: provider.RoleUser, Content: "Name three prime numbers. Answer in one short line."}},
+		MaxOutputTokens: ptr(400),
+	}
+
+	t.Run("plain", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		res, err := a.Generate(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("content=%q finish=%s usage=%+v (%s) latency=%s",
+			res.Content, res.FinishReason, res.Usage, res.UsageSource, res.Latency)
+		if res.Content == "" && res.FinishReason != provider.FinishLength {
+			t.Error("empty answer")
+		}
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		s, err := a.Stream(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		start, n := time.Now(), 0
+		var first time.Duration
+		for {
+			c, err := s.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n == 0 {
+				first = time.Since(start)
+			}
+			n++
+			_ = c
+		}
+		res := s.Result()
+		t.Logf("chunks=%d first_chunk=%s content=%q finish=%s usage=%+v (%s) latency=%s",
+			n, first, res.Content, res.FinishReason, res.Usage, res.UsageSource, res.Latency)
+		if res.UsageSource != provider.UsageFromProvider {
+			t.Errorf("usage source = %s, want provider (include_usage)", res.UsageSource)
+		}
+	})
+}

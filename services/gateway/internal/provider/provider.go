@@ -1,0 +1,98 @@
+// Package provider defines the gateway's model-provider layer (spec §6, ADR-003).
+//
+// Gateway logic works with these types only; each adapter translates them to its
+// provider's API, so no provider SDK or wire format leaks past the adapter.
+package provider
+
+import (
+	"context"
+	"time"
+)
+
+// Message roles accepted by adapters. ADR-013 allows these four on the public API.
+const (
+	RoleSystem    = "system"
+	RoleDeveloper = "developer"
+	RoleUser      = "user"
+	RoleAssistant = "assistant"
+)
+
+// Finish reasons, as in the OpenAI API and gateway.yaml.
+const (
+	FinishStop          = "stop"
+	FinishLength        = "length"
+	FinishContentFilter = "content_filter"
+)
+
+// Usage sources (gateway.yaml UsageSource).
+const (
+	UsageFromProvider = "provider"
+	UsageEstimated    = "estimated"
+	UsageUnknown      = "unknown"
+)
+
+// Message is one chat message. Name is optional.
+type Message struct {
+	Role    string
+	Content string
+	Name    string
+}
+
+// ChatRequest is a chat completion request after routing: Model is the provider's own
+// model name, not the public alias. Optional fields are nil (or empty) when the client
+// did not set them; adapters send only the fields that are set (ADR-013).
+//
+// The attempt deadline is the deadline of the context passed with the request.
+type ChatRequest struct {
+	Model            string
+	Messages         []Message
+	MaxOutputTokens  *int
+	Temperature      *float64
+	TopP             *float64
+	PresencePenalty  *float64
+	FrequencyPenalty *float64
+	Stop             []string
+	Seed             *int64
+	// Operation is the usage label (condense, generate, or empty for external clients).
+	Operation string
+}
+
+// Usage is the token count of one attempt.
+type Usage struct {
+	InputTokens      int
+	OutputTokens     int
+	CacheWriteTokens int
+	CacheReadTokens  int
+}
+
+// ChatResult is the outcome of one successful attempt.
+type ChatResult struct {
+	Content      string
+	Provider     string
+	Model        string
+	Usage        Usage
+	UsageSource  string
+	Latency      time.Duration
+	FinishReason string
+}
+
+// ChatProvider is implemented by every chat adapter.
+type ChatProvider interface {
+	// Generate makes a non-streaming call.
+	Generate(ctx context.Context, req ChatRequest) (ChatResult, error)
+	// Stream starts a streaming call. An error here means no content was received.
+	// The caller must Close the stream.
+	Stream(ctx context.Context, req ChatRequest) (ChatStream, error)
+}
+
+// ChatStream is an open streaming response.
+type ChatStream interface {
+	// Recv returns the next text delta. It returns io.EOF only after a complete stream
+	// (the provider sent a finish reason); a stream that ends any other way returns an
+	// error wrapping ErrStreamBroken.
+	Recv() (string, error)
+	// Result returns the totals of the stream. It is valid only after Recv returned io.EOF.
+	Result() ChatResult
+	// Close releases the connection. It is safe to call more than once.
+	Close() error
+}
