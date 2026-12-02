@@ -12,14 +12,24 @@ import (
 
 // Error types of gateway.yaml (the OpenAI error class, derived from the status).
 const (
+	TypeInvalidRequest = "invalid_request_error"
 	TypeAuthentication = "authentication_error"
+	TypeRateLimit      = "rate_limit_error"
 	TypeAPI            = "api_error"
+	TypeTimeout        = "timeout_error"
 )
 
 // Error codes of gateway.yaml.
 const (
+	CodeInvalidRequest        = "invalid_request"
+	CodeUnsupportedParameter  = "unsupported_parameter"
 	CodeUnauthenticated       = "unauthenticated"
+	CodeModelNotFound         = "model_not_found"
+	CodeRateLimited           = "rate_limited"
+	CodeProviderError         = "provider_error"
+	CodeProviderUnavailable   = "provider_unavailable"
 	CodeDependencyUnavailable = "dependency_unavailable"
+	CodeTimeout               = "timeout"
 )
 
 // ShouldRetryHeader is read by the OpenAI SDKs instead of their status-code retry rules.

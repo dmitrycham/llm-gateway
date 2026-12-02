@@ -76,8 +76,11 @@ reservation, and it is never stored as a result (ADR-009).
   chunk and `[DONE]`. Any other stop reason is a provider error: `502` before the
   stream starts, a cut-off stream after it.
 - **Usage.** Returned in the response and, with `include_usage`, in one extra chunk
-  before `[DONE]`. When the provider does not report it, the usage is marked as
-  estimated, never invented (FR-05).
+  before `[DONE]`. When the provider does not report usage, the gateway never invents
+  it (FR-05). The OpenAI `usage` object is required and has no field for this, so
+  unreported usage is sent as zeros, which mean "not reported", not a count. Whether
+  the usage came from the provider or is estimated is recorded in
+  `gateway.llm_usage_events` (`usage_source`, stored once budgets add the token columns).
 
 ## Consequences
 

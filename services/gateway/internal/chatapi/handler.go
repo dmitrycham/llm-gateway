@@ -1,0 +1,336 @@
+// Package chatapi serves POST /v1/chat/completions on the public listener: the
+// OpenAI-compatible subset of gateway.yaml (ADR-013), without streaming for now (LGW-37).
+//
+// One request makes one provider attempt; retries and fallback come later (ADR-003).
+// Every attempt is recorded in gateway.llm_usage_events.
+package chatapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
+)
+
+// DeadlineHeader is the client's time budget in milliseconds (gateway.yaml).
+const DeadlineHeader = "X-Request-Deadline-Ms"
+
+// idempotencyKeyHeader is refused until replay exists (ADR-009). A client that sends it
+// expects a retry with the same key to reuse the first result; ignoring the key would run
+// and bill the call twice.
+const idempotencyKeyHeader = "Idempotency-Key"
+
+// Operation is the usage label of public chat completions.
+const Operation = "chat.completions"
+
+// usageWriteTimeout bounds the usage insert, which runs after the provider call and
+// outlives a client that already left.
+const usageWriteTimeout = 2 * time.Second
+
+// replyWriteTimeout bounds writing the reply. A client that stops reading must not hold
+// the handler before it records the attempt. Together with usageWriteTimeout it stays
+// within the 5s that shutdown drains beyond GATEWAY_MAX_DEADLINE (cmd/gateway).
+const replyWriteTimeout = 2 * time.Second
+
+type arrivalKey struct{}
+
+// Arrival stores when the request reached the listener. It must run before
+// auth.Middleware, so the client's time budget also covers the API key lookup.
+func Arrival(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), arrivalKey{}, time.Now())))
+	})
+}
+
+// arrivedAt returns the time Arrival stored, or now when it did not run.
+func arrivedAt(ctx context.Context) time.Time {
+	if t, ok := ctx.Value(arrivalKey{}).(time.Time); ok {
+		return t
+	}
+	return time.Now()
+}
+
+// Resolver maps a public model alias to its route (*provider.Registry).
+type Resolver interface {
+	Resolve(alias string) (provider.Route, error)
+}
+
+// UsageRecorder stores one row per provider attempt (*store.Store).
+type UsageRecorder interface {
+	InsertUsageEvent(ctx context.Context, e store.UsageEvent) (uuid.UUID, error)
+}
+
+// Handler serves POST /v1/chat/completions. auth.Middleware and requestid.Middleware
+// must run first.
+type Handler struct {
+	models      Resolver
+	usage       UsageRecorder
+	maxDeadline time.Duration
+	logger      *slog.Logger
+}
+
+// New returns the handler. maxDeadline bounds every request (GATEWAY_MAX_DEADLINE).
+func New(models Resolver, usage UsageRecorder, maxDeadline time.Duration, logger *slog.Logger) *Handler {
+	return &Handler{models: models, usage: usage, maxDeadline: maxDeadline, logger: logger}
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The client's budget counts from arrival, so the key lookup, reading and checking
+	// the body all use it; a request that spent it there never reaches the provider.
+	arrived := arrivedAt(r.Context())
+	ctx := r.Context()
+	reqID := requestid.FromContext(ctx)
+	principal, ok := auth.FromContext(ctx)
+	if !ok {
+		// Only a wiring bug gets here: the route must sit behind auth.Middleware.
+		h.logger.ErrorContext(ctx, "chat request without principal", "request_id", reqID)
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		apierror.Write(w, r, http.StatusUnauthorized, apierror.Error{
+			Message: "API key is missing or invalid", Type: apierror.TypeAuthentication, Code: apierror.CodeUnauthenticated,
+		})
+		return
+	}
+
+	budget, e := h.deadline(r.Header.Get(DeadlineHeader))
+	if e != nil {
+		apierror.Write(w, r, http.StatusBadRequest, *e)
+		return
+	}
+	if r.Header.Values(idempotencyKeyHeader) != nil {
+		apierror.Write(w, r, http.StatusBadRequest, *unsupported(idempotencyKeyHeader,
+			"Unsupported parameter: Idempotency-Key. Idempotent replay is not available yet; retry without the header."))
+		return
+	}
+	in, e := decodeRequest(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if e != nil {
+		apierror.Write(w, r, http.StatusBadRequest, *e)
+		return
+	}
+
+	route, err := h.models.Resolve(in.alias)
+	if err != nil {
+		// The only Resolve error is an unknown alias.
+		apierror.Write(w, r, http.StatusNotFound, apierror.Error{
+			Message: fmt.Sprintf("The model '%s' does not exist or you do not have access to it", in.alias),
+			Type:    apierror.TypeInvalidRequest, Code: apierror.CodeModelNotFound, Param: paramPtr("model"),
+		})
+		return
+	}
+	if e := in.checkCapabilities(route.Entry); e != nil {
+		apierror.Write(w, r, http.StatusBadRequest, *e)
+		return
+	}
+	req := in.req
+	req.Model = route.Entry.ProviderModel
+	// From the catalog only; the closed schema keeps clients from setting it (ADR-013).
+	req.ReasoningEffort = route.Entry.ReasoningEffort
+
+	callCtx, cancel := context.WithDeadline(ctx, arrived.Add(budget))
+	defer cancel()
+	if callCtx.Err() != nil {
+		h.beforeCall(w, r)
+		return
+	}
+
+	start := time.Now()
+	res, callErr := route.Adapter.Generate(callCtx, req)
+	latency := time.Since(start)
+
+	a := attempt{principal: principal, requestID: reqID, route: route, latency: latency}
+	if callErr == nil {
+		// Reply first: the usage insert must not delay an answer that is already paid for.
+		limitWrite(w)
+		writeJSON(w, http.StatusOK, newCompletion(in.alias, res, time.Now()))
+		flush(w)
+		h.record(ctx, a, store.OutcomeSuccess, "")
+		return
+	}
+	h.fail(w, r, a, callErr, errors.Is(callCtx.Err(), context.DeadlineExceeded))
+}
+
+// attempt is what the usage row and the log line need about one provider call.
+type attempt struct {
+	principal store.Principal
+	requestID string
+	route     provider.Route
+	latency   time.Duration
+}
+
+// deadline returns the time budget of the request: the header value, clamped to the
+// maximum, or the maximum when the header is absent.
+func (h *Handler) deadline(v string) (time.Duration, *apierror.Error) {
+	if v == "" {
+		return h.maxDeadline, nil
+	}
+	ms, err := strconv.ParseInt(v, 10, 64)
+	// A positive value too large for int64 is still a valid integer: clamp it, never reject.
+	if (err != nil && (!errors.Is(err, strconv.ErrRange) || ms < 0)) || ms < 1 {
+		return 0, invalid(DeadlineHeader, DeadlineHeader+" must be a positive integer")
+	}
+	if ms >= h.maxDeadline.Milliseconds() {
+		return h.maxDeadline, nil
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}
+
+// beforeCall answers a request whose context ended before the provider call. Nothing
+// was sent, so a timeout is retryable.
+func (h *Handler) beforeCall(w http.ResponseWriter, r *http.Request) {
+	if r.Context().Err() != nil {
+		h.logger.DebugContext(r.Context(), "client gone before the provider call",
+			"request_id", requestid.FromContext(r.Context()))
+		return
+	}
+	apierror.Write(w, r, http.StatusGatewayTimeout, apierror.Error{
+		Message: "The request deadline expired", Type: apierror.TypeTimeout, Code: apierror.CodeTimeout, Retryable: true,
+	})
+}
+
+// fail answers a failed attempt with its gateway.yaml error, then records it.
+// deadlineHit reports that the request's own time budget ran out during the call.
+func (h *Handler) fail(w http.ResponseWriter, r *http.Request, a attempt, callErr error, deadlineHit bool) {
+	pe, ok := errors.AsType[*provider.Error](callErr)
+	if !ok {
+		pe = &provider.Error{Class: provider.ClassProviderError, Provider: a.route.Entry.Provider, Err: callErr}
+	}
+	m := mapError(pe, deadlineHit)
+
+	if r.Context().Err() != nil {
+		// The client left, so nobody reads a reply; the attempt may still be billed. A real
+		// provider failure that raced the disconnect keeps its own code.
+		h.logger.DebugContext(r.Context(), "client gone during the provider call",
+			"request_id", a.requestID, "error", callErr)
+		if pe.Class == provider.ClassCancelled || errors.Is(callErr, context.Canceled) {
+			h.record(r.Context(), a, store.OutcomeCancelled, string(provider.ClassCancelled))
+		} else {
+			h.record(r.Context(), a, store.OutcomeError, string(m.code))
+		}
+		return
+	}
+
+	h.logger.WarnContext(r.Context(), "provider attempt failed",
+		"request_id", a.requestID, "provider", a.route.Entry.Provider, "error", callErr)
+	if m.retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(m.retryAfter.Seconds()))))
+	}
+	limitWrite(w)
+	apierror.Write(w, r, m.status, m.body)
+	flush(w)
+	h.record(r.Context(), a, store.OutcomeError, string(m.code))
+}
+
+// mapped is the client response for a failed attempt and the usage error code.
+type mapped struct {
+	status     int
+	body       apierror.Error
+	code       provider.Class
+	retryAfter time.Duration
+}
+
+// mapError maps a failed attempt to its gateway.yaml response. retryable is true only
+// when a retry cannot cause a second paid call.
+func mapError(pe *provider.Error, deadlineHit bool) mapped {
+	switch {
+	case deadlineHit || pe.Class == provider.ClassTimeout:
+		// The attempt was sent and its outcome is unknown: it may be billed, so no retry.
+		return mapped{
+			status: http.StatusGatewayTimeout, code: provider.ClassTimeout,
+			body: apierror.Error{Message: "The request deadline expired", Type: apierror.TypeTimeout, Code: apierror.CodeTimeout},
+		}
+	case pe.Class == provider.ClassRateLimited:
+		// The provider refused the call, so nothing was billed.
+		return mapped{
+			status: http.StatusTooManyRequests, code: provider.ClassRateLimited, retryAfter: pe.RetryAfter,
+			body: apierror.Error{
+				Message: "Too many requests, retry later", Type: apierror.TypeRateLimit, Code: apierror.CodeRateLimited,
+				Retryable: true,
+			},
+		}
+	case pe.Class == provider.ClassProviderUnavailable || (pe.Class == provider.ClassProviderError && pe.Retryable):
+		// A transient failure (5xx, reset, broken body) is not the final provider_error,
+		// which ADR-009 stores and replays for 24 h.
+		return mapped{
+			status: http.StatusServiceUnavailable, code: provider.ClassProviderUnavailable, retryAfter: pe.RetryAfter,
+			body: apierror.Error{
+				Message: "The model service is temporarily unavailable", Type: apierror.TypeAPI,
+				Code: apierror.CodeProviderUnavailable, Retryable: pe.NotSent,
+			},
+		}
+	default:
+		// The provider rejected the call: the final provider_error (gateway.yaml
+		// ProviderError). Anything unclassified is treated the same way.
+		return mapped{
+			status: http.StatusBadGateway, code: provider.ClassProviderError,
+			body: apierror.Error{Message: "The model provider returned an error", Type: apierror.TypeAPI, Code: apierror.CodeProviderError},
+		}
+	}
+}
+
+// record stores the usage row of an attempt and logs it. The insert outlives the
+// request, so a client that left still gets its row; a failed insert does not change
+// the response, because the provider call has already happened.
+func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode string) {
+	ms := min(a.latency.Milliseconds(), math.MaxInt32)
+	h.logger.InfoContext(ctx, "provider attempt",
+		"request_id", a.requestID, "model_alias", a.route.Entry.Alias, "provider", a.route.Entry.Provider,
+		"model", a.route.Entry.ProviderModel, "outcome", outcome, "error_code", errorCode, "latency_ms", ms)
+
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageWriteTimeout)
+	defer cancel()
+	_, err := h.usage.InsertUsageEvent(wctx, store.UsageEvent{
+		WorkspaceID:   a.principal.WorkspaceID,
+		ApplicationID: uuid.NullUUID{UUID: a.principal.ApplicationID, Valid: true},
+		RequestID:     a.requestID,
+		Operation:     Operation,
+		Provider:      a.route.Entry.Provider,
+		Model:         a.route.Entry.ProviderModel,
+		Attempt:       1,
+		LatencyMs:     int32(ms), //nolint:gosec // clamped to MaxInt32 above
+		Outcome:       outcome,
+		ErrorCode:     errorCode,
+	})
+	if err != nil {
+		h.logger.ErrorContext(ctx, "usage event not recorded", "request_id", a.requestID, "error", err)
+	}
+}
+
+// writeJSON sends v with a Content-Length, so a flush right after it does not switch
+// the response to chunked encoding.
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		// Our own response types always marshal; this guards against a future change.
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	body = append(body, '\n')
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// limitWrite sets a write deadline for the reply. Errors are ignored: a writer without
+// deadline support (a test recorder) just writes without one.
+func limitWrite(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(replyWriteTimeout))
+}
+
+// flush sends the buffered reply now. net/http holds a small body until the handler
+// returns, so without it the usage insert that follows would delay the reply.
+func flush(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).Flush()
+}

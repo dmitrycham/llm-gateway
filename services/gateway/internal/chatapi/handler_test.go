@@ -1,0 +1,1477 @@
+package chatapi_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
+)
+
+const reqID = "0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a"
+
+// Aliases of the test catalog: the embedded mock catalog plus two entries served by
+// fakeAdapter (registered as the ollama provider).
+const (
+	aliasEcho  = "default-chat"
+	aliasError = "mock-error"
+	// aliasFake has a provider model that differs from the alias and a reasoning effort.
+	aliasFake     = "fake-chat"
+	fakeModel     = "fake-model:7b"
+	fakeReasoning = "low"
+	// aliasBare declares no capabilities.
+	aliasBare     = "fake-bare"
+	fakeBareModel = "fake-bare-model"
+)
+
+// keys accepts every Bearer key and returns one principal.
+// keys accepts every Bearer key and returns one principal, after delay.
+type keys struct {
+	p     store.Principal
+	delay time.Duration
+}
+
+func (k keys) LookupKey(context.Context, []byte) (store.Principal, error) {
+	if k.delay > 0 {
+		<-time.After(k.delay)
+	}
+	return k.p, nil
+}
+
+// reply is what the response recorder held when a usage insert ran.
+type reply struct {
+	status  int
+	bodyLen int
+	flushed bool
+}
+
+// usageRecorder records every usage event, the error of its context at call time, and
+// the state of the current response at that moment.
+type usageRecorder struct {
+	mu      sync.Mutex
+	events  []store.UsageEvent
+	ctxErrs []error
+	replies []reply
+	rec     *httptest.ResponseRecorder // the response of the request being served
+	err     error                      // returned for every insert when set
+}
+
+func (u *usageRecorder) InsertUsageEvent(ctx context.Context, e store.UsageEvent) (uuid.UUID, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.events = append(u.events, e)
+	u.ctxErrs = append(u.ctxErrs, ctx.Err())
+	if u.rec != nil {
+		u.replies = append(u.replies, reply{status: u.rec.Code, bodyLen: u.rec.Body.Len(), flushed: u.rec.Flushed})
+	}
+	if u.err != nil {
+		return uuid.Nil, u.err
+	}
+	return uuid.Must(uuid.NewV7()), nil
+}
+
+func (u *usageRecorder) serving(rec *httptest.ResponseRecorder) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.rec = rec
+}
+
+func (u *usageRecorder) repliesAtInsert() []reply {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]reply(nil), u.replies...)
+}
+
+func (u *usageRecorder) recorded() ([]store.UsageEvent, []error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]store.UsageEvent(nil), u.events...), append([]error(nil), u.ctxErrs...)
+}
+
+// fakeAdapter records every request and the deadline of its context, then runs fn.
+type fakeAdapter struct {
+	mu          sync.Mutex
+	fn          func(ctx context.Context, req provider.ChatRequest) (provider.ChatResult, error)
+	reqs        []provider.ChatRequest
+	deadlines   []time.Time
+	hasDeadline []bool
+}
+
+func (f *fakeAdapter) Generate(ctx context.Context, req provider.ChatRequest) (provider.ChatResult, error) {
+	f.mu.Lock()
+	f.reqs = append(f.reqs, req)
+	d, ok := ctx.Deadline()
+	f.deadlines = append(f.deadlines, d)
+	f.hasDeadline = append(f.hasDeadline, ok)
+	fn := f.fn
+	f.mu.Unlock()
+	if fn == nil {
+		return provider.ChatResult{
+			Content: "fake answer", Provider: catalog.ProviderOllama, Model: req.Model,
+			Usage: provider.Usage{InputTokens: 3, OutputTokens: 2}, FinishReason: provider.FinishStop,
+		}, nil
+	}
+	return fn(ctx, req)
+}
+
+func (f *fakeAdapter) Stream(context.Context, provider.ChatRequest) (provider.ChatStream, error) {
+	return nil, errors.New("fakeAdapter: Stream is not used")
+}
+
+func (f *fakeAdapter) calls() []provider.ChatRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]provider.ChatRequest(nil), f.reqs...)
+}
+
+func (f *fakeAdapter) deadline(t *testing.T) time.Time {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.deadlines) != 1 || !f.hasDeadline[0] {
+		t.Fatalf("adapter calls = %d, deadline set = %v; want one call with a deadline", len(f.deadlines), f.hasDeadline)
+	}
+	return f.deadlines[0]
+}
+
+type setup struct {
+	fn          func(ctx context.Context, req provider.ChatRequest) (provider.ChatResult, error)
+	maxDeadline time.Duration // 0 means 10s
+	usageErr    error
+	lookupDelay time.Duration // how long the API key lookup takes
+	// arrival wraps the chain in chatapi.Arrival, as publicHandler does. Without it the
+	// handler falls back to its own entry time.
+	arrival bool
+}
+
+type env struct {
+	h         http.Handler
+	usage     *usageRecorder
+	fake      *fakeAdapter
+	principal store.Principal
+}
+
+func newEnv(t *testing.T, s setup) *env {
+	t.Helper()
+	cat, err := catalog.Load(catalog.ProviderMock, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.Models = append(cat.Models,
+		catalog.Entry{
+			Alias: aliasFake, Provider: catalog.ProviderOllama, ProviderModel: fakeModel,
+			Capabilities: []string{"temperature", "stop", "name", "seed"}, ReasoningEffort: fakeReasoning,
+		},
+		catalog.Entry{Alias: aliasBare, Provider: catalog.ProviderOllama, ProviderModel: fakeBareModel},
+	)
+	fake := &fakeAdapter{fn: s.fn}
+	reg, err := provider.NewRegistry(cat, map[string]provider.ChatProvider{
+		catalog.ProviderMock:   mock.New(0),
+		catalog.ProviderOllama: fake,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxDeadline := s.maxDeadline
+	if maxDeadline == 0 {
+		maxDeadline = 10 * time.Second
+	}
+	usage := &usageRecorder{err: s.usageErr}
+	p := store.Principal{
+		KeyID: uuid.Must(uuid.NewV7()), ApplicationID: uuid.Must(uuid.NewV7()), WorkspaceID: uuid.Must(uuid.NewV7()),
+	}
+	logger := slog.New(slog.DiscardHandler)
+	h := requestid.Middleware(auth.Middleware(keys{p: p, delay: s.lookupDelay}, logger)(
+		chatapi.New(reg, usage, maxDeadline, logger)))
+	if s.arrival {
+		h = chatapi.Arrival(h)
+	}
+	return &env{h: h, usage: usage, fake: fake, principal: p}
+}
+
+func (e *env) post(t *testing.T, body string, header map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	return e.postCtx(t.Context(), t, body, header)
+}
+
+func (e *env) postCtx(ctx context.Context, t *testing.T, body string, header map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	e.usage.serving(rec)
+	e.h.ServeHTTP(rec, chatRequest(ctx, body, header))
+	return rec
+}
+
+// chatRequest is an authenticated chat request with a fixed request ID.
+func chatRequest(ctx context.Context, body string, header map[string]string) *http.Request {
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer lgw_test")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(requestid.Header, reqID)
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	return req
+}
+
+// events returns the recorded usage events; the context of every insert must be live.
+func (e *env) events(t *testing.T) []store.UsageEvent {
+	t.Helper()
+	events, ctxErrs := e.usage.recorded()
+	for i, err := range ctxErrs {
+		if err != nil {
+			t.Errorf("usage insert %d ran with a done context: %v", i, err)
+		}
+	}
+	return events
+}
+
+// oneEvent checks that exactly one usage event was recorded and returns it.
+func (e *env) oneEvent(t *testing.T) store.UsageEvent {
+	t.Helper()
+	events := e.events(t)
+	if len(events) != 1 {
+		t.Fatalf("usage events = %+v, want exactly one", events)
+	}
+	return events[0]
+}
+
+func (e *env) noEvents(t *testing.T) {
+	t.Helper()
+	if events := e.events(t); len(events) != 0 {
+		t.Errorf("usage events = %+v, want none", events)
+	}
+}
+
+func chatBody(alias, extra string) string {
+	b := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello there"}]`, alias)
+	if extra != "" {
+		b += "," + extra
+	}
+	return b + "}"
+}
+
+type errorBody struct {
+	Error struct {
+		Message   string  `json:"message"`
+		Type      string  `json:"type"`
+		Code      string  `json:"code"`
+		Param     *string `json:"param"`
+		Retryable bool    `json:"retryable"`
+	} `json:"error"`
+	RequestID string `json:"request_id"`
+}
+
+// wantError checks an error response. param "" means a null param.
+func wantError(t *testing.T, rec *httptest.ResponseRecorder, status int, typ, code, param string, retryable bool) {
+	t.Helper()
+	if rec.Code != status {
+		t.Fatalf("status = %d, want %d; body %s", rec.Code, status, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q", ct)
+	}
+	var b errorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &b); err != nil {
+		t.Fatalf("body %q is not JSON: %v", rec.Body, err)
+	}
+	if b.Error.Type != typ || b.Error.Code != code || b.Error.Retryable != retryable {
+		t.Errorf("error = %+v, want type %q, code %q, retryable %v", b.Error, typ, code, retryable)
+	}
+	switch {
+	case param == "" && b.Error.Param != nil:
+		t.Errorf("param = %q, want null", *b.Error.Param)
+	case param != "" && (b.Error.Param == nil || *b.Error.Param != param):
+		t.Errorf("param = %v, want %q", b.Error.Param, param)
+	}
+	if b.Error.Message == "" {
+		t.Error("empty error message")
+	}
+	if b.RequestID != reqID {
+		t.Errorf("request_id = %q, want %q", b.RequestID, reqID)
+	}
+	if got, want := rec.Header().Get(apierror.ShouldRetryHeader), fmt.Sprint(retryable); got != want {
+		t.Errorf("%s = %q, want %q", apierror.ShouldRetryHeader, got, want)
+	}
+}
+
+type completion struct {
+	ID      string                       `json:"id"`
+	Object  string                       `json:"object"`
+	Created int64                        `json:"created"`
+	Model   string                       `json:"model"`
+	Choices []map[string]json.RawMessage `json:"choices"`
+	Usage   struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+type choiceMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// wantCompletion checks a 200 response with one choice and returns it with the
+// answer text.
+func wantCompletion(t *testing.T, rec *httptest.ResponseRecorder) (completion, string) {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q", ct)
+	}
+	var c completion
+	if err := json.Unmarshal(rec.Body.Bytes(), &c); err != nil {
+		t.Fatalf("body %q is not JSON: %v", rec.Body, err)
+	}
+	if len(c.Choices) != 1 {
+		t.Fatalf("choices = %d, want 1; body %s", len(c.Choices), rec.Body)
+	}
+	var msg choiceMessage
+	if err := json.Unmarshal(c.Choices[0]["message"], &msg); err != nil {
+		t.Fatalf("choices[0].message: %v", err)
+	}
+	if msg.Role != provider.RoleAssistant {
+		t.Errorf("message.role = %q, want assistant", msg.Role)
+	}
+	return c, msg.Content
+}
+
+func TestChatCompletion(t *testing.T) {
+	e := newEnv(t, setup{})
+	body := `{"model":"default-chat","messages":[
+		{"role":"system","content":"be brief"},
+		{"role":"user","content":"what is two plus two"}]}`
+	before := time.Now().Unix()
+	rec := e.post(t, body, nil)
+	c, content := wantCompletion(t, rec)
+
+	if rid := rec.Header().Get(requestid.Header); rid != reqID {
+		t.Errorf("X-Request-ID = %q, want %q", rid, reqID)
+	}
+	if !strings.HasPrefix(c.ID, "chatcmpl-") || len(c.ID) <= len("chatcmpl-") {
+		t.Errorf("id = %q, want chatcmpl-<id>", c.ID)
+	}
+	if c.Object != "chat.completion" {
+		t.Errorf("object = %q", c.Object)
+	}
+	if c.Created < before || c.Created > time.Now().Unix() {
+		t.Errorf("created = %d, want the current time", c.Created)
+	}
+	if c.Model != aliasEcho {
+		t.Errorf("model = %q, want the alias %q", c.Model, aliasEcho)
+	}
+	ch := c.Choices[0]
+	if string(ch["index"]) != "0" {
+		t.Errorf("index = %s, want 0", ch["index"])
+	}
+	if want := "Mock answer: what is two plus two"; content != want {
+		t.Errorf("content = %q, want %q", content, want)
+	}
+	if string(ch["finish_reason"]) != `"stop"` {
+		t.Errorf("finish_reason = %s, want \"stop\"", ch["finish_reason"])
+	}
+	if lp, ok := ch["logprobs"]; !ok || string(lp) != "null" {
+		t.Errorf("logprobs = %q (present %v), want null", lp, ok)
+	}
+	u := c.Usage
+	if u.PromptTokens <= 0 || u.CompletionTokens <= 0 || u.TotalTokens != u.PromptTokens+u.CompletionTokens {
+		t.Errorf("usage = %+v, want positive counts and total = prompt + completion", u)
+	}
+
+	ev := e.oneEvent(t)
+	want := store.UsageEvent{
+		WorkspaceID:   e.principal.WorkspaceID,
+		ApplicationID: uuid.NullUUID{UUID: e.principal.ApplicationID, Valid: true},
+		RequestID:     reqID,
+		Operation:     chatapi.Operation,
+		Provider:      catalog.ProviderMock,
+		Model:         mock.ModelEcho,
+		Attempt:       1,
+		LatencyMs:     ev.LatencyMs,
+		Outcome:       store.OutcomeSuccess,
+	}
+	if ev != want {
+		t.Errorf("usage event = %+v, want %+v", ev, want)
+	}
+	if ev.LatencyMs < 0 {
+		t.Errorf("latency_ms = %d", ev.LatencyMs)
+	}
+	if chatapi.Operation != "chat.completions" {
+		t.Errorf("Operation = %q", chatapi.Operation)
+	}
+
+	// Every response has its own ID.
+	c2, _ := wantCompletion(t, e.post(t, body, nil))
+	if c2.ID == c.ID {
+		t.Errorf("two responses share the id %q", c.ID)
+	}
+}
+
+func TestUnknownModel(t *testing.T) {
+	e := newEnv(t, setup{})
+	rec := e.post(t, chatBody("gpt-nonexistent", ""), nil)
+	wantError(t, rec, http.StatusNotFound, apierror.TypeInvalidRequest, apierror.CodeModelNotFound, "model", false)
+	e.noEvents(t)
+	if n := len(e.fake.calls()); n != 0 {
+		t.Errorf("adapter calls = %d, want 0", n)
+	}
+}
+
+func TestInvalidRequests(t *testing.T) {
+	const (
+		invalid     = apierror.CodeInvalidRequest
+		unsupported = apierror.CodeUnsupportedParameter
+	)
+	msg := `"messages":[{"role":"user","content":"hi"}]`
+	model := `"model":"default-chat"`
+	withMsg := func(m string) string { return `{` + model + `,"messages":[` + m + `]}` }
+	cases := map[string]struct {
+		body  string
+		code  string
+		param string // "" means null
+	}{
+		"bad JSON":             {`{"model":`, invalid, ""},
+		"empty body":           {``, invalid, ""},
+		"JSON array body":      {`[{"model":"default-chat"}]`, invalid, ""},
+		"JSON null body":       {`null`, invalid, ""},
+		"missing model":        {`{` + msg + `}`, invalid, "model"},
+		"null model":           {`{"model":null,` + msg + `}`, invalid, "model"},
+		"empty model":          {`{"model":"",` + msg + `}`, invalid, "model"},
+		"model not a string":   {`{"model":5,` + msg + `}`, invalid, "model"},
+		"missing messages":     {`{` + model + `}`, invalid, "messages"},
+		"empty messages":       {`{` + model + `,"messages":[]}`, invalid, "messages"},
+		"messages not a list":  {`{` + model + `,"messages":"hi"}`, invalid, "messages"},
+		"message not object":   {withMsg(`"hi"`), invalid, "messages[0]"},
+		"temperature too high": {chatBody(aliasEcho, `"temperature":3`), invalid, "temperature"},
+		"temperature negative": {chatBody(aliasEcho, `"temperature":-0.1`), invalid, "temperature"},
+		"temperature string":   {chatBody(aliasEcho, `"temperature":"hot"`), invalid, "temperature"},
+		"top_p too high":       {chatBody(aliasEcho, `"top_p":1.5`), invalid, "top_p"},
+		"both token limits": {
+			chatBody(aliasEcho, `"max_tokens":5,"max_completion_tokens":5`), invalid, "max_tokens",
+		},
+		"max_tokens zero":             {chatBody(aliasEcho, `"max_tokens":0`), invalid, "max_tokens"},
+		"max_completion_tokens zero":  {chatBody(aliasEcho, `"max_completion_tokens":0`), invalid, "max_completion_tokens"},
+		"max_tokens fraction":         {chatBody(aliasEcho, `"max_tokens":1.5`), invalid, "max_tokens"},
+		"n two":                       {chatBody(aliasEcho, `"n":2`), unsupported, "n"},
+		"n zero":                      {chatBody(aliasEcho, `"n":0`), invalid, "n"},
+		"unknown field functions":     {chatBody(aliasEcho, `"functions":[]`), unsupported, "functions"},
+		"client reasoning_effort":     {chatBody(aliasEcho, `"reasoning_effort":"high"`), unsupported, "reasoning_effort"},
+		"tools":                       {chatBody(aliasEcho, `"tools":[{"type":"function"}]`), unsupported, "tools"},
+		"tool_choice auto":            {chatBody(aliasEcho, `"tool_choice":"auto"`), unsupported, "tool_choice"},
+		"tool_choice object":          {chatBody(aliasEcho, `"tool_choice":{"type":"function"}`), unsupported, "tool_choice"},
+		"response_format json_object": {chatBody(aliasEcho, `"response_format":{"type":"json_object"}`), unsupported, "response_format"},
+		"logprobs true":               {chatBody(aliasEcho, `"logprobs":true`), unsupported, "logprobs"},
+		"store true":                  {chatBody(aliasEcho, `"store":true`), unsupported, "store"},
+		"message tool_calls": {
+			withMsg(`{"role":"assistant","content":"x","tool_calls":[]}`), unsupported, "messages[0].tool_calls",
+		},
+		"role tool":     {withMsg(`{"role":"tool","content":"x"}`), unsupported, "messages[0].role"},
+		"role function": {withMsg(`{"role":"function","content":"x"}`), unsupported, "messages[0].role"},
+		"role robot":    {withMsg(`{"role":"robot","content":"x"}`), invalid, "messages[0].role"},
+		"missing role":  {withMsg(`{"content":"x"}`), invalid, "messages[0].role"},
+		"second message bad role": {
+			withMsg(`{"role":"user","content":"x"},{"role":"robot","content":"y"}`), invalid, "messages[1].role",
+		},
+		"missing content": {withMsg(`{"role":"user"}`), invalid, "messages[0].content"},
+		"null content":    {withMsg(`{"role":"user","content":null}`), invalid, "messages[0].content"},
+		"empty parts":     {withMsg(`{"role":"user","content":[]}`), invalid, "messages[0].content"},
+		"image_url part": {
+			withMsg(`{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://x"}}]}`),
+			unsupported, "messages[0].content[0].type",
+		},
+		"second part image": {
+			withMsg(`{"role":"user","content":[{"type":"text","text":"a"},{"type":"image_url"}]}`),
+			unsupported, "messages[0].content[1].type",
+		},
+		"text part without text": {
+			withMsg(`{"role":"user","content":[{"type":"text"}]}`), invalid, "messages[0].content[0].text",
+		},
+		"empty name": {withMsg(`{"role":"user","content":"x","name":""}`), invalid, "messages[0].name"},
+		"name too long": {
+			withMsg(`{"role":"user","content":"x","name":"` + strings.Repeat("n", 65) + `"}`), invalid, "messages[0].name",
+		},
+		"stream true":                   {chatBody(aliasEcho, `"stream":true`), unsupported, "stream"},
+		"stream_options without stream": {chatBody(aliasEcho, `"stream_options":{"include_usage":true}`), invalid, "stream_options"},
+		"stop five items": {
+			chatBody(aliasEcho, `"stop":["a","b","c","d","e"]`), invalid, "stop",
+		},
+		"stop empty list":   {chatBody(aliasEcho, `"stop":[]`), invalid, "stop"},
+		"stop empty string": {chatBody(aliasEcho, `"stop":""`), invalid, "stop"},
+		"user too long":     {chatBody(aliasEcho, `"user":"`+strings.Repeat("u", 257)+`"`), invalid, "user"},
+		"body over 1 MiB": {
+			withMsg(`{"role":"user","content":"` + strings.Repeat("x", 1<<20) + `"}`), invalid, "",
+		},
+		"n fraction":                     {chatBody(aliasEcho, `"n":1.5`), invalid, "n"},
+		"n string":                       {chatBody(aliasEcho, `"n":"1"`), invalid, "n"},
+		"max_tokens string":              {chatBody(aliasEcho, `"max_tokens":"5"`), invalid, "max_tokens"},
+		"max_completion_tokens fraction": {chatBody(aliasEcho, `"max_completion_tokens":1.5`), invalid, "max_completion_tokens"},
+		"max_tokens negative float":      {chatBody(aliasEcho, `"max_tokens":-1.0`), invalid, "max_tokens"},
+		"seed fraction":                  {chatBody(aliasEcho, `"seed":1.5`), invalid, "seed"},
+		"seed string":                    {chatBody(aliasEcho, `"seed":"5"`), invalid, "seed"},
+		"seed beyond int64":              {chatBody(aliasEcho, `"seed":1e19`), invalid, "seed"},
+		"tool_choice required":           {chatBody(aliasEcho, `"tool_choice":"required"`), unsupported, "tool_choice"},
+		"tool_choice number":             {chatBody(aliasEcho, `"tool_choice":5`), invalid, "tool_choice"},
+		"tool_choice bool":               {chatBody(aliasEcho, `"tool_choice":true`), invalid, "tool_choice"},
+		"tool_choice list":               {chatBody(aliasEcho, `"tool_choice":[]`), invalid, "tool_choice"},
+		"tools object":                   {chatBody(aliasEcho, `"tools":{}`), invalid, "tools"},
+		"response_format empty":          {chatBody(aliasEcho, `"response_format":{}`), invalid, "response_format.type"},
+		"response_format null type":      {chatBody(aliasEcho, `"response_format":{"type":null}`), invalid, "response_format.type"},
+		"response_format number type":    {chatBody(aliasEcho, `"response_format":{"type":5}`), invalid, "response_format.type"},
+		"response_format string":         {chatBody(aliasEcho, `"response_format":"text"`), invalid, "response_format"},
+		"response_format extra key": {
+			chatBody(aliasEcho, `"response_format":{"type":"text","x":1}`), unsupported, "response_format.x",
+		},
+		"content part cache_control": {
+			withMsg(`{"role":"user","content":[{"type":"text","text":"a","cache_control":{"type":"ephemeral"}}]}`),
+			unsupported, "messages[0].content[0].cache_control",
+		},
+		"unknown message field": {withMsg(`{"role":"user","content":"x","audio":{}}`), unsupported, "messages[0].audio"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, setup{})
+			rec := e.post(t, tc.body, nil)
+			wantError(t, rec, http.StatusBadRequest, apierror.TypeInvalidRequest, tc.code, tc.param, false)
+			e.noEvents(t)
+		})
+	}
+}
+
+// Many OpenAI clients send the no-op values of unsupported features by default; they
+// must pass, as must null fields and the boundaries of the schema.
+func TestAcceptedRequests(t *testing.T) {
+	cases := map[string]string{
+		"gateway.yaml no-op defaults": chatBody(aliasEcho,
+			`"tools":[],"tool_choice":"none","parallel_tool_calls":true,"response_format":{"type":"text"},`+
+				`"logprobs":false,"store":false`),
+		"stream false and null options": chatBody(aliasEcho, `"stream":false,"stream_options":null`),
+		"n one":                         chatBody(aliasEcho, `"n":1`),
+		"null optional fields": chatBody(aliasEcho,
+			`"temperature":null,"top_p":null,"stop":null,"seed":null,"max_tokens":null,"n":null,"tools":null,"user":null`),
+		"all sampling fields": chatBody(aliasEcho,
+			`"temperature":2,"top_p":0,"presence_penalty":-2,"frequency_penalty":2,"seed":42,"stop":["a","b","c","d"]`),
+		"stop as a string":      chatBody(aliasEcho, `"stop":"END"`),
+		"max_completion_tokens": chatBody(aliasEcho, `"max_completion_tokens":100`),
+		"developer role and name": `{"model":"default-chat","messages":[
+			{"role":"developer","content":"x"},{"role":"user","content":"y","name":"bob"},
+			{"role":"assistant","content":"z"},{"role":"user","content":"w"}]}`,
+		"body just under 1 MiB": `{"model":"default-chat","messages":[{"role":"user","content":"` +
+			strings.Repeat("x", 1<<20-100) + `"}]}`,
+		"stream and tool_choice null": chatBody(aliasEcho, `"stream":null,"tool_choice":null`),
+		"integral floats":             chatBody(aliasEcho, `"n":1.0,"max_tokens":1e3,"seed":1e3`),
+		"max_completion_tokens 1.0":   chatBody(aliasEcho, `"max_completion_tokens":1.0`),
+		"response_format null":        chatBody(aliasEcho, `"response_format":null`),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, setup{})
+			wantCompletion(t, e.post(t, body, nil))
+			if ev := e.oneEvent(t); ev.Outcome != store.OutcomeSuccess {
+				t.Errorf("outcome = %q", ev.Outcome)
+			}
+		})
+	}
+}
+
+func TestTextPartsJoined(t *testing.T) {
+	e := newEnv(t, setup{})
+	body := `{"model":"default-chat","messages":[{"role":"user","content":[` +
+		`{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}`
+	_, content := wantCompletion(t, e.post(t, body, nil))
+	// The mock echoes the last user message; strings.Fields turns the newline into a space,
+	// so the exact join is checked on the adapter request below.
+	if content != "Mock answer: a b" {
+		t.Errorf("content = %q, want the echo of both parts", content)
+	}
+
+	e = newEnv(t, setup{})
+	wantCompletion(t, e.post(t, strings.Replace(body, aliasEcho, aliasFake, 1), nil))
+	calls := e.fake.calls()
+	if len(calls) != 1 || len(calls[0].Messages) != 1 || calls[0].Messages[0].Content != "a\nb" {
+		t.Errorf("adapter requests = %+v, want one message with content \"a\\nb\"", calls)
+	}
+}
+
+// A null optional field counts as unset, so it needs no capability.
+func TestNullFieldIsUnset(t *testing.T) {
+	e := newEnv(t, setup{})
+	wantCompletion(t, e.post(t, chatBody(aliasBare, `"temperature":null,"stop":null,"seed":null`), nil))
+	calls := e.fake.calls()
+	if len(calls) != 1 {
+		t.Fatalf("adapter calls = %d, want 1", len(calls))
+	}
+	if r := calls[0]; r.Temperature != nil || r.Stop != nil || r.Seed != nil {
+		t.Errorf("adapter request = %+v, want the null fields unset", r)
+	}
+
+	// The real mock-error model has no capabilities either: the request reaches it.
+	e = newEnv(t, setup{})
+	rec := e.post(t, chatBody(aliasError, `"temperature":null`), nil)
+	wantError(t, rec, http.StatusServiceUnavailable, apierror.TypeAPI, apierror.CodeProviderUnavailable, "", true)
+}
+
+func TestCapabilityCheck(t *testing.T) {
+	cases := map[string]struct {
+		body  string
+		param string
+	}{
+		"temperature on mock-error": {chatBody(aliasError, `"temperature":0.5`), "temperature"},
+		"name on mock-error": {
+			`{"model":"mock-error","messages":[{"role":"user","content":"x","name":"bob"}]}`, "messages[0].name",
+		},
+		"name on a later message": {
+			`{"model":"mock-error","messages":[{"role":"system","content":"x"},{"role":"user","content":"y","name":"bob"}]}`,
+			"messages[1].name",
+		},
+		"temperature on a bare model": {chatBody(aliasBare, `"temperature":0`), "temperature"},
+		"top_p":                       {chatBody(aliasBare, `"top_p":0.5`), "top_p"},
+		"stop":                        {chatBody(aliasBare, `"stop":"x"`), "stop"},
+		"seed":                        {chatBody(aliasBare, `"seed":1`), "seed"},
+		"presence_penalty":            {chatBody(aliasBare, `"presence_penalty":1`), "presence_penalty"},
+		"frequency_penalty":           {chatBody(aliasBare, `"frequency_penalty":1`), "frequency_penalty"},
+		"top_p on a model with only some capabilities": {
+			chatBody(aliasFake, `"temperature":1,"top_p":0.5`), "top_p",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, setup{})
+			rec := e.post(t, tc.body, nil)
+			wantError(t, rec, http.StatusBadRequest, apierror.TypeInvalidRequest,
+				apierror.CodeUnsupportedParameter, tc.param, false)
+			e.noEvents(t)
+			if n := len(e.fake.calls()); n != 0 {
+				t.Errorf("adapter calls = %d, want 0", n)
+			}
+		})
+	}
+}
+
+// Model and ReasoningEffort come from the catalog entry; the client fields reach the
+// adapter unchanged.
+func TestRoutingFromCatalog(t *testing.T) {
+	e := newEnv(t, setup{})
+	body := `{"model":"fake-chat","messages":[{"role":"system","content":"s"},{"role":"user","content":"u","name":"bob"}],` +
+		`"temperature":0.7,"stop":["END"],"max_tokens":42}`
+	c, content := wantCompletion(t, e.post(t, body, nil))
+	if c.Model != aliasFake {
+		t.Errorf("model = %q, want the alias %q", c.Model, aliasFake)
+	}
+	if content != "fake answer" || c.Usage.PromptTokens != 3 || c.Usage.CompletionTokens != 2 || c.Usage.TotalTokens != 5 {
+		t.Errorf("content %q, usage %+v; want the adapter's answer and 3/2/5", content, c.Usage)
+	}
+
+	calls := e.fake.calls()
+	if len(calls) != 1 {
+		t.Fatalf("adapter calls = %d, want 1", len(calls))
+	}
+	r := calls[0]
+	if r.Model != fakeModel || r.ReasoningEffort != fakeReasoning {
+		t.Errorf("Model %q, ReasoningEffort %q; want %q, %q", r.Model, r.ReasoningEffort, fakeModel, fakeReasoning)
+	}
+	if r.Temperature == nil || *r.Temperature != 0.7 {
+		t.Errorf("Temperature = %v, want 0.7", r.Temperature)
+	}
+	if r.MaxOutputTokens == nil || *r.MaxOutputTokens != 42 {
+		t.Errorf("MaxOutputTokens = %v, want 42", r.MaxOutputTokens)
+	}
+	if len(r.Stop) != 1 || r.Stop[0] != "END" {
+		t.Errorf("Stop = %v", r.Stop)
+	}
+	if r.TopP != nil || r.Seed != nil || r.PresencePenalty != nil || r.FrequencyPenalty != nil {
+		t.Errorf("unset fields were sent: %+v", r)
+	}
+	want := []provider.Message{{Role: "system", Content: "s"}, {Role: "user", Content: "u", Name: "bob"}}
+	if len(r.Messages) != len(want) || r.Messages[0] != want[0] || r.Messages[1] != want[1] {
+		t.Errorf("Messages = %+v, want %+v", r.Messages, want)
+	}
+
+	ev := e.oneEvent(t)
+	if ev.Provider != catalog.ProviderOllama || ev.Model != fakeModel || ev.Outcome != store.OutcomeSuccess {
+		t.Errorf("usage event = %+v, want provider ollama, model %q", ev, fakeModel)
+	}
+}
+
+func TestMaxCompletionTokensSent(t *testing.T) {
+	e := newEnv(t, setup{})
+	wantCompletion(t, e.post(t, chatBody(aliasBare, `"max_completion_tokens":7`), nil))
+	calls := e.fake.calls()
+	if len(calls) != 1 || calls[0].MaxOutputTokens == nil || *calls[0].MaxOutputTokens != 7 {
+		t.Errorf("adapter requests = %+v, want MaxOutputTokens 7", calls)
+	}
+	if calls[0].ReasoningEffort != "" {
+		t.Errorf("ReasoningEffort = %q, want empty for an entry without one", calls[0].ReasoningEffort)
+	}
+}
+
+func TestProviderUnavailable(t *testing.T) {
+	e := newEnv(t, setup{})
+	rec := e.post(t, chatBody(aliasError, ""), nil)
+	wantError(t, rec, http.StatusServiceUnavailable, apierror.TypeAPI, apierror.CodeProviderUnavailable, "", true)
+	ev := e.oneEvent(t)
+	if ev.Outcome != store.OutcomeError || ev.ErrorCode != string(provider.ClassProviderUnavailable) {
+		t.Errorf("usage event = %+v, want error / provider_unavailable", ev)
+	}
+	if ev.Provider != catalog.ProviderMock || ev.Model != mock.ModelError || ev.RequestID != reqID || ev.Attempt != 1 {
+		t.Errorf("usage event = %+v", ev)
+	}
+}
+
+// providerDetail is provider error text that must never reach the client.
+const providerDetail = "upstream said: secret-provider-detail"
+
+func TestProviderErrorMapping(t *testing.T) {
+	detail := errors.New(providerDetail)
+	cases := map[string]struct {
+		err        error
+		status     int
+		typ        string
+		code       string
+		retryable  bool
+		retryAfter string
+		usageCode  string
+	}{
+		"rate limited with Retry-After": {
+			err: &provider.Error{
+				Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 1500 * time.Millisecond,
+				Provider: "fake", Status: 429, Err: detail,
+			},
+			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,
+			retryable: true, retryAfter: "2", usageCode: "rate_limited",
+		},
+		"rate limited without Retry-After": {
+			err: &provider.Error{
+				Class: provider.ClassRateLimited, Retryable: true, Provider: "fake", Status: 429, Err: detail,
+			},
+			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,
+			retryable: true, usageCode: "rate_limited",
+		},
+		"wrapped rate limit": {
+			err: fmt.Errorf("call: %w", &provider.Error{
+				Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 3 * time.Second, Provider: "fake",
+			}),
+			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,
+			retryable: true, retryAfter: "3", usageCode: "rate_limited",
+		},
+		"FromStatus 429": {
+			err:    provider.FromStatus("fake", http.StatusTooManyRequests, "7", providerDetail),
+			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,
+			retryable: true, retryAfter: "7", usageCode: "rate_limited",
+		},
+		// A retryable provider_error (5xx, broken body) is transient: 503, but the call
+		// was sent, so the client must not retry.
+		"provider 500 is unavailable": {
+			err: &provider.Error{
+				Class: provider.ClassProviderError, Retryable: true, Provider: "fake", Status: 500, Err: detail,
+			},
+			status: http.StatusServiceUnavailable, typ: apierror.TypeAPI, code: apierror.CodeProviderUnavailable,
+			usageCode: "provider_unavailable",
+		},
+		"provider 500 forwards Retry-After": {
+			err: &provider.Error{
+				Class: provider.ClassProviderError, Retryable: true, Provider: "fake", Status: 500,
+				RetryAfter: 2 * time.Second,
+			},
+			status: http.StatusServiceUnavailable, typ: apierror.TypeAPI, code: apierror.CodeProviderUnavailable,
+			retryAfter: "2", usageCode: "provider_unavailable",
+		},
+		"FromStatus 503 with Retry-After": {
+			err:    provider.FromStatus("fake", http.StatusServiceUnavailable, "2", providerDetail),
+			status: http.StatusServiceUnavailable, typ: apierror.TypeAPI, code: apierror.CodeProviderUnavailable,
+			retryAfter: "2", usageCode: "provider_unavailable",
+		},
+		"provider 400 is final": {
+			err:    &provider.Error{Class: provider.ClassProviderError, Provider: "fake", Status: 400, Err: detail},
+			status: http.StatusBadGateway, typ: apierror.TypeAPI, code: apierror.CodeProviderError,
+			usageCode: "provider_error",
+		},
+		"FromStatus 404": {
+			err:    provider.FromStatus("fake", http.StatusNotFound, "3", providerDetail),
+			status: http.StatusBadGateway, typ: apierror.TypeAPI, code: apierror.CodeProviderError,
+			usageCode: "provider_error",
+		},
+		"provider 400 ignores Retry-After": {
+			err: &provider.Error{
+				Class: provider.ClassProviderError, Provider: "fake", Status: 400, RetryAfter: 5 * time.Second,
+			},
+			status: http.StatusBadGateway, typ: apierror.TypeAPI, code: apierror.CodeProviderError,
+			usageCode: "provider_error",
+		},
+		"unavailable, maybe sent": {
+			err: &provider.Error{
+				Class: provider.ClassProviderUnavailable, Retryable: true, Provider: "fake", Err: detail,
+			},
+			status: http.StatusServiceUnavailable, typ: apierror.TypeAPI, code: apierror.CodeProviderUnavailable,
+			usageCode: "provider_unavailable",
+		},
+		"unavailable, not sent": {
+			err: &provider.Error{
+				Class: provider.ClassProviderUnavailable, Retryable: true, Provider: "fake", NotSent: true,
+			},
+			status: http.StatusServiceUnavailable, typ: apierror.TypeAPI, code: apierror.CodeProviderUnavailable,
+			retryable: true, usageCode: "provider_unavailable",
+		},
+		"unavailable forwards Retry-After": {
+			err: &provider.Error{
+				Class: provider.ClassProviderUnavailable, Retryable: true, Provider: "fake", NotSent: true,
+				RetryAfter: 2500 * time.Millisecond,
+			},
+			status: http.StatusServiceUnavailable, typ: apierror.TypeAPI, code: apierror.CodeProviderUnavailable,
+			retryable: true, retryAfter: "3", usageCode: "provider_unavailable",
+		},
+		"provider timeout before the request deadline": {
+			err:    &provider.Error{Class: provider.ClassTimeout, Retryable: true, Provider: "fake", Err: detail},
+			status: http.StatusGatewayTimeout, typ: apierror.TypeTimeout, code: apierror.CodeTimeout,
+			usageCode: "timeout",
+		},
+		"plain error": {
+			err:    errors.New("boom " + providerDetail),
+			status: http.StatusBadGateway, typ: apierror.TypeAPI, code: apierror.CodeProviderError,
+			usageCode: "provider_error",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, setup{fn: func(context.Context, provider.ChatRequest) (provider.ChatResult, error) {
+				return provider.ChatResult{}, tc.err
+			}})
+			rec := e.post(t, chatBody(aliasFake, ""), nil)
+			wantError(t, rec, tc.status, tc.typ, tc.code, "", tc.retryable)
+			if got := rec.Header().Get("Retry-After"); got != tc.retryAfter {
+				t.Errorf("Retry-After = %q, want %q", got, tc.retryAfter)
+			}
+			for _, leak := range []string{"secret-provider-detail", "boom", "fake:"} {
+				if strings.Contains(rec.Body.String(), leak) {
+					t.Errorf("body leaks the provider error %q: %s", leak, rec.Body)
+				}
+			}
+			ev := e.oneEvent(t)
+			if ev.Outcome != store.OutcomeError || ev.ErrorCode != tc.usageCode || ev.Model != fakeModel {
+				t.Errorf("usage event = %+v, want error / %s", ev, tc.usageCode)
+			}
+		})
+	}
+}
+
+// The reply is written and flushed before the usage insert, so a slow insert cannot
+// delay it: net/http holds a small unflushed body until the handler returns. The cases
+// run on synctest's fake clock, so the deadline case cannot expire before the call.
+func TestReplyBeforeUsage(t *testing.T) {
+	cases := map[string]struct {
+		alias string
+		fn    func(context.Context, provider.ChatRequest) (provider.ChatResult, error)
+	}{
+		"success":              {alias: aliasEcho},
+		"provider unavailable": {alias: aliasError},
+		"provider error": {alias: aliasFake, fn: func(context.Context, provider.ChatRequest) (provider.ChatResult, error) {
+			return provider.ChatResult{}, &provider.Error{Class: provider.ClassProviderError, Status: 400, Provider: "fake"}
+		}},
+		"deadline exceeded": {alias: aliasFake, fn: waitForContext},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t, setup{fn: tc.fn})
+				rec := e.post(t, chatBody(tc.alias, ""), map[string]string{chatapi.DeadlineHeader: "50"})
+				e.oneEvent(t)
+				got := e.usage.repliesAtInsert()
+				want := reply{status: rec.Code, bodyLen: rec.Body.Len(), flushed: true}
+				if len(got) != 1 || got[0] != want || want.bodyLen == 0 {
+					t.Errorf("reply at insert = %+v, want the final, flushed reply %+v", got, want)
+				}
+				if name != "success" {
+					return
+				}
+				if cl := rec.Header().Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
+					t.Errorf("Content-Length = %q, want the body length %d", cl, rec.Body.Len())
+				}
+			})
+		})
+	}
+}
+
+// waitForContext blocks until ctx is done and returns its normalized error.
+func waitForContext(ctx context.Context, _ provider.ChatRequest) (provider.ChatResult, error) {
+	<-ctx.Done()
+	return provider.ChatResult{}, provider.FromContext(ctx, "fake")
+}
+
+// The deadline tests run on synctest's fake clock: a short budget then always expires
+// during the call, never before it, however loaded the machine is.
+func TestDeadlineExceeded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, setup{fn: waitForContext})
+		start := time.Now()
+		rec := e.post(t, chatBody(aliasFake, ""), map[string]string{chatapi.DeadlineHeader: "50"})
+		// The attempt was sent and may be billed, so the timeout is not retryable.
+		wantError(t, rec, http.StatusGatewayTimeout, apierror.TypeTimeout, apierror.CodeTimeout, "", false)
+		if waited := time.Since(start); waited != 50*time.Millisecond {
+			t.Errorf("reply after %v, want exactly the 50ms budget", waited)
+		}
+		ev := e.oneEvent(t)
+		if ev.Outcome != store.OutcomeError || ev.ErrorCode != string(provider.ClassTimeout) || ev.LatencyMs != 50 {
+			t.Errorf("usage event = %+v, want error / timeout after 50ms", ev)
+		}
+		if n := len(e.fake.calls()); n != 1 {
+			t.Errorf("adapter calls = %d, want 1", n)
+		}
+	})
+}
+
+// A plain (non-provider) error after the request deadline is still a timeout.
+func TestDeadlineExceededPlainError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, setup{fn: func(ctx context.Context, _ provider.ChatRequest) (provider.ChatResult, error) {
+			<-ctx.Done()
+			return provider.ChatResult{}, errors.New("read: i/o timeout")
+		}})
+		rec := e.post(t, chatBody(aliasFake, ""), map[string]string{chatapi.DeadlineHeader: "20"})
+		wantError(t, rec, http.StatusGatewayTimeout, apierror.TypeTimeout, apierror.CodeTimeout, "", false)
+		if ev := e.oneEvent(t); ev.ErrorCode != string(provider.ClassTimeout) {
+			t.Errorf("usage event = %+v, want timeout", ev)
+		}
+	})
+}
+
+func TestDeadlineBudget(t *testing.T) {
+	const maxDeadline = time.Second
+	cases := map[string]struct {
+		header string // "" means no header
+		want   time.Duration
+	}{
+		"no header":            {"", maxDeadline},
+		"below the maximum":    {"500", 500 * time.Millisecond},
+		"one millisecond":      {"1", time.Millisecond},
+		"equal to the maximum": {"1000", maxDeadline},
+		"above the maximum":    {"999999", maxDeadline},
+		"max int64":            {"9223372036854775807", maxDeadline},
+		"overflows int64":      {"99999999999999999999", maxDeadline},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			// The fake clock stands still while the handler runs, so even a 1ms budget is
+			// still open at the call, and the deadline is exact.
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t, setup{maxDeadline: maxDeadline})
+				var header map[string]string
+				if tc.header != "" {
+					header = map[string]string{chatapi.DeadlineHeader: tc.header}
+				}
+				start := time.Now()
+				rec := e.post(t, chatBody(aliasFake, ""), header)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d; body %s", rec.Code, rec.Body)
+				}
+				if d := e.fake.deadline(t); !d.Equal(start.Add(tc.want)) {
+					t.Errorf("deadline = start + %v, want start + %v", d.Sub(start), tc.want)
+				}
+			})
+		})
+	}
+}
+
+func TestInvalidDeadlineHeader(t *testing.T) {
+	for _, v := range []string{"abc", "0", "-5", "1.5", "5ms", "-99999999999999999999"} {
+		t.Run(v, func(t *testing.T) {
+			e := newEnv(t, setup{})
+			rec := e.post(t, chatBody(aliasFake, ""), map[string]string{chatapi.DeadlineHeader: v})
+			wantError(t, rec, http.StatusBadRequest, apierror.TypeInvalidRequest, apierror.CodeInvalidRequest,
+				chatapi.DeadlineHeader, false)
+			e.noEvents(t)
+			if n := len(e.fake.calls()); n != 0 {
+				t.Errorf("adapter calls = %d, want 0", n)
+			}
+		})
+	}
+}
+
+// A client that leaves during the call gets no reply, but the attempt is recorded with a
+// live context. A context error means cancelled; a real provider failure that raced the
+// disconnect keeps its own code.
+func TestClientGoneDuringCall(t *testing.T) {
+	cases := map[string]struct {
+		err       func(ctx context.Context) error
+		outcome   string
+		errorCode string
+	}{
+		"adapter reports cancelled": {
+			err:     func(ctx context.Context) error { return provider.FromContext(ctx, "fake") },
+			outcome: store.OutcomeCancelled, errorCode: "cancelled",
+		},
+		"plain error wrapping context.Canceled": {
+			err:     func(context.Context) error { return fmt.Errorf("read body: %w", context.Canceled) },
+			outcome: store.OutcomeCancelled, errorCode: "cancelled",
+		},
+		"provider 400": {
+			err: func(context.Context) error {
+				return &provider.Error{Class: provider.ClassProviderError, Provider: "fake", Status: 400}
+			},
+			outcome: store.OutcomeError, errorCode: "provider_error",
+		},
+		"provider 500": {
+			err: func(context.Context) error {
+				return &provider.Error{Class: provider.ClassProviderError, Retryable: true, Provider: "fake", Status: 500}
+			},
+			outcome: store.OutcomeError, errorCode: "provider_unavailable",
+		},
+		"plain non-context error": {
+			err:     func(context.Context) error { return errors.New("boom") },
+			outcome: store.OutcomeError, errorCode: "provider_error",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			e := newEnv(t, setup{fn: func(callCtx context.Context, _ provider.ChatRequest) (provider.ChatResult, error) {
+				cancel()
+				<-callCtx.Done()
+				return provider.ChatResult{}, tc.err(callCtx)
+			}})
+			rec := e.postCtx(ctx, t, chatBody(aliasFake, ""), nil)
+
+			if rec.Body.Len() != 0 {
+				t.Errorf("body = %q, want nothing written", rec.Body)
+			}
+			if rec.Header().Get("Content-Type") != "" || rec.Header().Get(apierror.ShouldRetryHeader) != "" ||
+				rec.Header().Get("Retry-After") != "" {
+				t.Errorf("headers %v; want no reply", rec.Header())
+			}
+			ev := e.oneEvent(t) // also checks the insert context was live
+			if ev.Outcome != tc.outcome || ev.ErrorCode != tc.errorCode {
+				t.Errorf("usage event = %+v, want %s / %s", ev, tc.outcome, tc.errorCode)
+			}
+			if ev.Model != fakeModel || ev.RequestID != reqID {
+				t.Errorf("usage event = %+v", ev)
+			}
+		})
+	}
+}
+
+// slowBody returns its JSON only after delay, like a client that uploads slowly.
+type slowBody struct {
+	r     *strings.Reader
+	delay time.Duration
+	once  sync.Once
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { <-time.After(b.delay) })
+	return b.r.Read(p)
+}
+
+// The budget counts from arrival: a body that takes longer than the deadline to read
+// leaves no time for the call. Nothing was sent, so the timeout is retryable.
+func TestDeadlineCountsFromArrival(t *testing.T) {
+	// synctest's fake clock makes the slow read instant and exact.
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, setup{})
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
+			&slowBody{r: strings.NewReader(chatBody(aliasFake, "")), delay: 60 * time.Millisecond})
+		req.Header.Set("Authorization", "Bearer lgw_test")
+		req.Header.Set(requestid.Header, reqID)
+		req.Header.Set(chatapi.DeadlineHeader, "20")
+		rec := httptest.NewRecorder()
+		e.h.ServeHTTP(rec, req)
+
+		wantError(t, rec, http.StatusGatewayTimeout, apierror.TypeTimeout, apierror.CodeTimeout, "", true)
+		if n := len(e.fake.calls()); n != 0 {
+			t.Errorf("adapter calls = %d, want 0", n)
+		}
+		e.noEvents(t)
+	})
+
+	// A read that ends within the budget leaves the rest of it for the call.
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, setup{})
+		start := time.Now()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
+			&slowBody{r: strings.NewReader(chatBody(aliasFake, "")), delay: 30 * time.Millisecond})
+		req.Header.Set("Authorization", "Bearer lgw_test")
+		req.Header.Set(chatapi.DeadlineHeader, "100")
+		rec := httptest.NewRecorder()
+		e.h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d; body %s", rec.Code, rec.Body)
+		}
+		if got, want := e.fake.deadline(t), start.Add(100*time.Millisecond); !got.Equal(want) {
+			t.Errorf("deadline = start + %v, want start + 100ms", got.Sub(start))
+		}
+	})
+}
+
+func TestIntegralFloatsSent(t *testing.T) {
+	e := newEnv(t, setup{})
+	wantCompletion(t, e.post(t, chatBody(aliasFake, `"n":1.0,"max_tokens":1e3,"seed":12.0`), nil))
+	calls := e.fake.calls()
+	if len(calls) != 1 {
+		t.Fatalf("adapter calls = %d, want 1", len(calls))
+	}
+	r := calls[0]
+	if r.MaxOutputTokens == nil || *r.MaxOutputTokens != 1000 || r.Seed == nil || *r.Seed != 12 {
+		t.Errorf("MaxOutputTokens %v, Seed %v; want 1000 and 12", r.MaxOutputTokens, r.Seed)
+	}
+}
+
+// Client-chosen names are cut to 64 runes in param and message, so a huge key cannot
+// blow up the error body.
+func TestLongNamesClipped(t *testing.T) {
+	ascii := strings.Repeat("k", 200)
+	runes := strings.Repeat("é", 200)
+	clipped := func(s string) string { return string([]rune(s)[:64]) + "…" }
+	cases := map[string]struct {
+		body    string
+		param   string
+		full    string // must not appear in the body
+		clipped string // must appear in the message
+	}{
+		"unknown top-level key": {
+			body: chatBody(aliasEcho, `"`+ascii+`":1`), param: clipped(ascii), full: ascii, clipped: clipped(ascii),
+		},
+		"unknown multibyte key": {
+			body: chatBody(aliasEcho, `"`+runes+`":1`), param: clipped(runes), full: runes, clipped: clipped(runes),
+		},
+		"unknown message key": {
+			body:  `{"model":"default-chat","messages":[{"role":"user","content":"x","` + ascii + `":1}]}`,
+			param: "messages[0]." + clipped(ascii), full: ascii, clipped: clipped(ascii),
+		},
+		"unknown content part key": {
+			body:  `{"model":"default-chat","messages":[{"role":"user","content":[{"type":"text","text":"a","` + ascii + `":1}]}]}`,
+			param: "messages[0].content[0]." + clipped(ascii), full: ascii, clipped: clipped(ascii),
+		},
+		"unsupported content part type": {
+			body:  `{"model":"default-chat","messages":[{"role":"user","content":[{"type":"` + ascii + `"}]}]}`,
+			param: "messages[0].content[0].type", full: ascii, clipped: clipped(ascii),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, setup{})
+			rec := e.post(t, tc.body, nil)
+			wantError(t, rec, http.StatusBadRequest, apierror.TypeInvalidRequest, apierror.CodeUnsupportedParameter,
+				tc.param, false)
+			var b errorBody
+			if err := json.Unmarshal(rec.Body.Bytes(), &b); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(b.Error.Message, tc.clipped) {
+				t.Errorf("message = %q, want it to contain the clipped name", b.Error.Message)
+			}
+			if strings.Contains(rec.Body.String(), tc.full) {
+				t.Errorf("body repeats the full 200-rune name: %s", rec.Body)
+			}
+		})
+	}
+
+	// A name of exactly 64 runes is kept whole.
+	exact := strings.Repeat("k", 64)
+	e := newEnv(t, setup{})
+	wantError(t, e.post(t, chatBody(aliasEcho, `"`+exact+`":1`), nil), http.StatusBadRequest,
+		apierror.TypeInvalidRequest, apierror.CodeUnsupportedParameter, exact, false)
+}
+
+// A client that left before the call makes no provider attempt.
+func TestClientGoneBeforeCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	e := newEnv(t, setup{})
+	rec := e.postCtx(ctx, t, chatBody(aliasFake, ""), nil)
+	if rec.Body.Len() != 0 {
+		t.Errorf("body = %q, want nothing written", rec.Body)
+	}
+	if n := len(e.fake.calls()); n != 0 {
+		t.Errorf("adapter calls = %d, want 0", n)
+	}
+	e.noEvents(t)
+}
+
+func TestUsageInsertFailure(t *testing.T) {
+	e := newEnv(t, setup{usageErr: errors.New("db down")})
+	_, content := wantCompletion(t, e.post(t, chatBody(aliasEcho, ""), nil))
+	if content != "Mock answer: hello there" {
+		t.Errorf("content = %q", content)
+	}
+	if events := e.events(t); len(events) != 1 {
+		t.Errorf("insert attempts = %d, want 1", len(events))
+	}
+
+	// A failed insert does not change an error reply either.
+	e = newEnv(t, setup{usageErr: errors.New("db down")})
+	wantError(t, e.post(t, chatBody(aliasError, ""), nil), http.StatusServiceUnavailable,
+		apierror.TypeAPI, apierror.CodeProviderUnavailable, "", true)
+}
+
+// Idempotent replay is not built yet, so any Idempotency-Key header, even an empty one,
+// is refused before the body is read: no provider call and no usage row.
+func TestIdempotencyKeyRejected(t *testing.T) {
+	const (
+		header  = "Idempotency-Key"
+		message = "Unsupported parameter: Idempotency-Key. Idempotent replay is not available yet; retry without the header."
+	)
+	tests := []struct {
+		name  string
+		alias string
+		value string
+	}{
+		{name: "with value on echo", alias: aliasEcho, value: "key-1"},
+		{name: "empty value on echo", alias: aliasEcho, value: ""},
+		{name: "with value on adapter model", alias: aliasFake, value: "key-1"},
+		{name: "empty value on adapter model", alias: aliasFake, value: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, setup{})
+			rec := e.post(t, chatBody(tc.alias, ""), map[string]string{header: tc.value})
+			wantError(t, rec, http.StatusBadRequest, apierror.TypeInvalidRequest, apierror.CodeUnsupportedParameter,
+				header, false)
+			var b errorBody
+			if err := json.Unmarshal(rec.Body.Bytes(), &b); err != nil {
+				t.Fatal(err)
+			}
+			if b.Error.Message != message {
+				t.Errorf("message = %q, want %q", b.Error.Message, message)
+			}
+			if n := len(e.fake.calls()); n != 0 {
+				t.Errorf("adapter calls = %d, want 0", n)
+			}
+			e.noEvents(t)
+		})
+	}
+}
+
+// The Idempotency-Key check sits after the deadline header check and before the body
+// is decoded.
+func TestIdempotencyKeyCheckOrder(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		header   map[string]string
+		wantCode string
+		param    string
+	}{
+		{
+			name:     "invalid deadline wins",
+			body:     chatBody(aliasEcho, ""),
+			header:   map[string]string{chatapi.DeadlineHeader: "abc", "Idempotency-Key": "key-1"},
+			wantCode: apierror.CodeInvalidRequest,
+			param:    chatapi.DeadlineHeader,
+		},
+		{
+			name:     "valid deadline passes to idempotency check",
+			body:     chatBody(aliasEcho, ""),
+			header:   map[string]string{chatapi.DeadlineHeader: "5000", "Idempotency-Key": "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter,
+			param:    "Idempotency-Key",
+		},
+		{
+			name:     "wins over bad JSON",
+			body:     `{"model":`,
+			header:   map[string]string{"Idempotency-Key": "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter,
+			param:    "Idempotency-Key",
+		},
+		{
+			name:     "wins over invalid field",
+			body:     chatBody(aliasEcho, `"temperature":"hot"`),
+			header:   map[string]string{"Idempotency-Key": ""},
+			wantCode: apierror.CodeUnsupportedParameter,
+			param:    "Idempotency-Key",
+		},
+		{
+			name:     "wins over unknown model",
+			body:     chatBody("no-such-model", ""),
+			header:   map[string]string{"Idempotency-Key": "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter,
+			param:    "Idempotency-Key",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, setup{})
+			rec := e.post(t, tc.body, tc.header)
+			wantError(t, rec, http.StatusBadRequest, apierror.TypeInvalidRequest, tc.wantCode, tc.param, false)
+			if n := len(e.fake.calls()); n != 0 {
+				t.Errorf("adapter calls = %d, want 0", n)
+			}
+			e.noEvents(t)
+		})
+	}
+}
+
+// Without auth.Middleware there is no principal: the handler refuses instead of
+// recording usage for nobody.
+func TestWithoutPrincipal(t *testing.T) {
+	e := newEnv(t, setup{})
+	usage := &usageRecorder{}
+	reg, err := provider.NewRegistry(catalog.Catalog{Models: []catalog.Entry{{
+		Alias: aliasFake, Provider: catalog.ProviderOllama, ProviderModel: fakeModel,
+	}}}, map[string]provider.ChatProvider{catalog.ProviderOllama: e.fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := requestid.Middleware(chatapi.New(reg, usage, time.Second, slog.New(slog.DiscardHandler)))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(chatBody(aliasFake, "")))
+	req.Header.Set(requestid.Header, reqID)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	wantError(t, rec, http.StatusUnauthorized, apierror.TypeAuthentication, apierror.CodeUnauthenticated, "", false)
+	if n := len(e.fake.calls()); n != 0 {
+		t.Errorf("adapter calls = %d, want 0", n)
+	}
+	if events, _ := usage.recorded(); len(events) != 0 {
+		t.Errorf("usage events = %+v, want none", events)
+	}
+}
+
+// The budget counts from chatapi.Arrival, which runs before auth, so a slow key lookup
+// uses it up. Nothing was sent, so the timeout is retryable.
+func TestBudgetCoversKeyLookup(t *testing.T) {
+	cases := map[string]struct {
+		budget, lookup time.Duration
+		arrival        bool
+		wantStatus     int
+		wantDeadline   time.Duration // from the start of the request; 0 for no call
+	}{
+		"lookup longer than the budget": {
+			budget: 100 * time.Millisecond, lookup: 150 * time.Millisecond, arrival: true,
+			wantStatus: http.StatusGatewayTimeout,
+		},
+		"lookup within the budget": {
+			budget: 150 * time.Millisecond, lookup: 100 * time.Millisecond, arrival: true,
+			wantStatus: http.StatusOK, wantDeadline: 150 * time.Millisecond,
+		},
+		// Without Arrival the handler counts from its own entry, after the lookup.
+		"no Arrival falls back to handler entry": {
+			budget: 100 * time.Millisecond, lookup: 150 * time.Millisecond,
+			wantStatus: http.StatusOK, wantDeadline: 250 * time.Millisecond,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t, setup{lookupDelay: tc.lookup, arrival: tc.arrival})
+				start := time.Now()
+				rec := e.post(t, chatBody(aliasFake, ""),
+					map[string]string{chatapi.DeadlineHeader: strconv.Itoa(int(tc.budget.Milliseconds()))})
+				if tc.wantStatus != http.StatusOK {
+					wantError(t, rec, tc.wantStatus, apierror.TypeTimeout, apierror.CodeTimeout, "", true)
+					if n := len(e.fake.calls()); n != 0 {
+						t.Errorf("adapter calls = %d, want 0", n)
+					}
+					e.noEvents(t)
+					return
+				}
+				wantCompletion(t, rec)
+				if d := e.fake.deadline(t); !d.Equal(start.Add(tc.wantDeadline)) {
+					t.Errorf("deadline = start + %v, want start + %v", d.Sub(start), tc.wantDeadline)
+				}
+			})
+		})
+	}
+}
+
+// deadlineWriter is a ResponseWriter with write-deadline support, as http.Server's is.
+// It records each deadline and how many were set before the reply started.
+type deadlineWriter struct {
+	header          http.Header
+	status          int
+	body            strings.Builder
+	deadlines       []time.Time
+	deadlinesAtSend int // deadlines set before the first WriteHeader or Write; -1 before it
+	flushed         bool
+}
+
+func newDeadlineWriter() *deadlineWriter {
+	return &deadlineWriter{header: http.Header{}, deadlinesAtSend: -1}
+}
+
+func (w *deadlineWriter) Header() http.Header { return w.header }
+
+func (w *deadlineWriter) WriteHeader(code int) {
+	if w.deadlinesAtSend < 0 {
+		w.deadlinesAtSend = len(w.deadlines)
+		w.status = code
+	}
+}
+
+func (w *deadlineWriter) Write(p []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	return w.body.Write(p)
+}
+
+func (w *deadlineWriter) SetWriteDeadline(d time.Time) error {
+	w.deadlines = append(w.deadlines, d)
+	return nil
+}
+
+func (w *deadlineWriter) Flush() { w.flushed = true }
+
+// A reply after the provider call gets a write deadline of now + 2s before its first
+// byte, so a client that stops reading cannot hold the handler (and the usage row).
+func TestReplyWriteDeadline(t *testing.T) {
+	cases := map[string]struct {
+		alias      string
+		fn         func(context.Context, provider.ChatRequest) (provider.ChatResult, error)
+		wantStatus int
+	}{
+		"success":              {alias: aliasEcho, wantStatus: http.StatusOK},
+		"provider unavailable": {alias: aliasError, wantStatus: http.StatusServiceUnavailable},
+		"provider 400": {
+			alias: aliasFake, wantStatus: http.StatusBadGateway,
+			fn: func(context.Context, provider.ChatRequest) (provider.ChatResult, error) {
+				return provider.ChatResult{}, &provider.Error{Class: provider.ClassProviderError, Status: 400, Provider: "fake"}
+			},
+		},
+		"deadline exceeded": {alias: aliasFake, fn: waitForContext, wantStatus: http.StatusGatewayTimeout},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t, setup{fn: tc.fn, arrival: true})
+				w := newDeadlineWriter()
+				e.h.ServeHTTP(w, chatRequest(t.Context(), chatBody(tc.alias, ""),
+					map[string]string{chatapi.DeadlineHeader: "50"}))
+				if w.status != tc.wantStatus || w.body.Len() == 0 || !w.flushed {
+					t.Fatalf("status %d, body %q, flushed %v; want %d with a flushed body",
+						w.status, w.body.String(), w.flushed, tc.wantStatus)
+				}
+				if w.deadlinesAtSend != 1 || len(w.deadlines) != 1 {
+					t.Fatalf("deadlines %v, %d before the reply; want one, set before it", w.deadlines, w.deadlinesAtSend)
+				}
+				// The fake clock stands still except while the adapter waits, so the reply
+				// starts right at the end of the call.
+				want := time.Now().Add(2 * time.Second)
+				if !w.deadlines[0].Equal(want) {
+					t.Errorf("write deadline = now + %v, want now + 2s", time.Until(w.deadlines[0]))
+				}
+				if n := len(e.events(t)); n != 1 {
+					t.Errorf("usage events = %d, want 1", n)
+				}
+			})
+		})
+	}
+}

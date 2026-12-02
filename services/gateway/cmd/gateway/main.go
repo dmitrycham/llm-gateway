@@ -2,8 +2,9 @@
 //
 // It serves the health probes on the internal listener (:8081) and the OpenAI-compatible
 // public listener (:8080, gateway.yaml). The public listener authenticates application
-// API keys; its routes come with LGW-36 and LGW-37. At startup it also loads the model
-// catalog and builds the provider adapters, so a bad config fails at once.
+// API keys and serves POST /v1/chat/completions; streaming comes with LGW-37. At startup
+// it also loads the model catalog and builds the provider adapters, so a bad config
+// fails at once.
 //
 // `gateway issue-key` creates a dev API key instead (issuekey.go).
 package main
@@ -24,6 +25,7 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/health"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
@@ -90,8 +92,9 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
-	// Built only to fail fast for now; the chat endpoints (LGW-36, LGW-37) will use it.
-	if _, err := newRegistry(cfg, logger); err != nil {
+	// Built before anything listens, so a bad catalog fails at once.
+	models, err := newRegistry(cfg, logger)
+	if err != nil {
 		return fmt.Errorf("models: %w", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -136,7 +139,7 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 		health.Handler(health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), readinessTimeout))
 	servers := []*http.Server{
 		newServer(internalHandler, logger),
-		newServer(publicHandler(db, logger), logger),
+		newServer(publicHandler(db, chatapi.New(models, db, cfg.MaxDeadline, logger), logger), logger),
 	}
 	serveErr := make(chan error, len(servers))
 	for i, ln := range []net.Listener{internalLn, publicLn} {
@@ -152,7 +155,12 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	stop()
 	logger.Info("shutting down")
 
-	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	// A chat request may run up to MaxDeadline, then writes its reply (at most 2s) and its
+	// usage row (at most 2s). Cutting it off would drop the row of a call the provider may
+	// bill, so drain for that long.
+	// Compose's stop_grace_period must stay above this.
+	drain := cfg.MaxDeadline + shutdownTimeout
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drain)
 	defer cancel()
 	for _, srv := range servers {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -169,13 +177,14 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 }
 
 // publicHandler serves the OpenAI-compatible listener. Every request needs an API key;
-// the routes come with LGW-36 and LGW-37, so an authenticated request gets 404 for now.
+// chat serves POST /v1/chat/completions, and any other route is 404.
 //
 // The listener is public, so an incoming traceparent is linked, not joined: a client must
 // not pick our trace IDs or sampling decision (as in go-api).
-func publicHandler(keys auth.KeyLookup, logger *slog.Logger) http.Handler {
+func publicHandler(keys auth.KeyLookup, chat http.Handler, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
-	h := requestid.Middleware(auth.Middleware(keys, logger)(mux))
+	mux.Handle("POST /v1/chat/completions", chat)
+	h := chatapi.Arrival(requestid.Middleware(auth.Middleware(keys, logger)(mux)))
 	return otelhttp.NewHandler(h, "gateway-public",
 		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }))
 }

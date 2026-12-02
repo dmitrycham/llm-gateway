@@ -145,6 +145,19 @@ func TestErrorAndUnknownModels(t *testing.T) {
 	}
 }
 
+// The error model fails before any call is made, so a retry cannot double-bill.
+func TestErrorModelNotSent(t *testing.T) {
+	a := New(0)
+	_, plainErr := a.Generate(t.Context(), req(ModelError, "x"))
+	_, streamErr := a.Stream(t.Context(), req(ModelError, "x"))
+	for mode, err := range map[string]error{"plain": plainErr, "stream": streamErr} {
+		var pe *provider.Error
+		if !errors.As(err, &pe) || !pe.NotSent || !pe.Retryable || pe.Class != provider.ClassProviderUnavailable {
+			t.Errorf("%s error model = %+v, want a retryable provider_unavailable with NotSent", mode, err)
+		}
+	}
+}
+
 func TestDeadlineAndCancel(t *testing.T) {
 	a := New(time.Hour) // every chunk waits on the context
 
