@@ -281,13 +281,22 @@ type errorBody struct {
 	RequestID string `json:"request_id"`
 }
 
+// sent returns the headers as they were when the reply started; rec.Header() would
+// also show headers set after WriteHeader, which never reach the client.
+func sent(rec *httptest.ResponseRecorder) http.Header {
+	res := rec.Result()
+	defer res.Body.Close()
+	return res.Header
+}
+
 // wantError checks an error response. param "" means a null param.
 func wantError(t *testing.T, rec *httptest.ResponseRecorder, status int, typ, code, param string, retryable bool) {
 	t.Helper()
 	if rec.Code != status {
 		t.Fatalf("status = %d, want %d; body %s", rec.Code, status, rec.Body)
 	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+	h := sent(rec)
+	if ct := h.Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type = %q", ct)
 	}
 	var b errorBody
@@ -307,13 +316,13 @@ func wantError(t *testing.T, rec *httptest.ResponseRecorder, status int, typ, co
 		t.Error("empty error message")
 	}
 	// Every error reply is sent with its length, so a flush keeps it unchunked.
-	if cl := rec.Header().Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
+	if cl := h.Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
 		t.Errorf("Content-Length = %q, want the body length %d", cl, rec.Body.Len())
 	}
 	if b.RequestID != reqID {
 		t.Errorf("request_id = %q, want %q", b.RequestID, reqID)
 	}
-	if got, want := rec.Header().Get(apierror.ShouldRetryHeader), fmt.Sprint(retryable); got != want {
+	if got, want := h.Get(apierror.ShouldRetryHeader), fmt.Sprint(retryable); got != want {
 		t.Errorf("%s = %q, want %q", apierror.ShouldRetryHeader, got, want)
 	}
 }
@@ -343,7 +352,7 @@ func wantCompletion(t *testing.T, rec *httptest.ResponseRecorder) (completion, s
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body)
 	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+	if ct := sent(rec).Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type = %q", ct)
 	}
 	var c completion
@@ -889,7 +898,7 @@ func TestProviderErrorMapping(t *testing.T) {
 			}})
 			rec := e.post(t, chatBody(aliasFake, ""), nil)
 			wantError(t, rec, tc.status, tc.typ, tc.code, "", tc.retryable)
-			if got := rec.Header().Get("Retry-After"); got != tc.retryAfter {
+			if got := sent(rec).Get("Retry-After"); got != tc.retryAfter {
 				t.Errorf("Retry-After = %q, want %q", got, tc.retryAfter)
 			}
 			for _, leak := range []string{"secret-provider-detail", "boom", "fake:"} {
@@ -934,7 +943,7 @@ func TestReplyBeforeUsage(t *testing.T) {
 				}
 				// With Content-Length the flushed reply is complete; a chunked one would end
 				// only when the handler returns, after the insert.
-				if cl := rec.Header().Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
+				if cl := sent(rec).Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
 					t.Errorf("Content-Length = %q, want the body length %d", cl, rec.Body.Len())
 				}
 			})
@@ -1062,7 +1071,7 @@ func TestProviderReplyAtDeadline(t *testing.T) {
 				}})
 				rec := e.post(t, chatBody(aliasFake, ""), map[string]string{chatapi.DeadlineHeader: "50"})
 				wantError(t, rec, tc.status, tc.typ, tc.code, "", tc.retryable)
-				if got := rec.Header().Get("Retry-After"); got != tc.retryAfter {
+				if got := sent(rec).Get("Retry-After"); got != tc.retryAfter {
 					t.Errorf("Retry-After = %q, want %q", got, tc.retryAfter)
 				}
 				ev := e.oneEvent(t)
@@ -1110,6 +1119,46 @@ func TestDeadlineBudget(t *testing.T) {
 			// still open at the call, and the deadline is exact.
 			synctest.Test(t, func(t *testing.T) {
 				e := newEnv(t, setup{maxDeadline: maxDeadline})
+				var header map[string]string
+				if tc.header != "" {
+					header = map[string]string{chatapi.DeadlineHeader: tc.header}
+				}
+				start := time.Now()
+				rec := e.post(t, chatBody(aliasFake, ""), header)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d; body %s", rec.Code, rec.Body)
+				}
+				if d := e.fake.deadline(t); !d.Equal(start.Add(tc.want)) {
+					t.Errorf("deadline = start + %v, want start + %v", d.Sub(start), tc.want)
+				}
+			})
+		})
+	}
+}
+
+// The header is in whole milliseconds, but the maximum may be finer: the budget is the
+// smaller of the two at full precision.
+func TestDeadlineBudgetPrecision(t *testing.T) {
+	cases := map[string]struct {
+		max    time.Duration
+		header string // "" means no header
+		want   time.Duration
+	}{
+		"1ms under a 1.5ms maximum":    {1500 * time.Microsecond, "1", time.Millisecond},
+		"2ms over a 1.5ms maximum":     {1500 * time.Microsecond, "2", 1500 * time.Microsecond},
+		"no header, 1.5ms maximum":     {1500 * time.Microsecond, "", 1500 * time.Microsecond},
+		"overflow, 1.5ms maximum":      {1500 * time.Microsecond, "99999999999999999999", 1500 * time.Microsecond},
+		"equal to a 60s maximum":       {time.Minute, "60000", time.Minute},
+		"just above a 60s maximum":     {time.Minute, "60001", time.Minute},
+		"just below a 60s maximum":     {time.Minute, "59999", 59999 * time.Millisecond},
+		"max int64 with 60s maximum":   {time.Minute, "9223372036854775807", time.Minute},
+		"1000ms under 1.0001s maximum": {time.Second + 100*time.Microsecond, "1000", time.Second},
+		"1001ms over 1.0001s maximum":  {time.Second + 100*time.Microsecond, "1001", time.Second + 100*time.Microsecond},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t, setup{maxDeadline: tc.max})
 				var header map[string]string
 				if tc.header != "" {
 					header = map[string]string{chatapi.DeadlineHeader: tc.header}
@@ -1301,6 +1350,8 @@ func TestSeedExact(t *testing.T) {
 		{"1e18", 1000000000000000000},
 		{"0e3000000", 0},
 		{"-0e-99999999", 0},
+		{"0e99999999999999999999", 0},
+		{"-0.0e-99999999999999999999", 0},
 	}
 	for _, tc := range accepted {
 		t.Run("accepts "+tc.raw, func(t *testing.T) {
@@ -1319,7 +1370,7 @@ func TestSeedExact(t *testing.T) {
 	rejected := []string{
 		"1.5", "1.0000000000000001", "1e-1", "-1.5", "9223372036854775808", "-9223372036854775809",
 		"1e19", "92233720368547758080e-1", "1e999999999", "1e99999999999999999999", "1e-99999999999999999999",
-		"0e99999999999999999999", "1e3000000", `"5"`, "true", "[1]", "{}",
+		"1e3000000", `"5"`, "true", "[1]", "{}",
 	}
 	for _, raw := range rejected {
 		t.Run("rejects "+raw, func(t *testing.T) {
@@ -1596,6 +1647,7 @@ func TestBudgetCoversKeyLookup(t *testing.T) {
 // It records each deadline and how many were set before the reply started.
 type deadlineWriter struct {
 	header          http.Header
+	sent            http.Header // header at the first WriteHeader, as the client sees it
 	status          int
 	body            strings.Builder
 	deadlines       []time.Time
@@ -1613,6 +1665,7 @@ func (w *deadlineWriter) WriteHeader(code int) {
 	if w.deadlinesAtSend < 0 {
 		w.deadlinesAtSend = len(w.deadlines)
 		w.status = code
+		w.sent = w.header.Clone()
 	}
 }
 
@@ -1658,7 +1711,7 @@ func TestReplyWriteDeadline(t *testing.T) {
 					t.Fatalf("status %d, body %q, flushed %v; want %d with a flushed body",
 						w.status, w.body.String(), w.flushed, tc.wantStatus)
 				}
-				if cl := w.header.Get("Content-Length"); cl != strconv.Itoa(w.body.Len()) {
+				if cl := w.sent.Get("Content-Length"); cl != strconv.Itoa(w.body.Len()) {
 					t.Errorf("Content-Length = %q, want the body length %d", cl, w.body.Len())
 				}
 				if w.deadlinesAtSend != 1 || len(w.deadlines) != 1 {

@@ -69,10 +69,10 @@ func TestWrite(t *testing.T) {
 			if rec.Code != tc.status {
 				t.Errorf("status = %d, want %d", rec.Code, tc.status)
 			}
-			if got := rec.Header().Get("Content-Type"); got != "application/json" {
+			if got := sent(rec).Get("Content-Type"); got != "application/json" {
 				t.Errorf("Content-Type = %q, want application/json", got)
 			}
-			if got := rec.Header().Get(apierror.ShouldRetryHeader); got != tc.wantRetry {
+			if got := sent(rec).Get(apierror.ShouldRetryHeader); got != tc.wantRetry {
 				t.Errorf("%s = %q, want %q", apierror.ShouldRetryHeader, got, tc.wantRetry)
 			}
 			wantSized(t, rec)
@@ -168,10 +168,10 @@ func TestWriteUnmarshalableDetails(t *testing.T) {
 			if rec.Code != http.StatusBadGateway {
 				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadGateway)
 			}
-			if got, want := rec.Header().Get(apierror.ShouldRetryHeader), strconv.FormatBool(tc.retryable); got != want {
+			if got, want := sent(rec).Get(apierror.ShouldRetryHeader), strconv.FormatBool(tc.retryable); got != want {
 				t.Errorf("%s = %q, want %q", apierror.ShouldRetryHeader, got, want)
 			}
-			if got := rec.Header().Get("Content-Type"); got != "application/json" {
+			if got := sent(rec).Get("Content-Type"); got != "application/json" {
 				t.Errorf("Content-Type = %q, want application/json", got)
 			}
 			wantSized(t, rec)
@@ -203,11 +203,19 @@ func TestWriteUnmarshalableDetails(t *testing.T) {
 	}
 }
 
+// sent returns the headers as they were when the reply started; rec.Header() would
+// also show headers set after WriteHeader, which never reach the client.
+func sent(rec *httptest.ResponseRecorder) http.Header {
+	res := rec.Result()
+	defer res.Body.Close()
+	return res.Header
+}
+
 // wantSized checks that Content-Length is the body length and the body is one line.
 func wantSized(t *testing.T, rec *httptest.ResponseRecorder) {
 	t.Helper()
 	body := rec.Body.String()
-	if got, want := rec.Header().Get("Content-Length"), strconv.Itoa(len(body)); got != want {
+	if got, want := sent(rec).Get("Content-Length"), strconv.Itoa(len(body)); got != want {
 		t.Errorf("Content-Length = %q, want %q (the body length)", got, want)
 	}
 	if !strings.HasSuffix(body, "\n") || strings.Count(body, "\n") != 1 {

@@ -89,8 +89,10 @@ func New(models Resolver, usage UsageRecorder, maxDeadline time.Duration, logger
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// The client's budget counts from arrival, so the key lookup, reading and checking
-	// the body all use it; a request that spent it there never reaches the provider.
+	// The client's budget counts from arrival, so the time spent on the key lookup and on
+	// reading and checking the body is taken from it; a request that spent it there never
+	// reaches the provider. Those steps are not cut off when the budget ends: a slow body
+	// upload is bounded only by the server's ReadTimeout, and the 504 comes after it.
 	arrived := arrivedAt(r.Context())
 	ctx := r.Context()
 	reqID := requestid.FromContext(ctx)
@@ -185,10 +187,12 @@ func (h *Handler) deadline(v string) (time.Duration, *apierror.Error) {
 	if err != nil || ms < 1 {
 		return 0, invalid(DeadlineHeader, DeadlineHeader+" must be a positive integer")
 	}
-	if ms >= h.maxDeadline.Milliseconds() {
+	// Compare in whole milliseconds first, so the multiplication cannot overflow, then
+	// in full precision: a maximum such as 1500us must not grant a 1 ms request 1.5 ms.
+	if ms > h.maxDeadline.Milliseconds() {
 		return h.maxDeadline, nil
 	}
-	return time.Duration(ms) * time.Millisecond, nil
+	return min(time.Duration(ms)*time.Millisecond, h.maxDeadline), nil
 }
 
 // beforeCall answers a request whose context ended before the provider call. Nothing

@@ -64,11 +64,21 @@ func TestExactInt(t *testing.T) {
 		{"1e2097152", 0, false},
 		{"1e2097153", 0, false},
 		{"10e-2097153", 0, false},
-		// The exponent must still be a valid int, even for zero.
-		{"0e99999999999999999999", 0, false},
+		// A zero is accepted whatever the size of its exponent, but the exponent must
+		// still be well formed.
+		{"0e99999999999999999999", 0, true},
+		{"0e-99999999999999999999", 0, true},
+		{"0e+99999999999999999999", 0, true},
+		{"0.0E99999999999999999999", 0, true},
 		{"0e", 0, false},
 		{"0e+", 0, false},
+		{"0e-", 0, false},
 		{"0ex", 0, false},
+		{"0e+-1", 0, false},
+		{"0e1.0", 0, false},
+		{"0e1e1", 0, false},
+		{"0e 1", 0, false},
+		{"1e+-1", 0, false},
 		{`"5"`, 0, false},
 		{"true", 0, false},
 		{"null", 0, false},

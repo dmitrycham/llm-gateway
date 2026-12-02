@@ -447,19 +447,28 @@ func exactInt(s string) (int64, bool) {
 	if intPart == "" || !allDigits(digits) {
 		return 0, false
 	}
-	shift := 0
 	if hasExp {
-		e, err := strconv.Atoi(exp)
-		if err != nil {
+		expDigits := exp
+		if expDigits != "" && (expDigits[0] == '+' || expDigits[0] == '-') {
+			expDigits = expDigits[1:]
+		}
+		if !allDigits(expDigits) {
 			return 0, false
 		}
-		shift = e
 	}
 	// value = digits × 10^(shift - len(frac)); trailing zeros move into the exponent.
 	digits = strings.TrimLeft(digits, "0")
 	trimmed := strings.TrimRight(digits, "0")
 	if trimmed == "" {
-		return 0, true // zero, whatever the exponent
+		return 0, true // zero, whatever the exponent, even one too large for an int
+	}
+	shift := 0
+	if hasExp {
+		e, err := strconv.Atoi(exp)
+		if err != nil {
+			return 0, false // a nonzero value with such an exponent is never an int64
+		}
+		shift = e
 	}
 	// The body has at most maxBodyBytes digits, so a larger exponent can never give an
 	// int64; the bound also keeps the shift arithmetic below from overflowing.
