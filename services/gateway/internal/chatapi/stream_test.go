@@ -110,6 +110,27 @@ func frame(t *testing.T, data string) (string, sseChunk) {
 	if c.Choices == nil {
 		t.Fatalf("chunk %s: choices is null, want a list", data)
 	}
+	var raw struct {
+		Choices []json.RawMessage `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(data), &raw); err != nil {
+		t.Fatalf("chunk %s: %v", data, err)
+	}
+	// Every choice has exactly index 0, an object delta and finish_reason: a missing
+	// index would decode to 0 and a null delta to an empty map.
+	for _, rc := range raw.Choices {
+		wantKeys(t, "choice", rc, "index", "delta", "finish_reason")
+		var parts map[string]json.RawMessage
+		if err := json.Unmarshal(rc, &parts); err != nil {
+			t.Fatalf("choice %s: %v", rc, err)
+		}
+		if string(parts["index"]) != "0" {
+			t.Errorf("chunk %s: index = %s, want 0", data, parts["index"])
+		}
+		if d := bytes.TrimSpace(parts["delta"]); len(d) == 0 || d[0] != '{' {
+			t.Errorf("chunk %s: delta = %s, want an object", data, parts["delta"])
+		}
+	}
 	if len(c.Choices) == 0 {
 		var u struct {
 			PromptTokens     int `json:"prompt_tokens"`
@@ -136,7 +157,7 @@ func frame(t *testing.T, data string) (string, sseChunk) {
 	role, hasRole := ch.Delta["role"]
 	switch {
 	case ch.FinishReason != nil:
-		if len(ch.Delta) != 0 {
+		if ch.Delta == nil || len(ch.Delta) != 0 {
 			t.Errorf("chunk %s: finish chunk delta = %v, want {}", data, ch.Delta)
 		}
 		return "finish:" + *ch.FinishReason, c
@@ -366,29 +387,87 @@ func TestStreamRequestRouting(t *testing.T) {
 	})
 }
 
+// spyRecorder is a ResponseRecorder that logs every WriteHeader, Write and Flush call,
+// and the body length at each Flush. The first Flush takes firstFlush.
+type spyRecorder struct {
+	*httptest.ResponseRecorder
+	calls      []string
+	flushedAt  []int
+	firstFlush time.Duration
+}
+
+func newSpyRecorder() *spyRecorder { return &spyRecorder{ResponseRecorder: httptest.NewRecorder()} }
+
+func (r *spyRecorder) WriteHeader(code int) {
+	r.calls = append(r.calls, "header")
+	r.ResponseRecorder.WriteHeader(code)
+}
+
+func (r *spyRecorder) Write(p []byte) (int, error) {
+	r.calls = append(r.calls, "write")
+	return r.ResponseRecorder.Write(p)
+}
+
+func (r *spyRecorder) WriteString(s string) (int, error) {
+	r.calls = append(r.calls, "write")
+	return r.ResponseRecorder.WriteString(s)
+}
+
+func (r *spyRecorder) Flush() {
+	if len(r.flushedAt) == 0 && r.firstFlush > 0 {
+		<-time.After(r.firstFlush)
+	}
+	r.calls = append(r.calls, "flush")
+	r.flushedAt = append(r.flushedAt, r.Body.Len())
+	r.ResponseRecorder.Flush()
+}
+
+// flushed returns the body up to the last Flush: what the client has seen.
+func (r *spyRecorder) flushed() string {
+	if len(r.flushedAt) == 0 {
+		return ""
+	}
+	return r.Body.String()[:r.flushedAt[len(r.flushedAt)-1]]
+}
+
 // Nothing is committed before the first delta, and each chunk is flushed before the
 // next Recv, so the client sees it while the provider is still working.
 func TestStreamFlushesEachChunk(t *testing.T) {
 	type seen struct {
-		events  int
-		flushed bool
+		flushedEvents int // complete events up to the last Flush
+		unflushed     int // bytes written after the last Flush
 	}
 	var (
-		rec *httptest.ResponseRecorder
+		rec *spyRecorder
 		got []seen
 	)
 	texts := []string{"a", "b", "c"}
 	e := newEnv(t, setup{stream: &streamScript{res: stopped, recv: func(ctx context.Context, i int) (string, error) {
-		got = append(got, seen{events: strings.Count(rec.Body.String(), "data: "), flushed: rec.Flushed})
+		f := rec.flushed()
+		if f != "" && !strings.HasSuffix(f, "\n\n") {
+			t.Errorf("Recv %d: flushed body %q ends inside an event", i, f)
+		}
+		got = append(got, seen{flushedEvents: strings.Count(f, "\n\n"), unflushed: rec.Body.Len() - len(f)})
 		return words(texts...)(ctx, i)
 	}}})
-	rec = httptest.NewRecorder()
+	rec = newSpyRecorder()
 	e.h.ServeHTTP(rec, chatRequest(t.Context(), chatBody(aliasFake, `"stream":true`), nil))
-	wantFrames(t, recFrames(t, rec, aliasFake), []string{"role", "content:a", "content:b", "content:c", "finish:stop", "[DONE]"})
-	// Recv 0 runs before the 200; Recv i then follows the role chunk and i deltas.
-	want := []seen{{0, false}, {2, true}, {3, true}, {4, true}}
+	wantFrames(t, recFrames(t, rec.ResponseRecorder, aliasFake),
+		[]string{"role", "content:a", "content:b", "content:c", "finish:stop", "[DONE]"})
+	// Recv 0 runs before the 200; Recv i then follows the flushed role chunk and i deltas.
+	want := []seen{{0, 0}, {2, 0}, {3, 0}, {4, 0}}
 	if !slices.Equal(got, want) {
 		t.Errorf("reply at each Recv = %+v, want %+v", got, want)
+	}
+	// One flush per event, each right after it.
+	var ends []int
+	for i, c := range rec.Body.String() {
+		if c == '\n' && i > 0 && rec.Body.String()[i-1] == '\n' {
+			ends = append(ends, i+1)
+		}
+	}
+	if !slices.Equal(rec.flushedAt, ends) {
+		t.Errorf("flushes at body offsets %v, want one at the end of each event %v", rec.flushedAt, ends)
 	}
 }
 
@@ -498,9 +577,10 @@ func TestStreamClientGoneBeforeFirstByte(t *testing.T) {
 		<-callCtx.Done()
 		return provider.Broken(callCtx, "fake", callCtx.Err())
 	})}})
-	rec := e.postCtx(ctx, t, chatBody(aliasFake, `"stream":true`), nil)
-	if rec.Body.Len() != 0 || rec.Header().Get("Content-Type") != "" {
-		t.Errorf("reply %v %q, want nothing written", rec.Header(), rec.Body)
+	rec := newSpyRecorder()
+	e.h.ServeHTTP(rec, chatRequest(ctx, chatBody(aliasFake, `"stream":true`), nil))
+	if len(rec.calls) != 0 {
+		t.Errorf("writer calls = %q, want none", rec.calls)
 	}
 	wantOutcome(t, e.oneEvent(t), store.OutcomeCancelled, "cancelled")
 }
@@ -797,26 +877,30 @@ func TestStreamWriteDeadlines(t *testing.T) {
 func TestStreamWriteFailure(t *testing.T) {
 	// Events: 1 role, 2 "a", 3 "b", 4 finish, 5 usage, 6 [DONE]. want lists what the
 	// writer holds; after a failed flush that includes the unflushed event.
+	// Recv 0 ("a") runs before event 1, Recv 1 ("b") after event 2, and Recv 2 (io.EOF)
+	// after event 3, so recvs is the number of Recv calls before the failed event.
 	cases := map[string]struct {
 		failWrite, failFlush int
 		err                  error
 		want                 []string // events the client got
+		recvs                int
 	}{
-		"role chunk write":         {failWrite: 1, err: io.ErrClosedPipe},
-		"role chunk flush":         {failFlush: 1, err: io.ErrClosedPipe, want: []string{"role"}},
-		"content write":            {failWrite: 3, err: io.ErrClosedPipe, want: []string{"role", "content:a"}},
-		"content flush":            {failFlush: 2, err: io.ErrClosedPipe, want: []string{"role", "content:a"}},
-		"content deadline expired": {failWrite: 2, err: os.ErrDeadlineExceeded, want: []string{"role"}},
+		"role chunk write":         {failWrite: 1, err: io.ErrClosedPipe, recvs: 1},
+		"role chunk flush":         {failFlush: 1, err: io.ErrClosedPipe, want: []string{"role"}, recvs: 1},
+		"content write":            {failWrite: 3, err: io.ErrClosedPipe, want: []string{"role", "content:a"}, recvs: 2},
+		"content flush":            {failFlush: 2, err: io.ErrClosedPipe, want: []string{"role", "content:a"}, recvs: 1},
+		"content deadline expired": {failWrite: 2, err: os.ErrDeadlineExceeded, want: []string{"role"}, recvs: 1},
 		"finish chunk write": {
-			failWrite: 4, err: os.ErrDeadlineExceeded, want: []string{"role", "content:a", "content:b"},
+			failWrite: 4, err: os.ErrDeadlineExceeded, want: []string{"role", "content:a", "content:b"}, recvs: 3,
 		},
 		"usage chunk write": {
-			failWrite: 5, err: io.ErrClosedPipe, want: []string{"role", "content:a", "content:b", "finish:stop"},
+			failWrite: 5, err: io.ErrClosedPipe, want: []string{"role", "content:a", "content:b", "finish:stop"}, recvs: 3,
 		},
 		// [DONE] was written but never reached the client.
 		"[DONE] flush": {
 			failFlush: 6, err: io.ErrClosedPipe,
-			want: []string{"role", "content:a", "content:b", "finish:stop", "usage:3/2/5", "[DONE]"},
+			want:  []string{"role", "content:a", "content:b", "finish:stop", "usage:3/2/5", "[DONE]"},
+			recvs: 3,
 		},
 	}
 	for name, tc := range cases {
@@ -833,8 +917,9 @@ func TestStreamWriteFailure(t *testing.T) {
 				}
 				wantOutcome(t, e.oneEvent(t), store.OutcomeCancelled, "cancelled")
 				s := e.fake.stream(t)
-				if _, closes := s.counts(); closes != 1 {
-					t.Errorf("stream closed %d times, want once", closes)
+				if recvs, closes := s.counts(); recvs != tc.recvs || closes != 1 {
+					t.Errorf("Recv calls %d, closes %d; want %d and 1: no reading after the failed write",
+						recvs, closes, tc.recvs)
 				}
 				if s.ctx.Err() == nil {
 					t.Error("upstream context still live after the handler returned")
@@ -864,15 +949,18 @@ func attemptLogs(t *testing.T, logs *bytes.Buffer) []logRecord {
 }
 
 // The attempt log and the request span carry the time from arrival to the first flushed
-// chunk; an attempt that sent no chunk has none.
+// chunk; an attempt that sent no chunk has none. The interval must span the key lookup
+// (30ms, after chatapi.Arrival), the wait for the first delta (the mock's 20ms) and the
+// first flush (7ms): 57ms. A timer that starts in the handler or stops before the flush
+// reads less.
 func TestStreamTimeToFirstChunk(t *testing.T) {
 	cases := map[string]struct {
 		alias string
 		extra string
 		want  float64 // milliseconds; -1 means absent
 	}{
-		"stream":             {alias: aliasEcho, extra: `"stream":true`, want: 20},
-		"broken stream":      {alias: aliasBroken, extra: `"stream":true`, want: 20},
+		"stream":             {alias: aliasEcho, extra: `"stream":true`, want: 57},
+		"broken stream":      {alias: aliasBroken, extra: `"stream":true`, want: 57},
 		"failed before byte": {alias: aliasError, extra: `"stream":true`, want: -1},
 		"plain completion":   {alias: aliasEcho, want: -1},
 	}
@@ -883,10 +971,12 @@ func TestStreamTimeToFirstChunk(t *testing.T) {
 				spans := tracetest.NewSpanRecorder()
 				tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
 				ctx, span := tp.Tracer("test").Start(t.Context(), "request")
-				// The mock waits 20ms before each chunk, so the first one is flushed 20ms
-				// after arrival.
-				e := newEnv(t, setup{arrival: true, chunkDelay: 20 * time.Millisecond, logs: &logs})
-				e.postCtx(ctx, t, chatBody(tc.alias, tc.extra), nil)
+				e := newEnv(t, setup{
+					arrival: true, lookupDelay: 30 * time.Millisecond, chunkDelay: 20 * time.Millisecond, logs: &logs,
+				})
+				rec := newSpyRecorder()
+				rec.firstFlush = 7 * time.Millisecond
+				e.h.ServeHTTP(rec, chatRequest(ctx, chatBody(tc.alias, tc.extra), nil))
 				span.End()
 
 				recs := attemptLogs(t, &logs)
@@ -1127,7 +1217,7 @@ func TestStreamFirstDeltaAfterContextEnds(t *testing.T) {
 	cases := map[string]struct {
 		// first answers the first Recv; cancel cancels the client's request.
 		first     func(ctx context.Context, cancel context.CancelFunc) (string, error)
-		check     func(t *testing.T, rec *httptest.ResponseRecorder)
+		check     func(t *testing.T, rec *spyRecorder)
 		outcome   string
 		errorCode string
 	}{
@@ -1136,10 +1226,11 @@ func TestStreamFirstDeltaAfterContextEnds(t *testing.T) {
 				<-ctx.Done()
 				return "late", nil
 			},
-			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+			check: func(t *testing.T, rec *spyRecorder) {
 				t.Helper()
 				// The attempt was sent and may be billed, so the timeout is not retryable.
-				wantError(t, rec, http.StatusGatewayTimeout, apierror.TypeTimeout, apierror.CodeTimeout, "", false)
+				wantError(t, rec.ResponseRecorder, http.StatusGatewayTimeout, apierror.TypeTimeout, apierror.CodeTimeout,
+					"", false)
 			},
 			outcome: store.OutcomeError, errorCode: "timeout",
 		},
@@ -1149,10 +1240,10 @@ func TestStreamFirstDeltaAfterContextEnds(t *testing.T) {
 				<-ctx.Done()
 				return "late", nil
 			},
-			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+			check: func(t *testing.T, rec *spyRecorder) {
 				t.Helper()
-				if rec.Body.Len() != 0 || rec.Header().Get("Content-Type") != "" {
-					t.Errorf("reply %v %q, want nothing written", rec.Header(), rec.Body)
+				if len(rec.calls) != 0 {
+					t.Errorf("writer calls = %q, want none", rec.calls)
 				}
 			},
 			outcome: store.OutcomeCancelled, errorCode: "cancelled",
@@ -1162,9 +1253,9 @@ func TestStreamFirstDeltaAfterContextEnds(t *testing.T) {
 				<-ctx.Done()
 				return "", io.EOF
 			},
-			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+			check: func(t *testing.T, rec *spyRecorder) {
 				t.Helper()
-				wantFrames(t, recFrames(t, rec, aliasFake), []string{"role", "finish:stop", "[DONE]"})
+				wantFrames(t, recFrames(t, rec.ResponseRecorder, aliasFake), []string{"role", "finish:stop", "[DONE]"})
 			},
 			outcome: store.OutcomeSuccess,
 		},
@@ -1183,7 +1274,9 @@ func TestStreamFirstDeltaAfterContextEnds(t *testing.T) {
 						t.Errorf("Recv %d after the first", i)
 						return "", io.EOF
 					}}})
-				rec := e.postCtx(ctx, t, chatBody(aliasFake, `"stream":true`), map[string]string{chatapi.DeadlineHeader: "50"})
+				rec := newSpyRecorder()
+				e.h.ServeHTTP(rec, chatRequest(ctx, chatBody(aliasFake, `"stream":true`),
+					map[string]string{chatapi.DeadlineHeader: "50"}))
 
 				tc.check(t, rec)
 				if tc.outcome != store.OutcomeSuccess {
@@ -1192,7 +1285,7 @@ func TestStreamFirstDeltaAfterContextEnds(t *testing.T) {
 							t.Errorf("body contains %q: %s", bad, rec.Body)
 						}
 					}
-					if ct := sent(rec).Get("Content-Type"); ct == "text/event-stream" {
+					if ct := sent(rec.ResponseRecorder).Get("Content-Type"); ct == "text/event-stream" {
 						t.Error("SSE headers sent for a pre-byte failure")
 					}
 				}
