@@ -79,11 +79,16 @@ make smoke                    # scripts/smoke-test.sh
 |--------------|-------------------------------------|------------------------------------------|
 | `go-api`     | `http://127.0.0.1:8090/health/live` | Public API                               |
 | `postgres`   | `127.0.0.1:5432`                    | PostgreSQL 18 + pgvector                 |
-| `gateway`    | not published                       | Health probes only; `:8080` in Stage 2   |
+| `gateway`    | `http://127.0.0.1:8080`             | OpenAI-compatible API; needs an API key  |
 | `ai-service` | not published                       | Internal API (`internal-ai.yaml`)        |
 | `redis`      | not published                       | Rate limits and cache                    |
 | `api-docs`   | `http://127.0.0.1:8091`             | Swagger UI, `docs` profile only          |
 
+- `make dev-key` issues a gateway API key for local clients
+  (`Authorization: Bearer <key>`). The key is printed once; only its hash is stored.
+- `make test-db` runs the gateway DB tests against the running stack. It rolls the
+  `gateway` migrations down and up first, so it **deletes all `gateway.*` rows**,
+  including issued dev keys.
 - `migrate` runs once before the services start. It applies the `app`, `ai` and
   `gateway` migrations in that order as the `migrator` role, the owner of every object.
   Migrations live in `services/<service>/migrations` as

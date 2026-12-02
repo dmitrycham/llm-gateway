@@ -10,11 +10,17 @@ import (
 	"time"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
 // Defaults.
 const (
-	DefaultInternalAddr   = ":8081"
+	DefaultInternalAddr = ":8081"
+	DefaultPublicAddr   = ":8080"
+	// DefaultDatabaseURL has no password: pgx reads it from PGPASSWORD, so it never appears
+	// in a URL that an error message might print. connect_timeout: pgx has no default
+	// dial timeout, and an unreachable database must not hang requests.
+	DefaultDatabaseURL    = "postgres://gateway_service@postgres:5432/llm_gateway?sslmode=disable&connect_timeout=3"
 	DefaultPostgresAddr   = "postgres:5432"
 	DefaultLLMProvider    = catalog.ProviderOllama
 	DefaultOllamaBaseURL  = "http://host.docker.internal:11434"
@@ -25,6 +31,12 @@ const (
 type Config struct {
 	// InternalAddr is the internal listener address (GATEWAY_INTERNAL_ADDR).
 	InternalAddr string
+	// PublicAddr is the OpenAI-compatible listener address (GATEWAY_PUBLIC_ADDR).
+	PublicAddr string
+	// DatabaseURL is the PostgreSQL connection string of the gateway_service role
+	// (GATEWAY_DATABASE_URL). Missing settings such as the password come from the PG*
+	// environment variables.
+	DatabaseURL string
 	// PostgresAddr is the host:port the readiness probe dials (GATEWAY_POSTGRES_ADDR).
 	PostgresAddr string
 	// LLMProvider picks the embedded model catalog: ollama or mock (LLM_PROVIDER, the
@@ -47,6 +59,8 @@ type Config struct {
 func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		InternalAddr:   or(getenv("GATEWAY_INTERNAL_ADDR"), DefaultInternalAddr),
+		PublicAddr:     or(getenv("GATEWAY_PUBLIC_ADDR"), DefaultPublicAddr),
+		DatabaseURL:    or(getenv("GATEWAY_DATABASE_URL"), DefaultDatabaseURL),
 		PostgresAddr:   or(getenv("GATEWAY_POSTGRES_ADDR"), DefaultPostgresAddr),
 		LLMProvider:    or(strings.ToLower(getenv("LLM_PROVIDER")), DefaultLLMProvider),
 		ModelCatalog:   getenv("GATEWAY_MODEL_CATALOG"),
@@ -60,6 +74,10 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if u, err := url.Parse(cfg.OllamaBaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		errs = append(errs, fmt.Errorf("GATEWAY_OLLAMA_BASE_URL: want an absolute http(s) URL, got %q", cfg.OllamaBaseURL))
+	}
+	// The parse error is not wrapped: it may quote the URL, and a URL can hold a password.
+	if store.ParseDSN(cfg.DatabaseURL) != nil {
+		errs = append(errs, errors.New("GATEWAY_DATABASE_URL: invalid connection string"))
 	}
 	if v := getenv("GATEWAY_MOCK_CHUNK_DELAY"); v != "" {
 		d, err := time.ParseDuration(v)
