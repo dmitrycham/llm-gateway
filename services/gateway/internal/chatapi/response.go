@@ -39,12 +39,9 @@ type usage struct {
 
 // newCompletion builds the response for alias, the model name the client sent. The
 // contract makes usage required, so an unknown usage is sent as zeros.
-//
-// The ID will become the stored generation's ID with idempotency (ADR-009); until then
-// it is a fresh UUIDv7, unique across requests.
 func newCompletion(alias string, res provider.ChatResult, now time.Time) completion {
 	return completion{
-		ID:      "chatcmpl-" + uuid.Must(uuid.NewV7()).String(),
+		ID:      newCompletionID(),
 		Object:  "chat.completion",
 		Created: now.Unix(),
 		Model:   alias,
@@ -52,10 +49,22 @@ func newCompletion(alias string, res provider.ChatResult, now time.Time) complet
 			Message:      message{Role: provider.RoleAssistant, Content: res.Content},
 			FinishReason: res.FinishReason,
 		}},
-		Usage: usage{
-			PromptTokens:     res.Usage.InputTokens,
-			CompletionTokens: res.Usage.OutputTokens,
-			TotalTokens:      res.Usage.InputTokens + res.Usage.OutputTokens,
-		},
+		Usage: newUsage(res.Usage),
+	}
+}
+
+// newCompletionID returns the ID of one response, shared by all chunks of a stream.
+// It will become the stored generation's ID with idempotency (ADR-009); until then it
+// is a fresh UUIDv7, unique across requests.
+func newCompletionID() string {
+	return "chatcmpl-" + uuid.Must(uuid.NewV7()).String()
+}
+
+// newUsage converts provider counts; counts the provider did not report stay zero.
+func newUsage(u provider.Usage) usage {
+	return usage{
+		PromptTokens:     u.InputTokens,
+		CompletionTokens: u.OutputTokens,
+		TotalTokens:      u.InputTokens + u.OutputTokens,
 	}
 }

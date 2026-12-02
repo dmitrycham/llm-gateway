@@ -155,8 +155,8 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	stop()
 	logger.Info("shutting down")
 
-	// A chat request may run up to MaxDeadline, then writes its reply (at most 2s) and its
-	// usage row (at most 2s). Cutting it off would drop the row of a call the provider may
+	// A chat request may run up to MaxDeadline, then writes its reply or the rest of its
+	// stream (at most 2s past its deadline) and its usage row (at most 2s). Cutting it off would drop the row of a call the provider may
 	// bill, so drain for that long.
 	// Compose's stop_grace_period must stay above this.
 	drain := cfg.MaxDeadline + shutdownTimeout

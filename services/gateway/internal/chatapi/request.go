@@ -53,6 +53,9 @@ type chatInput struct {
 	alias string
 	req   provider.ChatRequest
 	uses  []capabilityUse
+	// stream selects the SSE reply; includeUsage adds the usage chunk before [DONE].
+	stream       bool
+	includeUsage bool
 }
 
 // checkCapabilities rejects a request that sets a field the model does not honour.
@@ -229,18 +232,32 @@ func decodeContent(raw json.RawMessage, param string) (string, *apierror.Error) 
 	return strings.Join(texts, "\n"), nil
 }
 
-func decodeStreaming(raw map[string]json.RawMessage, _ *chatInput) *apierror.Error {
+func decodeStreaming(raw map[string]json.RawMessage, in *chatInput) *apierror.Error {
 	stream, e := field[bool](raw, "stream")
 	if e != nil {
 		return e
 	}
-	if stream != nil && *stream {
-		// Until LGW-37: a clear error beats a JSON answer an SSE client cannot read.
-		return unsupported("stream", "stream=true is not supported yet")
+	in.stream = stream != nil && *stream
+	opts := raw["stream_options"]
+	if isNull(opts) {
+		return nil
 	}
-	if !isNull(raw["stream_options"]) {
+	if !in.stream {
 		return invalid("stream_options", "stream_options is only allowed with stream=true")
 	}
+	var o map[string]json.RawMessage
+	if err := json.Unmarshal(opts, &o); err != nil || o == nil {
+		return invalid("stream_options", "stream_options must be an object")
+	}
+	// StreamOptions is closed like the request itself (ADR-013).
+	if f, ok := firstUnknown(o, []string{"include_usage"}); ok {
+		return unsupported("stream_options."+f, "")
+	}
+	include, e := fieldAt[bool](o, "include_usage", "stream_options.include_usage")
+	if e != nil {
+		return e
+	}
+	in.includeUsage = include != nil && *include
 	return nil
 }
 

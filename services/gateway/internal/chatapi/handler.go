@@ -1,5 +1,6 @@
 // Package chatapi serves POST /v1/chat/completions on the public listener: the
-// OpenAI-compatible subset of gateway.yaml (ADR-013), without streaming for now (LGW-37).
+// OpenAI-compatible subset of gateway.yaml (ADR-013), as JSON or, with stream=true, as
+// Server-Sent Events (ADR-004).
 //
 // One request makes one provider attempt; retries and fallback come later (ADR-003).
 // Every attempt is recorded in gateway.llm_usage_events.
@@ -41,9 +42,11 @@ const Operation = "chat.completions"
 // outlives a client that already left.
 const usageWriteTimeout = 2 * time.Second
 
-// replyWriteTimeout bounds writing the reply. A client that stops reading must not hold
-// the handler before it records the attempt. Together with usageWriteTimeout it stays
-// within the 5s that shutdown drains beyond GATEWAY_MAX_DEADLINE (cmd/gateway).
+// replyWriteTimeout bounds writing the reply, and each SSE chunk of a stream. A client
+// that stops reading must not hold the handler before it records the attempt. A
+// stream's writes are also capped at the request deadline plus this timeout, so either
+// reply ends by then. Together with usageWriteTimeout it stays within the 5s that
+// shutdown drains beyond GATEWAY_MAX_DEADLINE (cmd/gateway).
 const replyWriteTimeout = 2 * time.Second
 
 type arrivalKey struct{}
@@ -112,12 +115,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		apierror.Write(w, r, http.StatusBadRequest, *e)
 		return
 	}
+	in, e := decodeRequest(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	// The key check needs the decoded body, because a stream gets its own error, but it
+	// still wins over every body error and over the model lookup.
 	if r.Header.Values(idempotencyKeyHeader) != nil {
-		apierror.Write(w, r, http.StatusBadRequest, *unsupported(idempotencyKeyHeader,
-			"Unsupported parameter: Idempotency-Key. Idempotent replay is not available yet; retry without the header."))
+		apierror.Write(w, r, http.StatusBadRequest, *idempotencyKeyError(e == nil && in.stream))
 		return
 	}
-	in, e := decodeRequest(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if e != nil {
 		apierror.Write(w, r, http.StatusBadRequest, *e)
 		return
@@ -148,11 +152,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a := attempt{principal: principal, requestID: reqID, route: route}
+	if in.stream {
+		h.serveStream(callCtx, w, r, a, in, req, arrived)
+		return
+	}
+
 	start := time.Now()
 	res, callErr := route.Adapter.Generate(callCtx, req)
-	latency := time.Since(start)
-
-	a := attempt{principal: principal, requestID: reqID, route: route, latency: latency}
+	a.latency = time.Since(start)
 	if callErr == nil {
 		// Reply first: the usage insert must not delay an answer that is already paid for.
 		limitWrite(w)
@@ -170,6 +178,18 @@ type attempt struct {
 	requestID string
 	route     provider.Route
 	latency   time.Duration
+	// ttfc is the time from arrival to the first flushed SSE chunk; zero when none was.
+	ttfc time.Duration
+}
+
+// idempotencyKeyError refuses an Idempotency-Key. A valid stream request gets the
+// contract's stream error (ADR-009); anything else gets the generic "not available yet".
+func idempotencyKeyError(stream bool) *apierror.Error {
+	if stream {
+		return invalid(idempotencyKeyHeader, "Idempotency-Key is not supported with stream=true")
+	}
+	return unsupported(idempotencyKeyHeader,
+		"Unsupported parameter: Idempotency-Key. Idempotent replay is not available yet; retry without the header.")
 }
 
 // deadline returns the time budget of the request: the header value, clamped to the
@@ -295,9 +315,14 @@ func mapError(pe *provider.Error, deadlineHit bool) mapped {
 // the response, because the provider call has already happened.
 func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode string) {
 	ms := min(a.latency.Milliseconds(), math.MaxInt32)
-	h.logger.InfoContext(ctx, "provider attempt",
+	attrs := []any{
 		"request_id", a.requestID, "model_alias", a.route.Entry.Alias, "provider", a.route.Entry.Provider,
-		"model", a.route.Entry.ProviderModel, "outcome", outcome, "error_code", errorCode, "latency_ms", ms)
+		"model", a.route.Entry.ProviderModel, "outcome", outcome, "error_code", errorCode, "latency_ms", ms,
+	}
+	if a.ttfc > 0 {
+		attrs = append(attrs, "time_to_first_chunk_ms", a.ttfc.Milliseconds())
+	}
+	h.logger.InfoContext(ctx, "provider attempt", attrs...)
 
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageWriteTimeout)
 	defer cancel()
