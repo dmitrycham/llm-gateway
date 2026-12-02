@@ -45,9 +45,9 @@ Server-Sent Events in the OpenAI chunk format.
   request context, records the attempt with the usage it actually received, and
   settles the reservation.
 - Usage is sent in the last chunk when the client asks for
-  `stream_options.include_usage` and the provider reports it. If the provider does not
-  report it, the gateway stores an estimate with an explicit status, not a made-up
-  number.
+  `stream_options.include_usage`. If the provider does not report it, the chunk is still
+  sent with zero counts, which mean "not reported" as in the JSON reply (ADR-013), and
+  the gateway stores an estimate with an explicit status, not a made-up number.
 - The Claude API stream events are translated into OpenAI chunks in the gateway.
 
 **RAG widget.** The widget keeps the synchronous `POST /api/v1/sessions/{id}/messages`.

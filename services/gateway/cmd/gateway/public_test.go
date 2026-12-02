@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -226,5 +229,133 @@ func TestPublicHandlerBudgetCoversLookup(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// pipeListener is an in-memory net.Listener: each dial is one net.Pipe, so a real
+// http.Server can be tested without binding a port.
+type pipeListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
+
+func (l *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+// usageCh hands every usage event to the test.
+type usageCh chan store.UsageEvent
+
+func (u usageCh) InsertUsageEvent(_ context.Context, e store.UsageEvent) (uuid.UUID, error) {
+	u <- e
+	return uuid.Must(uuid.NewV7()), nil
+}
+
+// A stream outlives the server's ReadTimeout: once the body is read, net/http clears
+// the read deadline (startBackgroundRead), so the request context is not cancelled
+// mid-stream. The production chain (publicHandler, newServer) also has to pass every
+// flush through.
+func TestPublicServerStreamOutlivesReadTimeout(t *testing.T) {
+	const (
+		readTimeout = 200 * time.Millisecond
+		chunkDelay  = 100 * time.Millisecond // four chunks: twice the read timeout
+	)
+	cat, err := catalog.Load(catalog.ProviderMock, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := provider.NewRegistry(cat, map[string]provider.ChatProvider{catalog.ProviderMock: mock.New(chunkDelay)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.DiscardHandler)
+	key, _, hash := apikey.Generate()
+	usage := make(usageCh, 1)
+	srv := newServer(publicHandler(fakeKeys{hash: hash}, chatapi.New(reg, usage, 10*time.Second, logger), logger), logger)
+	srv.ReadTimeout = readTimeout
+	ln := newPipeListener()
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	tr := &http.Transport{DialContext: ln.dial}
+	t.Cleanup(func() {
+		tr.CloseIdleConnections()
+		_ = srv.Close()
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway/v1/chat/completions",
+		strings.NewReader(`{"model":"default-chat","messages":[{"role":"user","content":"hello there"}],"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	start := time.Now()
+	res, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("status %d, Content-Type %q; want 200 text/event-stream", res.StatusCode, res.Header.Get("Content-Type"))
+	}
+	if res.ContentLength != -1 || res.ProtoMajor != 1 {
+		t.Errorf("Content-Length %d, protocol %s; want an unsized HTTP/1.1 stream", res.ContentLength, res.Proto)
+	}
+
+	var events []string
+	sc := bufio.NewScanner(res.Body)
+	for sc.Scan() {
+		if data, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
+			events = append(events, data)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("reading the stream after %d events: %v", len(events), err)
+	}
+	if elapsed := time.Since(start); elapsed <= readTimeout {
+		t.Fatalf("stream took %v, want longer than the %v read timeout", elapsed, readTimeout)
+	}
+	// Role, four words, finish, [DONE].
+	if len(events) != 7 || events[len(events)-1] != "[DONE]" {
+		t.Errorf("events = %q, want 7 ending with [DONE]", events)
+	}
+	if ev := <-usage; ev.Outcome != store.OutcomeSuccess || ev.ErrorCode != "" {
+		t.Errorf("usage event = %+v, want success", ev)
 	}
 }

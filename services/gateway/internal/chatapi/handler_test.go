@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -73,9 +74,32 @@ type usageRecorder struct {
 	replies []reply
 	rec     *httptest.ResponseRecorder // the response of the request being served
 	err     error                      // returned for every insert when set
+	order   *orderLog                  // gets "insert" for every insert when set
+}
+
+// orderLog records the order of calls across the fakes of one request.
+type orderLog struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (o *orderLog) add(call string) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.calls = append(o.calls, call)
+}
+
+func (o *orderLog) list() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.calls...)
 }
 
 func (u *usageRecorder) InsertUsageEvent(ctx context.Context, e store.UsageEvent) (uuid.UUID, error) {
+	u.order.add("insert")
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.events = append(u.events, e)
@@ -107,13 +131,16 @@ func (u *usageRecorder) recorded() ([]store.UsageEvent, []error) {
 	return append([]store.UsageEvent(nil), u.events...), append([]error(nil), u.ctxErrs...)
 }
 
-// fakeAdapter records every request and the deadline of its context, then runs fn.
+// fakeAdapter records every request and the deadline of its context, then runs fn, or
+// for a stream follows script.
 type fakeAdapter struct {
 	mu          sync.Mutex
 	fn          func(ctx context.Context, req provider.ChatRequest) (provider.ChatResult, error)
+	script      *streamScript
 	reqs        []provider.ChatRequest
 	deadlines   []time.Time
 	hasDeadline []bool
+	streams     []*fakeStream
 }
 
 func (f *fakeAdapter) Generate(ctx context.Context, req provider.ChatRequest) (provider.ChatResult, error) {
@@ -133,8 +160,78 @@ func (f *fakeAdapter) Generate(ctx context.Context, req provider.ChatRequest) (p
 	return fn(ctx, req)
 }
 
-func (f *fakeAdapter) Stream(context.Context, provider.ChatRequest) (provider.ChatStream, error) {
-	return nil, errors.New("fakeAdapter: Stream is not used")
+func (f *fakeAdapter) Stream(ctx context.Context, req provider.ChatRequest) (provider.ChatStream, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reqs = append(f.reqs, req)
+	d, ok := ctx.Deadline()
+	f.deadlines = append(f.deadlines, d)
+	f.hasDeadline = append(f.hasDeadline, ok)
+	if f.script == nil {
+		return nil, errors.New("fakeAdapter: no stream script")
+	}
+	if f.script.open != nil {
+		if err := f.script.open(ctx); err != nil {
+			return nil, err
+		}
+	}
+	s := &fakeStream{ctx: ctx, script: f.script}
+	f.streams = append(f.streams, s)
+	return s, nil
+}
+
+// stream returns the only stream the adapter opened.
+func (f *fakeAdapter) stream(t *testing.T) *fakeStream {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.streams) != 1 {
+		t.Fatalf("streams opened = %d, want 1", len(f.streams))
+	}
+	return f.streams[0]
+}
+
+// streamScript drives fakeAdapter.Stream: open fails the call when it returns an error,
+// recv answers the i-th Recv (from 0), and res is the Result after io.EOF. Every Close
+// adds "close" to order.
+type streamScript struct {
+	open  func(ctx context.Context) error
+	recv  func(ctx context.Context, i int) (string, error)
+	res   provider.ChatResult
+	order *orderLog
+}
+
+// fakeStream follows a streamScript and counts Recv and Close calls.
+type fakeStream struct {
+	ctx    context.Context //nolint:containedctx // the stream lives within one request
+	script *streamScript
+	mu     sync.Mutex
+	recvs  int
+	closes int
+}
+
+func (s *fakeStream) Recv() (string, error) {
+	s.mu.Lock()
+	i := s.recvs
+	s.recvs++
+	s.mu.Unlock()
+	return s.script.recv(s.ctx, i)
+}
+
+func (s *fakeStream) Result() provider.ChatResult { return s.script.res }
+
+func (s *fakeStream) Close() error {
+	s.script.order.add("close")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closes++
+	return nil
+}
+
+func (s *fakeStream) counts() (recvs, closes int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recvs, s.closes
 }
 
 func (f *fakeAdapter) calls() []provider.ChatRequest {
@@ -155,6 +252,10 @@ func (f *fakeAdapter) deadline(t *testing.T) time.Time {
 
 type setup struct {
 	fn          func(ctx context.Context, req provider.ChatRequest) (provider.ChatResult, error)
+	stream      *streamScript // what fakeAdapter.Stream does; nil makes it fail
+	chunkDelay  time.Duration // the mock adapter's delay before each chunk
+	logs        io.Writer     // receives the handler's JSON log; nil discards it
+	order       *orderLog     // gets "insert" for every usage insert
 	maxDeadline time.Duration // 0 means 10s
 	usageErr    error
 	lookupDelay time.Duration // how long the API key lookup takes
@@ -183,9 +284,9 @@ func newEnv(t *testing.T, s setup) *env {
 		},
 		catalog.Entry{Alias: aliasBare, Provider: catalog.ProviderOllama, ProviderModel: fakeBareModel},
 	)
-	fake := &fakeAdapter{fn: s.fn}
+	fake := &fakeAdapter{fn: s.fn, script: s.stream}
 	reg, err := provider.NewRegistry(cat, map[string]provider.ChatProvider{
-		catalog.ProviderMock:   mock.New(0),
+		catalog.ProviderMock:   mock.New(s.chunkDelay),
 		catalog.ProviderOllama: fake,
 	})
 	if err != nil {
@@ -195,11 +296,14 @@ func newEnv(t *testing.T, s setup) *env {
 	if maxDeadline == 0 {
 		maxDeadline = 10 * time.Second
 	}
-	usage := &usageRecorder{err: s.usageErr}
+	usage := &usageRecorder{err: s.usageErr, order: s.order}
 	p := store.Principal{
 		KeyID: uuid.Must(uuid.NewV7()), ApplicationID: uuid.Must(uuid.NewV7()), WorkspaceID: uuid.Must(uuid.NewV7()),
 	}
 	logger := slog.New(slog.DiscardHandler)
+	if s.logs != nil {
+		logger = slog.New(slog.NewJSONHandler(s.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
 	h := requestid.Middleware(auth.Middleware(keys{p: p, delay: s.lookupDelay}, logger)(
 		chatapi.New(reg, usage, maxDeadline, logger)))
 	if s.arrival {
@@ -526,8 +630,33 @@ func TestInvalidRequests(t *testing.T) {
 		"name too long": {
 			withMsg(`{"role":"user","content":"x","name":"` + strings.Repeat("n", 65) + `"}`), invalid, "messages[0].name",
 		},
-		"stream true":                   {chatBody(aliasEcho, `"stream":true`), unsupported, "stream"},
+		"stream string":                 {chatBody(aliasEcho, `"stream":"true"`), invalid, "stream"},
 		"stream_options without stream": {chatBody(aliasEcho, `"stream_options":{"include_usage":true}`), invalid, "stream_options"},
+		"stream_options with stream false": {
+			chatBody(aliasEcho, `"stream":false,"stream_options":{"include_usage":true}`), invalid, "stream_options",
+		},
+		"stream_options with stream null": {
+			chatBody(aliasEcho, `"stream":null,"stream_options":{}`), invalid, "stream_options",
+		},
+		"stream_options string":  {chatBody(aliasEcho, `"stream":true,"stream_options":"x"`), invalid, "stream_options"},
+		"stream_options list":    {chatBody(aliasEcho, `"stream":true,"stream_options":[]`), invalid, "stream_options"},
+		"stream_options number":  {chatBody(aliasEcho, `"stream":true,"stream_options":1`), invalid, "stream_options"},
+		"stream_options boolean": {chatBody(aliasEcho, `"stream":true,"stream_options":true`), invalid, "stream_options"},
+		"stream_options unknown key": {
+			chatBody(aliasEcho, `"stream":true,"stream_options":{"include_usage":true,"chunk_size":1}`),
+			unsupported, "stream_options.chunk_size",
+		},
+		"stream_options empty key": {
+			chatBody(aliasEcho, `"stream":true,"stream_options":{"":true}`), unsupported, `stream_options.""`,
+		},
+		"include_usage string": {
+			chatBody(aliasEcho, `"stream":true,"stream_options":{"include_usage":"yes"}`),
+			invalid, "stream_options.include_usage",
+		},
+		"include_usage number": {
+			chatBody(aliasEcho, `"stream":true,"stream_options":{"include_usage":1}`),
+			invalid, "stream_options.include_usage",
+		},
 		"stop five items": {
 			chatBody(aliasEcho, `"stop":["a","b","c","d","e"]`), invalid, "stop",
 		},
@@ -1474,7 +1603,7 @@ func TestUsageInsertFailure(t *testing.T) {
 }
 
 // Idempotent replay is not built yet, so any Idempotency-Key header, even an empty one,
-// is refused before the body is read: no provider call and no usage row.
+// is refused before the model lookup: no provider call and no usage row.
 func TestIdempotencyKeyRejected(t *testing.T) {
 	const (
 		header  = "Idempotency-Key"
@@ -1511,57 +1640,137 @@ func TestIdempotencyKeyRejected(t *testing.T) {
 	}
 }
 
-// The Idempotency-Key check sits after the deadline header check and before the body
-// is decoded.
+// The Idempotency-Key check sits after the deadline header check. It reads the decoded
+// body, because a valid stream request gets its own error, but it still wins over every
+// body error and over the model lookup and capability checks.
 func TestIdempotencyKeyCheckOrder(t *testing.T) {
+	const (
+		key           = "Idempotency-Key"
+		notAvailable  = "Unsupported parameter: Idempotency-Key. Idempotent replay is not available yet; retry without the header."
+		notWithStream = "Idempotency-Key is not supported with stream=true"
+	)
 	tests := []struct {
 		name     string
 		body     string
 		header   map[string]string
 		wantCode string
 		param    string
+		message  string // "" skips the check
 	}{
 		{
 			name:     "invalid deadline wins",
 			body:     chatBody(aliasEcho, ""),
-			header:   map[string]string{chatapi.DeadlineHeader: "abc", "Idempotency-Key": "key-1"},
+			header:   map[string]string{chatapi.DeadlineHeader: "abc", key: "key-1"},
+			wantCode: apierror.CodeInvalidRequest,
+			param:    chatapi.DeadlineHeader,
+		},
+		{
+			name:     "invalid deadline wins over a stream",
+			body:     chatBody(aliasEcho, `"stream":true`),
+			header:   map[string]string{chatapi.DeadlineHeader: "0", key: "key-1"},
 			wantCode: apierror.CodeInvalidRequest,
 			param:    chatapi.DeadlineHeader,
 		},
 		{
 			name:     "valid deadline passes to idempotency check",
 			body:     chatBody(aliasEcho, ""),
-			header:   map[string]string{chatapi.DeadlineHeader: "5000", "Idempotency-Key": "key-1"},
-			wantCode: apierror.CodeUnsupportedParameter,
-			param:    "Idempotency-Key",
+			header:   map[string]string{chatapi.DeadlineHeader: "5000", key: "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter, param: key, message: notAvailable,
 		},
 		{
 			name:     "wins over bad JSON",
 			body:     `{"model":`,
-			header:   map[string]string{"Idempotency-Key": "key-1"},
-			wantCode: apierror.CodeUnsupportedParameter,
-			param:    "Idempotency-Key",
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter, param: key, message: notAvailable,
 		},
 		{
 			name:     "wins over invalid field",
 			body:     chatBody(aliasEcho, `"temperature":"hot"`),
-			header:   map[string]string{"Idempotency-Key": ""},
-			wantCode: apierror.CodeUnsupportedParameter,
-			param:    "Idempotency-Key",
+			header:   map[string]string{key: ""},
+			wantCode: apierror.CodeUnsupportedParameter, param: key, message: notAvailable,
 		},
 		{
 			name:     "wins over unknown model",
 			body:     chatBody("no-such-model", ""),
-			header:   map[string]string{"Idempotency-Key": "key-1"},
-			wantCode: apierror.CodeUnsupportedParameter,
-			param:    "Idempotency-Key",
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter, param: key, message: notAvailable,
+		},
+		{
+			name:     "stream false",
+			body:     chatBody(aliasFake, `"stream":false`),
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter, param: key, message: notAvailable,
+		},
+		{
+			name:     "stream null",
+			body:     chatBody(aliasFake, `"stream":null`),
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter, param: key, message: notAvailable,
+		},
+		// A stream body that fails to decode is not a valid stream request.
+		{
+			name:     "stream with an invalid field",
+			body:     chatBody(aliasFake, `"stream":true,"temperature":"hot"`),
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter, param: key, message: notAvailable,
+		},
+		{
+			name:     "stream with invalid stream_options",
+			body:     chatBody(aliasFake, `"stream":true,"stream_options":{"x":1}`),
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter, param: key, message: notAvailable,
+		},
+		{
+			name:     "stream with malformed JSON",
+			body:     `{"model":"fake-chat","stream":true,`,
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeUnsupportedParameter, param: key, message: notAvailable,
+		},
+		{
+			name:     "valid stream",
+			body:     chatBody(aliasFake, `"stream":true`),
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeInvalidRequest, param: key, message: notWithStream,
+		},
+		{
+			name:     "valid stream with an empty key and include_usage",
+			body:     chatBody(aliasEcho, `"stream":true,"stream_options":{"include_usage":true}`),
+			header:   map[string]string{key: ""},
+			wantCode: apierror.CodeInvalidRequest, param: key, message: notWithStream,
+		},
+		{
+			name:     "valid stream with valid deadline",
+			body:     chatBody(aliasEcho, `"stream":true`),
+			header:   map[string]string{chatapi.DeadlineHeader: "5000", key: "key-1"},
+			wantCode: apierror.CodeInvalidRequest, param: key, message: notWithStream,
+		},
+		{
+			name:     "valid stream wins over unknown model",
+			body:     chatBody("no-such-model", `"stream":true`),
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeInvalidRequest, param: key, message: notWithStream,
+		},
+		{
+			name:     "valid stream wins over a capability error",
+			body:     chatBody(aliasError, `"stream":true,"temperature":0.5`),
+			header:   map[string]string{key: "key-1"},
+			wantCode: apierror.CodeInvalidRequest, param: key, message: notWithStream,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newEnv(t, setup{})
+			e := newEnv(t, setup{stream: &streamScript{recv: words("x")}})
 			rec := e.post(t, tc.body, tc.header)
 			wantError(t, rec, http.StatusBadRequest, apierror.TypeInvalidRequest, tc.wantCode, tc.param, false)
+			if tc.message != "" {
+				var b errorBody
+				if err := json.Unmarshal(rec.Body.Bytes(), &b); err != nil {
+					t.Fatal(err)
+				}
+				if b.Error.Message != tc.message {
+					t.Errorf("message = %q, want %q", b.Error.Message, tc.message)
+				}
+			}
 			if n := len(e.fake.calls()); n != 0 {
 				t.Errorf("adapter calls = %d, want 0", n)
 			}

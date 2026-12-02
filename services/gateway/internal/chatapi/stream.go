@@ -1,0 +1,257 @@
+package chatapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
+)
+
+// TTFCSpanAttribute is the span attribute that holds the time from arrival to the first
+// flushed SSE chunk, in milliseconds.
+const TTFCSpanAttribute = "gateway.time_to_first_chunk_ms"
+
+// chunk is gateway.yaml ChatCompletionChunk.
+type chunk struct {
+	ID      string        `json:"id"`
+	Object  string        `json:"object"`
+	Created int64         `json:"created"`
+	Model   string        `json:"model"`
+	Choices []chunkChoice `json:"choices"`
+	// Usage is null on every chunk except the usage chunk of include_usage.
+	Usage *usage `json:"usage"`
+}
+
+type chunkChoice struct {
+	Index        int     `json:"index"`
+	Delta        delta   `json:"delta"`
+	FinishReason *string `json:"finish_reason"`
+}
+
+// delta is empty on the finish chunk. Content is a pointer so the role chunk can send
+// the contract's "content": "".
+type delta struct {
+	Role    string  `json:"role,omitempty"`
+	Content *string `json:"content,omitempty"`
+}
+
+// chunker builds the chunks of one stream: they share the ID, creation time and model.
+type chunker struct {
+	id      string
+	created int64
+	model   string
+}
+
+func newChunker(alias string, now time.Time) chunker {
+	return chunker{id: newCompletionID(), created: now.Unix(), model: alias}
+}
+
+func (c chunker) choice(d delta, finish *string) chunk {
+	return chunk{
+		ID: c.id, Object: "chat.completion.chunk", Created: c.created, Model: c.model,
+		Choices: []chunkChoice{{Delta: d, FinishReason: finish}},
+	}
+}
+
+func (c chunker) usage(u provider.Usage) chunk {
+	nu := newUsage(u)
+	return chunk{
+		ID: c.id, Object: "chat.completion.chunk", Created: c.created, Model: c.model,
+		Choices: []chunkChoice{}, Usage: &nu,
+	}
+}
+
+// sseWriter sends SSE events, each flushed on its own.
+type sseWriter struct {
+	w  http.ResponseWriter
+	rc *http.ResponseController
+	// limit caps every write deadline at the call deadline plus replyWriteTimeout, so a
+	// slow reader cannot keep the stream past the shutdown drain (cmd/gateway).
+	limit time.Time
+	// flushed is called once, after the first successful flush.
+	flushed func()
+}
+
+// start commits the 200 and the stream headers. The status cannot change after this.
+func (s *sseWriter) start() {
+	h := s.w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+	s.w.WriteHeader(http.StatusOK)
+}
+
+// send writes one event and flushes it. The write deadline covers only this write and
+// flush and is cleared after it, so a provider that is slow to send the next chunk is
+// never blamed on the client. Deadline errors are ignored, as in limitWrite: a writer
+// without deadline support just writes without one.
+func (s *sseWriter) send(data []byte) error {
+	d := time.Now().Add(replyWriteTimeout)
+	if !s.limit.IsZero() && d.After(s.limit) {
+		d = s.limit
+	}
+	_ = s.rc.SetWriteDeadline(d)
+	event := make([]byte, 0, len(data)+8)
+	event = append(event, "data: "...)
+	event = append(event, data...)
+	event = append(event, "\n\n"...)
+	if _, err := s.w.Write(event); err != nil {
+		return fmt.Errorf("write event: %w", err)
+	}
+	if err := s.rc.Flush(); err != nil {
+		return fmt.Errorf("flush event: %w", err)
+	}
+	_ = s.rc.SetWriteDeadline(time.Time{})
+	if s.flushed != nil {
+		s.flushed()
+		s.flushed = nil
+	}
+	return nil
+}
+
+func (s *sseWriter) sendChunk(c chunk) error {
+	data, err := json.Marshal(c)
+	if err != nil {
+		// Our own chunk type always marshals; this guards against a future change.
+		return fmt.Errorf("marshal chunk: %w", err)
+	}
+	return s.send(data)
+}
+
+// serveStream answers stream=true (ADR-004, gateway.yaml "Streaming"). Until the first
+// byte is sent, a failure is a normal JSON error. After it, a failure just ends the
+// stream without [DONE], so the client can tell a broken stream from a finished one.
+// The attempt is recorded once, when the stream ends.
+func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r *http.Request,
+	a attempt, in chatInput, req provider.ChatRequest, arrived time.Time,
+) {
+	start := time.Now()
+	deadlineHit := func() bool { return errors.Is(callCtx.Err(), context.DeadlineExceeded) }
+
+	stream, err := a.route.Adapter.Stream(callCtx, req)
+	if err != nil {
+		a.latency = time.Since(start)
+		h.fail(w, r, a, err, deadlineHit())
+		return
+	}
+	// Closed as soon as it is no longer read (below); the defer only covers a panic.
+	closeStream := sync.OnceValue(stream.Close)
+	defer func() { _ = closeStream() }()
+
+	// Wait for the first delta before committing the 200, so a provider that fails
+	// before sending anything still gets its proper status.
+	text, err := stream.Recv()
+	if err == nil && callCtx.Err() != nil {
+		// The first delta came after the budget ended or the client left: nothing is
+		// sent yet, so this is still a normal JSON error, not a 200 with no content.
+		err = provider.FromContext(callCtx, a.route.Entry.Provider)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		// Stop the provider before the error reply and the usage insert.
+		_ = closeStream()
+		a.latency = time.Since(start)
+		h.fail(w, r, a, err, deadlineHit())
+		return
+	}
+
+	sw := &sseWriter{w: w, rc: http.NewResponseController(w)}
+	if dl, ok := callCtx.Deadline(); ok {
+		sw.limit = dl.Add(replyWriteTimeout)
+	}
+	sw.flushed = func() {
+		a.ttfc = time.Since(arrived)
+		trace.SpanFromContext(r.Context()).SetAttributes(attribute.Int64(TTFCSpanAttribute, a.ttfc.Milliseconds()))
+	}
+	sw.start()
+	outcome, code, cause := relay(callCtx, sw, newChunker(in.alias, time.Now()), stream, text, err, in.includeUsage)
+	// Stop the provider before the usage insert: after a write error the client may
+	// still be connected, so nothing else cancels the call yet.
+	_ = closeStream()
+	a.latency = time.Since(start)
+
+	switch outcome {
+	case store.OutcomeCancelled:
+		h.logger.DebugContext(r.Context(), "client gone during the stream", "request_id", a.requestID, "error", cause)
+	case store.OutcomeError:
+		h.logger.WarnContext(r.Context(), "stream ended early",
+			"request_id", a.requestID, "provider", a.route.Entry.Provider, "error", cause)
+	}
+	h.record(r.Context(), a, outcome, code)
+}
+
+// relay sends the stream to the client, starting from the first Recv result, and
+// returns the usage outcome and error code. The first cause that ends the stream wins:
+// a failed write means the client is gone; a failed Recv keeps the class the provider
+// error got when it happened (provider.Broken), not what the context says afterwards.
+// Once ctx has ended, no more content is sent: the deadline covers the whole stream,
+// even text the provider had already buffered.
+func relay(ctx context.Context, sw *sseWriter, ch chunker, stream provider.ChatStream, text string, err error,
+	includeUsage bool,
+) (outcome, code string, cause error) {
+	gone := func(werr error) (string, string, error) {
+		return store.OutcomeCancelled, string(provider.ClassCancelled), werr
+	}
+
+	empty := ""
+	if werr := sw.sendChunk(ch.choice(delta{Role: provider.RoleAssistant, Content: &empty}, nil)); werr != nil {
+		return gone(werr)
+	}
+	for err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			outcome, code = streamFailure(cerr)
+			return outcome, code, fmt.Errorf("stream budget ended: %w", cerr)
+		}
+		if text != "" {
+			if werr := sw.sendChunk(ch.choice(delta{Content: &text}, nil)); werr != nil {
+				return gone(werr)
+			}
+		}
+		text, err = stream.Recv()
+	}
+	if !errors.Is(err, io.EOF) {
+		outcome, code = streamFailure(err)
+		return outcome, code, err
+	}
+
+	res := stream.Result()
+	finish := res.FinishReason
+	if werr := sw.sendChunk(ch.choice(delta{}, &finish)); werr != nil {
+		return gone(werr)
+	}
+	if includeUsage {
+		if werr := sw.sendChunk(ch.usage(res.Usage)); werr != nil {
+			return gone(werr)
+		}
+	}
+	if werr := sw.send([]byte("[DONE]")); werr != nil {
+		return gone(werr)
+	}
+	return store.OutcomeSuccess, "", nil
+}
+
+// streamFailure maps a Recv error after the first byte to the usage outcome and code.
+func streamFailure(err error) (outcome, code string) {
+	pe, ok := errors.AsType[*provider.Error](err)
+	if !ok {
+		class := provider.ClassProviderError
+		if errors.Is(err, context.DeadlineExceeded) {
+			class = provider.ClassTimeout
+		}
+		pe = &provider.Error{Class: class, Err: err}
+	}
+	if pe.Class == provider.ClassCancelled || errors.Is(err, context.Canceled) {
+		return store.OutcomeCancelled, string(provider.ClassCancelled)
+	}
+	// deadlineHit is false: the class already says whether the deadline ended the call.
+	return store.OutcomeError, string(mapError(pe, false).code)
+}
