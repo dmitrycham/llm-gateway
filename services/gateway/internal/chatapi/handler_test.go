@@ -306,6 +306,10 @@ func wantError(t *testing.T, rec *httptest.ResponseRecorder, status int, typ, co
 	if b.Error.Message == "" {
 		t.Error("empty error message")
 	}
+	// Every error reply is sent with its length, so a flush keeps it unchunked.
+	if cl := rec.Header().Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
+		t.Errorf("Content-Length = %q, want the body length %d", cl, rec.Body.Len())
+	}
 	if b.RequestID != reqID {
 		t.Errorf("request_id = %q, want %q", b.RequestID, reqID)
 	}
@@ -549,6 +553,28 @@ func TestInvalidRequests(t *testing.T) {
 			unsupported, "messages[0].content[0].cache_control",
 		},
 		"unknown message field": {withMsg(`{"role":"user","content":"x","audio":{}}`), unsupported, "messages[0].audio"},
+		// The empty key is unknown too and is named "" in the param.
+		"empty top-level key":         {chatBody(aliasEcho, `"":null`), unsupported, `""`},
+		"empty key with a valid body": {chatBody(aliasFake, `"":1,"temperature":1`), unsupported, `""`},
+		"empty key sorts first":       {chatBody(aliasEcho, `"":null,"reasoning_effort":"high"`), unsupported, `""`},
+		"empty key before functions":  {chatBody(aliasEcho, `"functions":[],"":null`), unsupported, `""`},
+		"empty message key":           {withMsg(`{"role":"user","content":"x","":null}`), unsupported, `messages[0].""`},
+		"empty key on a later message": {
+			withMsg(`{"role":"user","content":"x"},{"role":"user","content":"y","":1}`), unsupported, `messages[1].""`,
+		},
+		"empty content part key": {
+			withMsg(`{"role":"user","content":[{"type":"text","text":"a","":null}]}`),
+			unsupported, `messages[0].content[0].""`,
+		},
+		"empty response_format key": {
+			chatBody(aliasEcho, `"response_format":{"type":"text","":null}`), unsupported, `response_format.""`,
+		},
+		// exactInt: no float64 rounding, no fractions, nothing beyond int64.
+		"n just above 1":         {chatBody(aliasEcho, `"n":1.0000000000000001`), invalid, "n"},
+		"n huge exponent":        {chatBody(aliasEcho, `"n":1e99999999999999999999`), invalid, "n"},
+		"max_tokens tiny exp":    {chatBody(aliasEcho, `"max_tokens":1e-1`), invalid, "max_tokens"},
+		"leading-dot number":     {chatBody(aliasEcho, `"seed":.5`), invalid, ""},
+		"max_tokens exponent .5": {chatBody(aliasEcho, `"max_tokens":5e-1`), invalid, "max_tokens"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -719,7 +745,10 @@ func TestMaxCompletionTokensSent(t *testing.T) {
 	e := newEnv(t, setup{})
 	wantCompletion(t, e.post(t, chatBody(aliasBare, `"max_completion_tokens":7`), nil))
 	calls := e.fake.calls()
-	if len(calls) != 1 || calls[0].MaxOutputTokens == nil || *calls[0].MaxOutputTokens != 7 {
+	if len(calls) != 1 {
+		t.Fatalf("adapter calls = %d, want 1", len(calls))
+	}
+	if calls[0].MaxOutputTokens == nil || *calls[0].MaxOutputTokens != 7 {
 		t.Errorf("adapter requests = %+v, want MaxOutputTokens 7", calls)
 	}
 	if calls[0].ReasoningEffort != "" {
@@ -890,6 +919,7 @@ func TestReplyBeforeUsage(t *testing.T) {
 			return provider.ChatResult{}, &provider.Error{Class: provider.ClassProviderError, Status: 400, Provider: "fake"}
 		}},
 		"deadline exceeded": {alias: aliasFake, fn: waitForContext},
+		"rate limited":      {alias: aliasFake, fn: rateLimited},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -902,14 +932,20 @@ func TestReplyBeforeUsage(t *testing.T) {
 				if len(got) != 1 || got[0] != want || want.bodyLen == 0 {
 					t.Errorf("reply at insert = %+v, want the final, flushed reply %+v", got, want)
 				}
-				if name != "success" {
-					return
-				}
+				// With Content-Length the flushed reply is complete; a chunked one would end
+				// only when the handler returns, after the insert.
 				if cl := rec.Header().Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
 					t.Errorf("Content-Length = %q, want the body length %d", cl, rec.Body.Len())
 				}
 			})
 		})
+	}
+}
+
+// rateLimited fails at once with a provider 429.
+func rateLimited(context.Context, provider.ChatRequest) (provider.ChatResult, error) {
+	return provider.ChatResult{}, &provider.Error{
+		Class: provider.ClassRateLimited, Retryable: true, Status: http.StatusTooManyRequests, Provider: "fake",
 	}
 }
 
@@ -956,6 +992,102 @@ func TestDeadlineExceededPlainError(t *testing.T) {
 	})
 }
 
+// A provider reply that arrives as the request budget runs out keeps its own status:
+// only an error without a provider response (Status 0) becomes the deadline's 504.
+func TestProviderReplyAtDeadline(t *testing.T) {
+	cases := map[string]struct {
+		err        *provider.Error
+		status     int
+		typ        string
+		code       string
+		retryable  bool
+		retryAfter string
+		usageCode  string
+	}{
+		"429 with Retry-After": {
+			err: &provider.Error{
+				Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 2 * time.Second,
+				Provider: "fake", Status: http.StatusTooManyRequests,
+			},
+			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,
+			retryable: true, retryAfter: "2", usageCode: "rate_limited",
+		},
+		"final 500": {
+			err:    &provider.Error{Class: provider.ClassProviderError, Provider: "fake", Status: 500},
+			status: http.StatusBadGateway, typ: apierror.TypeAPI, code: apierror.CodeProviderError,
+			usageCode: "provider_error",
+		},
+		"retryable 500": {
+			err:    &provider.Error{Class: provider.ClassProviderError, Retryable: true, Provider: "fake", Status: 500},
+			status: http.StatusServiceUnavailable, typ: apierror.TypeAPI, code: apierror.CodeProviderUnavailable,
+			usageCode: "provider_unavailable",
+		},
+		"400": {
+			err:    &provider.Error{Class: provider.ClassProviderError, Provider: "fake", Status: 400},
+			status: http.StatusBadGateway, typ: apierror.TypeAPI, code: apierror.CodeProviderError,
+			usageCode: "provider_error",
+		},
+		// No provider response: the deadline wins and the outcome is unknown.
+		"connection reset, no status": {
+			err: &provider.Error{
+				Class: provider.ClassProviderUnavailable, Retryable: true, Provider: "fake", Err: errors.New("reset"),
+			},
+			status: http.StatusGatewayTimeout, typ: apierror.TypeTimeout, code: apierror.CodeTimeout,
+			usageCode: "timeout",
+		},
+		"provider error, no status": {
+			err:    &provider.Error{Class: provider.ClassProviderError, Provider: "fake"},
+			status: http.StatusGatewayTimeout, typ: apierror.TypeTimeout, code: apierror.CodeTimeout,
+			usageCode: "timeout",
+		},
+		"rate limit class, no status": {
+			err: &provider.Error{
+				Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 2 * time.Second, Provider: "fake",
+			},
+			status: http.StatusGatewayTimeout, typ: apierror.TypeTimeout, code: apierror.CodeTimeout,
+			usageCode: "timeout",
+		},
+		"timeout with a status": {
+			err:    &provider.Error{Class: provider.ClassTimeout, Provider: "fake", Status: http.StatusGatewayTimeout},
+			status: http.StatusGatewayTimeout, typ: apierror.TypeTimeout, code: apierror.CodeTimeout,
+			usageCode: "timeout",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEnv(t, setup{fn: func(ctx context.Context, _ provider.ChatRequest) (provider.ChatResult, error) {
+					<-ctx.Done()
+					return provider.ChatResult{}, tc.err
+				}})
+				rec := e.post(t, chatBody(aliasFake, ""), map[string]string{chatapi.DeadlineHeader: "50"})
+				wantError(t, rec, tc.status, tc.typ, tc.code, "", tc.retryable)
+				if got := rec.Header().Get("Retry-After"); got != tc.retryAfter {
+					t.Errorf("Retry-After = %q, want %q", got, tc.retryAfter)
+				}
+				ev := e.oneEvent(t)
+				if ev.Outcome != store.OutcomeError || ev.ErrorCode != tc.usageCode || ev.LatencyMs != 50 {
+					t.Errorf("usage event = %+v, want error / %s after 50ms", ev, tc.usageCode)
+				}
+			})
+		})
+	}
+}
+
+// A provider timeout is a 504 even with a provider status and time left in the budget.
+func TestProviderTimeoutWithStatus(t *testing.T) {
+	e := newEnv(t, setup{fn: func(context.Context, provider.ChatRequest) (provider.ChatResult, error) {
+		return provider.ChatResult{}, &provider.Error{
+			Class: provider.ClassTimeout, Retryable: true, Provider: "fake", Status: http.StatusRequestTimeout,
+		}
+	}})
+	rec := e.post(t, chatBody(aliasFake, ""), nil)
+	wantError(t, rec, http.StatusGatewayTimeout, apierror.TypeTimeout, apierror.CodeTimeout, "", false)
+	if ev := e.oneEvent(t); ev.ErrorCode != string(provider.ClassTimeout) {
+		t.Errorf("usage event = %+v, want timeout", ev)
+	}
+}
+
 func TestDeadlineBudget(t *testing.T) {
 	const maxDeadline = time.Second
 	cases := map[string]struct {
@@ -969,6 +1101,8 @@ func TestDeadlineBudget(t *testing.T) {
 		"above the maximum":    {"999999", maxDeadline},
 		"max int64":            {"9223372036854775807", maxDeadline},
 		"overflows int64":      {"99999999999999999999", maxDeadline},
+		"plus sign":            {"+500", 500 * time.Millisecond},
+		"plus sign, overflows": {"+99999999999999999999", maxDeadline},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -994,7 +1128,12 @@ func TestDeadlineBudget(t *testing.T) {
 }
 
 func TestInvalidDeadlineHeader(t *testing.T) {
-	for _, v := range []string{"abc", "0", "-5", "1.5", "5ms", "-99999999999999999999"} {
+	for _, v := range []string{
+		"abc", "0", "-5", "1.5", "5ms", "-99999999999999999999", "+", "+-5", "++5", " 5",
+		// An overflow is clamped only when the whole value is digits.
+		"99999999999999999999ms", "99999999999999999999 ", "99999999999999999999.5", "+-99999999999999999999",
+		"99999999999999999999e3", "1e30",
+	} {
 		t.Run(v, func(t *testing.T) {
 			e := newEnv(t, setup{})
 			rec := e.post(t, chatBody(aliasFake, ""), map[string]string{chatapi.DeadlineHeader: v})
@@ -1133,6 +1272,65 @@ func TestIntegralFloatsSent(t *testing.T) {
 	r := calls[0]
 	if r.MaxOutputTokens == nil || *r.MaxOutputTokens != 1000 || r.Seed == nil || *r.Seed != 12 {
 		t.Errorf("MaxOutputTokens %v, Seed %v; want 1000 and 12", r.MaxOutputTokens, r.Seed)
+	}
+}
+
+// An integer field is parsed from its digits, never through float64, so the adapter
+// gets the exact value the client wrote.
+func TestSeedExact(t *testing.T) {
+	accepted := []struct {
+		raw  string
+		want int64
+	}{
+		{"7", 7},
+		{"-3", -3},
+		{"1.0", 1},
+		{"1e3", 1000},
+		{"1E3", 1000},
+		{"1e+3", 1000},
+		{"10e-1", 1},
+		{"0.0", 0},
+		{"-0", 0},
+		{"0e5", 0},
+		{"9223372036854775807", 9223372036854775807},
+		{"-9223372036854775808", -9223372036854775808},
+		{"9007199254740993", 9007199254740993},
+		{"9007199254740993.0", 9007199254740993},
+		{"0.00000000000000000001e20", 1},
+		{"922337203685477580.7e1", 9223372036854775807},
+		{"1e18", 1000000000000000000},
+		{"0e3000000", 0},
+		{"-0e-99999999", 0},
+	}
+	for _, tc := range accepted {
+		t.Run("accepts "+tc.raw, func(t *testing.T) {
+			e := newEnv(t, setup{})
+			wantCompletion(t, e.post(t, chatBody(aliasFake, `"seed":`+tc.raw), nil))
+			calls := e.fake.calls()
+			if len(calls) != 1 {
+				t.Fatalf("adapter calls = %d, want 1", len(calls))
+			}
+			if s := calls[0].Seed; s == nil || *s != tc.want {
+				t.Errorf("Seed = %v, want %d", s, tc.want)
+			}
+		})
+	}
+
+	rejected := []string{
+		"1.5", "1.0000000000000001", "1e-1", "-1.5", "9223372036854775808", "-9223372036854775809",
+		"1e19", "92233720368547758080e-1", "1e999999999", "1e99999999999999999999", "1e-99999999999999999999",
+		"0e99999999999999999999", "1e3000000", `"5"`, "true", "[1]", "{}",
+	}
+	for _, raw := range rejected {
+		t.Run("rejects "+raw, func(t *testing.T) {
+			e := newEnv(t, setup{})
+			rec := e.post(t, chatBody(aliasFake, `"seed":`+raw), nil)
+			wantError(t, rec, http.StatusBadRequest, apierror.TypeInvalidRequest, apierror.CodeInvalidRequest, "seed", false)
+			e.noEvents(t)
+			if n := len(e.fake.calls()); n != 0 {
+				t.Errorf("adapter calls = %d, want 0", n)
+			}
+		})
 	}
 }
 
@@ -1447,6 +1645,7 @@ func TestReplyWriteDeadline(t *testing.T) {
 			},
 		},
 		"deadline exceeded": {alias: aliasFake, fn: waitForContext, wantStatus: http.StatusGatewayTimeout},
+		"rate limited":      {alias: aliasFake, fn: rateLimited, wantStatus: http.StatusTooManyRequests},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1458,6 +1657,9 @@ func TestReplyWriteDeadline(t *testing.T) {
 				if w.status != tc.wantStatus || w.body.Len() == 0 || !w.flushed {
 					t.Fatalf("status %d, body %q, flushed %v; want %d with a flushed body",
 						w.status, w.body.String(), w.flushed, tc.wantStatus)
+				}
+				if cl := w.header.Get("Content-Length"); cl != strconv.Itoa(w.body.Len()) {
+					t.Errorf("Content-Length = %q, want the body length %d", cl, w.body.Len())
 				}
 				if w.deadlinesAtSend != 1 || len(w.deadlines) != 1 {
 					t.Fatalf("deadlines %v, %d before the reply; want one, set before it", w.deadlines, w.deadlinesAtSend)

@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -176,8 +177,12 @@ func (h *Handler) deadline(v string) (time.Duration, *apierror.Error) {
 		return h.maxDeadline, nil
 	}
 	ms, err := strconv.ParseInt(v, 10, 64)
-	// A positive value too large for int64 is still a valid integer: clamp it, never reject.
-	if (err != nil && (!errors.Is(err, strconv.ErrRange) || ms < 0)) || ms < 1 {
+	// A positive value too large for int64 is still a valid integer: clamp it, never
+	// reject. ParseInt stops at the overflow, so check that the rest is digits too.
+	if errors.Is(err, strconv.ErrRange) && ms > 0 && allDigits(strings.TrimPrefix(v, "+")) {
+		return h.maxDeadline, nil
+	}
+	if err != nil || ms < 1 {
 		return 0, invalid(DeadlineHeader, DeadlineHeader+" must be a positive integer")
 	}
 	if ms >= h.maxDeadline.Milliseconds() {
@@ -244,7 +249,9 @@ type mapped struct {
 // when a retry cannot cause a second paid call.
 func mapError(pe *provider.Error, deadlineHit bool) mapped {
 	switch {
-	case deadlineHit || pe.Class == provider.ClassTimeout:
+	// A provider reply (Status set) wins over our deadline: when a 429 arrives just
+	// before the budget runs out, the client must still see the 429.
+	case (deadlineHit && pe.Status == 0) || pe.Class == provider.ClassTimeout:
 		// The attempt was sent and its outcome is unknown: it may be billed, so no retry.
 		return mapped{
 			status: http.StatusGatewayTimeout, code: provider.ClassTimeout,

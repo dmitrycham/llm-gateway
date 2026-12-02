@@ -54,9 +54,21 @@ type response struct {
 // Write sends e with status. The request ID comes from the context, so
 // requestid.Middleware must run first.
 func Write(w http.ResponseWriter, r *http.Request, status int, e Error) {
+	reqID := requestid.FromContext(r.Context())
+	body, err := json.Marshal(response{Error: e, RequestID: reqID})
+	if err != nil {
+		// Only Details can fail to encode (a programmer error: a func or NaN in the map).
+		// Drop it and keep the rest of the contract's envelope.
+		e.Details = nil
+		body, _ = json.Marshal(response{Error: e, RequestID: reqID})
+	}
+	body = append(body, '\n')
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set(ShouldRetryHeader, strconv.FormatBool(e.Retryable))
+	// With Content-Length the reply is complete as soon as it is flushed; a chunked one
+	// would end only when the handler returns, after the usage insert.
+	h.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(response{Error: e, RequestID: requestid.FromContext(r.Context())})
+	_, _ = w.Write(body)
 }

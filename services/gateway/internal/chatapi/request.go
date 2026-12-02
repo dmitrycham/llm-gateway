@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -81,7 +80,7 @@ func decodeRequest(body io.Reader) (chatInput, *apierror.Error) {
 	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
 		return chatInput{}, invalid("", "Request body must be a JSON object")
 	}
-	if f := firstUnknown(raw, knownFields); f != "" {
+	if f, ok := firstUnknown(raw, knownFields); ok {
 		return chatInput{}, unsupported(f, "")
 	}
 
@@ -144,7 +143,7 @@ func decodeMessage(i int, item json.RawMessage) (provider.Message, *apierror.Err
 	if err := json.Unmarshal(item, &raw); err != nil || raw == nil {
 		return provider.Message{}, invalid(prefix, prefix+" must be an object")
 	}
-	if f := firstUnknown(raw, knownMessageFields); f != "" {
+	if f, ok := firstUnknown(raw, knownMessageFields); ok {
 		return provider.Message{}, unsupported(prefix+"."+f, "")
 	}
 
@@ -215,7 +214,7 @@ func decodeContent(raw json.RawMessage, param string) (string, *apierror.Error) 
 			// image_url, input_audio, file: real OpenAI parts the gateway does not support.
 			return "", unsupported(pp+".type", "Unsupported content part type: "+clip(*typ))
 		}
-		if f := firstUnknown(part, []string{"type", "text"}); f != "" {
+		if f, ok := firstUnknown(part, []string{"type", "text"}); ok {
 			return "", unsupported(pp+"."+f, "")
 		}
 		text, e := fieldAt[string](part, "text", pp+".text")
@@ -391,7 +390,7 @@ func decodeNoOps(raw map[string]json.RawMessage, _ *chatInput) *apierror.Error {
 			// json_object, json_schema: structured output is not supported.
 			return unsupported("response_format", "")
 		}
-		if f := firstUnknown(*rf, []string{"type"}); f != "" {
+		if f, ok := firstUnknown(*rf, []string{"type"}); ok {
 			return unsupported("response_format."+f, "")
 		}
 	}
@@ -429,15 +428,61 @@ func intField(raw map[string]json.RawMessage, name string) (*int64, *apierror.Er
 	if !ok || isNull(v) {
 		return nil, nil
 	}
-	if n, err := strconv.ParseInt(string(bytes.TrimSpace(v)), 10, 64); err == nil {
-		return &n, nil
-	}
-	var f float64
-	if json.Unmarshal(v, &f) == nil && f == math.Trunc(f) && f >= math.MinInt64 && f < math.MaxInt64 {
-		n := int64(f)
+	if n, ok := exactInt(string(bytes.TrimSpace(v))); ok {
 		return &n, nil
 	}
 	return nil, invalid(name, name+" must be an integer")
+}
+
+// exactInt parses a JSON number that is an integer in int64, such as 7, 1.0 or 1e3.
+// It works on the digits, not through float64, which would round 1.0000000000000001 to
+// 1 or change a large seed. The exponent is checked before any digits are built, so a
+// value like 1e999999999 costs nothing.
+func exactInt(s string) (int64, bool) {
+	neg := strings.HasPrefix(s, "-")
+	s = strings.TrimPrefix(s, "-")
+	mant, exp, hasExp := strings.Cut(strings.ToLower(s), "e")
+	intPart, frac, _ := strings.Cut(mant, ".")
+	digits := intPart + frac
+	if intPart == "" || !allDigits(digits) {
+		return 0, false
+	}
+	shift := 0
+	if hasExp {
+		e, err := strconv.Atoi(exp)
+		if err != nil {
+			return 0, false
+		}
+		shift = e
+	}
+	// value = digits × 10^(shift - len(frac)); trailing zeros move into the exponent.
+	digits = strings.TrimLeft(digits, "0")
+	trimmed := strings.TrimRight(digits, "0")
+	if trimmed == "" {
+		return 0, true // zero, whatever the exponent
+	}
+	// The body has at most maxBodyBytes digits, so a larger exponent can never give an
+	// int64; the bound also keeps the shift arithmetic below from overflowing.
+	if shift > 2*maxBodyBytes || shift < -2*maxBodyBytes {
+		return 0, false
+	}
+	shift += len(digits) - len(trimmed) - len(frac)
+	if shift < 0 {
+		return 0, false // a fraction
+	}
+	if len(trimmed)+shift > 19 {
+		return 0, false // beyond int64
+	}
+	if neg {
+		trimmed = "-" + trimmed
+	}
+	n, err := strconv.ParseInt(trimmed+strings.Repeat("0", shift), 10, 64)
+	return n, err == nil
+}
+
+// allDigits reports whether s is one or more ASCII digits.
+func allDigits(s string) bool {
+	return s != "" && strings.TrimLeft(s, "0123456789") == ""
 }
 
 // field decodes a top-level field. It returns nil when the field is absent or null:
@@ -464,8 +509,9 @@ func isNull(v json.RawMessage) bool {
 }
 
 // firstUnknown returns the alphabetically first key that is not in known, so the error
-// names the same field on every run.
-func firstUnknown(raw map[string]json.RawMessage, known []string) string {
+// names the same field on every run, and ok = false when every key is known. The empty
+// key is unknown too; it is named `""` so the error still says which field it was.
+func firstUnknown(raw map[string]json.RawMessage, known []string) (name string, ok bool) {
 	var unknown []string
 	for k := range raw {
 		if !slices.Contains(known, k) {
@@ -473,10 +519,13 @@ func firstUnknown(raw map[string]json.RawMessage, known []string) string {
 		}
 	}
 	if len(unknown) == 0 {
-		return ""
+		return "", false
 	}
 	slices.Sort(unknown)
-	return clip(unknown[0])
+	if unknown[0] == "" {
+		return `""`, true
+	}
+	return clip(unknown[0]), true
 }
 
 // maxEcho bounds the client strings that error messages repeat, so a huge field name
