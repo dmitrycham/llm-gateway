@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -37,6 +38,26 @@ func (l *idleListener) Close() error {
 
 func (l *idleListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8081} }
 
+// addrLog records the addresses run listens on; run calls listen from its own goroutine.
+type addrLog struct {
+	mu    sync.Mutex
+	addrs []string
+}
+
+// add records addr and returns its index.
+func (a *addrLog) add(addr string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.addrs = append(a.addrs, addr)
+	return len(a.addrs) - 1
+}
+
+func (a *addrLog) get() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.addrs)
+}
+
 // logSink collects run's log output and reports when the "listening" line appears.
 type logSink struct {
 	mu        sync.Mutex
@@ -64,9 +85,9 @@ func (s *logSink) String() string {
 // handling it, the default action kills the test binary, so the regression cannot pass.
 func TestRunStopsOnSignal(t *testing.T) {
 	sink := &logSink{listening: make(chan struct{})}
-	var gotAddr string
+	addrs := &addrLog{}
 	listen := func(_ context.Context, addr string) (net.Listener, error) {
-		gotAddr = addr
+		addrs.add(addr)
 		return &idleListener{done: make(chan struct{})}, nil
 	}
 
@@ -82,8 +103,12 @@ func TestRunStopsOnSignal(t *testing.T) {
 	case <-time.After(waitLimit):
 		t.Fatal("timed out waiting for the listening log line")
 	}
-	if gotAddr != config.DefaultInternalAddr {
-		t.Errorf("listen addr = %q, want %q", gotAddr, config.DefaultInternalAddr)
+	// The internal listener opens first, then the public one; one log line covers both.
+	if got, want := addrs.get(), []string{config.DefaultInternalAddr, config.DefaultPublicAddr}; !slices.Equal(got, want) {
+		t.Errorf("listen addrs = %q, want %q", got, want)
+	}
+	if out := sink.String(); strings.Count(out, `"msg":"listening"`) != 1 || !strings.Contains(out, `"public_addr"`) {
+		t.Errorf("want one listening line with public_addr:\n%s", out)
 	}
 
 	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
@@ -104,20 +129,93 @@ func TestRunStopsOnSignal(t *testing.T) {
 
 func TestRunListenAddrFromEnv(t *testing.T) {
 	errBoom := errors.New("boom")
-	var gotAddr string
+	cases := map[string]struct {
+		env       map[string]string
+		failAt    int // the listen call that fails, from 0
+		wantAddrs []string
+	}{
+		"internal fails": {
+			env:       map[string]string{"GATEWAY_INTERNAL_ADDR": ":9999"},
+			failAt:    0,
+			wantAddrs: []string{":9999"},
+		},
+		"public fails": {
+			env:       map[string]string{"GATEWAY_INTERNAL_ADDR": ":9999", "GATEWAY_PUBLIC_ADDR": ":7777"},
+			failAt:    1,
+			wantAddrs: []string{":9999", ":7777"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			addrs := &addrLog{}
+			var opened []*idleListener
+			listen := func(_ context.Context, addr string) (net.Listener, error) {
+				n := addrs.add(addr)
+				if n == tc.failAt {
+					return nil, errBoom
+				}
+				ln := &idleListener{done: make(chan struct{})}
+				opened = append(opened, ln)
+				return ln, nil
+			}
+			var logs bytes.Buffer
+			err := run(func(k string) string { return tc.env[k] }, slog.New(slog.NewJSONHandler(&logs, nil)), listen)
+			if !errors.Is(err, errBoom) {
+				t.Errorf("run() = %v, want the listen error", err)
+			}
+			if got := addrs.get(); !slices.Equal(got, tc.wantAddrs) {
+				t.Errorf("listen addrs = %q, want %q", got, tc.wantAddrs)
+			}
+			// A listener opened before the failure is closed, not leaked.
+			for i, ln := range opened {
+				select {
+				case <-ln.done:
+				default:
+					t.Errorf("listener %d was not closed", i)
+				}
+			}
+			if strings.Contains(logs.String(), `"msg":"listening"`) {
+				t.Errorf("logged listening although a listener failed:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+// failListener fails every Accept with a permanent error, so http.Server.Serve returns it.
+type failListener struct{ err error }
+
+func (l failListener) Accept() (net.Conn, error) { return nil, l.err }
+func (failListener) Close() error                { return nil }
+func (failListener) Addr() net.Addr              { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080} }
+
+// When one server fails, run stops the other one and returns the error.
+func TestRunStopsWhenServeFails(t *testing.T) {
+	errAccept := errors.New("accept: boom")
+	internal := &idleListener{done: make(chan struct{})}
 	listen := func(_ context.Context, addr string) (net.Listener, error) {
-		gotAddr = addr
-		return nil, errBoom
+		if addr == config.DefaultPublicAddr {
+			return failListener{err: errAccept}, nil
+		}
+		return internal, nil
 	}
-	getenv := func(k string) string {
-		return map[string]string{"GATEWAY_INTERNAL_ADDR": ":9999"}[k]
+
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- run(func(string) string { return "" }, slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), listen)
+	}()
+	select {
+	case err := <-runErr:
+		if !errors.Is(err, errAccept) {
+			t.Errorf("run() = %v, want an error wrapping %v", err, errAccept)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("run did not return after the public server failed")
 	}
-	err := run(getenv, slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), listen)
-	if !errors.Is(err, errBoom) {
-		t.Errorf("run() = %v, want the listen error", err)
-	}
-	if gotAddr != ":9999" {
-		t.Errorf("listen addr = %q, want :9999", gotAddr)
+	// The internal Serve may start after closeAll; it then closes its listener on return.
+	select {
+	case <-internal.done:
+	case <-time.After(waitLimit):
+		t.Error("the internal listener was not closed")
 	}
 }
 

@@ -1,10 +1,11 @@
 // Command gateway is the AI Gateway service.
 //
-// Until Stage 2 it serves only the health probes on the internal listener (:8081,
-// gateway.yaml): ai-service readiness needs the gateway, so Compose cannot report a
-// healthy stack without it. At startup it also loads the model catalog and builds the
-// provider adapters, so a bad config fails at once. Stage 2 adds the public listener
-// (:8080), request IDs and logging middleware, as in go-api.
+// It serves the health probes on the internal listener (:8081) and the OpenAI-compatible
+// public listener (:8080, gateway.yaml). The public listener authenticates application
+// API keys; its routes come with LGW-36 and LGW-37. At startup it also loads the model
+// catalog and builds the provider adapters, so a bad config fails at once.
+//
+// `gateway issue-key` creates a dev API key instead (issuekey.go).
 package main
 
 import (
@@ -19,12 +20,17 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/health"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/ollama"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/telemetry"
 )
 
@@ -38,6 +44,13 @@ type listenFunc func(ctx context.Context, addr string) (net.Listener, error)
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if len(os.Args) > 1 && os.Args[1] == issueKeyCommand {
+		if err := issueKey(context.Background(), os.Args[2:], os.Getenv, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "issue-key:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(os.Getenv, logger, listenTCP); err != nil {
 		logger.Error("gateway stopped", "error", err)
 		os.Exit(1)
@@ -81,8 +94,6 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	if _, err := newRegistry(cfg, logger); err != nil {
 		return fmt.Errorf("models: %w", err)
 	}
-	addr, postgresAddr := cfg.InternalAddr, cfg.PostgresAddr
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
@@ -90,7 +101,7 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	if err != nil {
 		return fmt.Errorf("telemetry: %w", err)
 	}
-	// Runs after the server has stopped, so the spans of the last requests are flushed.
+	// Runs after the servers have stopped, so the spans of the last requests are flushed.
 	defer func() {
 		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 		defer cancel()
@@ -99,27 +110,42 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 		}
 	}()
 
-	ln, err := listen(ctx, addr)
+	// Open does not connect, so the gateway starts while PostgreSQL is down; the readiness
+	// probe reports it.
+	db, err := store.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err //nolint:wrapcheck // already prefixed
+	}
+	// Deferred after the tracing flush, so it runs first: once the servers have stopped,
+	// no request needs a connection.
+	defer db.Close()
+
+	internalLn, err := listen(ctx, cfg.InternalAddr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	logger.Info("listening", "addr", ln.Addr().String())
+	publicLn, err := listen(ctx, cfg.PublicAddr)
+	if err != nil {
+		_ = internalLn.Close()
+		return fmt.Errorf("listen: %w", err)
+	}
+	logger.Info("listening", "addr", internalLn.Addr().String(), "public_addr", publicLn.Addr().String())
 
 	var dialer net.Dialer
-	srv := &http.Server{
-		Handler: health.Traced(
-			health.Handler(health.TCPCheck(postgresAddr, dialer.DialContext), readinessTimeout)),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	internalHandler := health.Traced(
+		health.Handler(health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), readinessTimeout))
+	servers := []*http.Server{
+		newServer(internalHandler, logger),
+		newServer(publicHandler(db, logger), logger),
 	}
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(ln) }()
+	serveErr := make(chan error, len(servers))
+	for i, ln := range []net.Listener{internalLn, publicLn} {
+		go func() { serveErr <- servers[i].Serve(ln) }()
+	}
 
 	select {
 	case err := <-serveErr:
-		return fmt.Errorf("serve: %w", err)
+		return errors.Join(fmt.Errorf("serve: %w", err), closeAll(servers))
 	case <-ctx.Done():
 	}
 	// Restore the default handling, so a second signal kills the process at once.
@@ -128,12 +154,51 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return errors.Join(fmt.Errorf("shutdown: %w", err), srv.Close())
+	for _, srv := range servers {
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return errors.Join(fmt.Errorf("shutdown: %w", err), closeAll(servers))
+		}
 	}
-	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("serve: %w", err)
+	for range servers {
+		if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("serve: %w", err)
+		}
 	}
 	logger.Info("stopped")
 	return nil
+}
+
+// publicHandler serves the OpenAI-compatible listener. Every request needs an API key;
+// the routes come with LGW-36 and LGW-37, so an authenticated request gets 404 for now.
+//
+// The listener is public, so an incoming traceparent is linked, not joined: a client must
+// not pick our trace IDs or sampling decision (as in go-api).
+func publicHandler(keys auth.KeyLookup, logger *slog.Logger) http.Handler {
+	mux := http.NewServeMux()
+	h := requestid.Middleware(auth.Middleware(keys, logger)(mux))
+	return otelhttp.NewHandler(h, "gateway-public",
+		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }))
+}
+
+// newServer returns an http.Server for h whose internal errors go to logger. There is no
+// WriteTimeout on purpose: SSE responses stay open (LGW-37).
+func newServer(h http.Handler, logger *slog.Logger) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	}
+}
+
+// closeAll closes every server at once, without waiting for in-flight requests.
+func closeAll(servers []*http.Server) error {
+	var errs []error
+	for _, srv := range servers {
+		if err := srv.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

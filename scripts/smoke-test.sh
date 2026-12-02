@@ -77,6 +77,17 @@ body="$(docker compose exec -T gateway \
   fail "gateway: /internal/health/ready failed"
 expect "gateway /internal/health/ready" "$body" '"status":"ready"'
 
+# The public listener rejects a request without an API key (ADR-013 error body).
+gateway_addr="$(docker compose port gateway 8080)" ||
+  fail "gateway: could not resolve the published port"
+status_code="$(curl -sS --max-time 5 -o /dev/null -D "$headers" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' -d '{}' \
+  "http://$gateway_addr/v1/chat/completions")" ||
+  fail "gateway: POST /v1/chat/completions failed"
+[[ "$status_code" == 401 ]] || fail "gateway: want 401 without an API key, got $status_code"
+grep -qi '^x-request-id: ' "$headers" || fail "gateway: no X-Request-ID header on the 401"
+ok "gateway public listener: 401 without an API key"
+
 body="$(docker compose exec -T ai-service python -c \
   "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/internal/health/ready', timeout=2).read().decode())")" ||
   fail "ai-service: /internal/health/ready failed"

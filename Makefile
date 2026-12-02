@@ -13,7 +13,7 @@ AICLIENT   := $(GO_API)/internal/aiclient/aiclient.gen.go
 BASE       ?= origin/main
 
 .PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke \
-	e2e up-obs trace-check generate check-generated check-drift check-compat check-compat-test
+	test-db dev-key e2e up-obs trace-check generate check-generated check-drift check-compat check-compat-test
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -62,6 +62,15 @@ py-sync:
 
 smoke: ## Smoke-test the running Compose stack
 	scripts/smoke-test.sh
+
+# Destructive: rolls the gateway migrations down and up, which deletes every gateway.* row.
+test-db: ## Gateway DB tests against the running Compose stack (wipes gateway.* rows)
+	scripts/test-db.sh
+
+# -T keeps stdout clean, so KEY=$$(make -s dev-key) captures the key alone.
+dev-key: ## Issue a gateway API key (NAME=dev, optional WORKSPACE_ID=<uuid>); printed once
+	docker compose exec -T gateway gateway issue-key --name "$(or $(NAME),dev)" \
+		$(if $(WORKSPACE_ID),--workspace-id "$(WORKSPACE_ID)")
 
 e2e: ## Run the Playwright tests against the running Compose stack
 	cd web && npm ci --no-audit --no-fund && npx playwright test

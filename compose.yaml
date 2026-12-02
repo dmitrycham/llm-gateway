@@ -81,8 +81,9 @@ services:
             up
         done
 
-  # Health probes only until Stage 2 (internal listener :8081). Stage 2 publishes the
-  # OpenAI-compatible listener on 127.0.0.1:8080.
+  # Internal listener :8081 (probes; Compose network only) and the OpenAI-compatible
+  # public listener :8080, published on 127.0.0.1 and authenticated with API keys
+  # (`make dev-key` issues one).
   gateway:
     build: services/gateway
     depends_on:
@@ -92,7 +93,11 @@ services:
       <<: *otel-env
       OTEL_SERVICE_NAME: gateway
       GATEWAY_INTERNAL_ADDR: :8081
+      GATEWAY_PUBLIC_ADDR: :8080
       GATEWAY_POSTGRES_ADDR: postgres:5432
+      # No password in the URL: pgx reads PGPASSWORD (as lib/pq does in migrate).
+      GATEWAY_DATABASE_URL: postgres://gateway_service@postgres:5432/${POSTGRES_DB:-llm_gateway}?sslmode=disable&connect_timeout=3
+      PGPASSWORD: ${GATEWAY_SERVICE_PASSWORD:?set it in .env}
       # ollama (default) or mock: picks the embedded model catalog. CI uses mock.
       LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
       GATEWAY_OLLAMA_BASE_URL: http://host.docker.internal:11434
@@ -100,6 +105,8 @@ services:
     # OrbStack resolve host.docker.internal themselves; Linux (CI) needs this entry.
     extra_hosts:
       - host.docker.internal:host-gateway
+    ports:
+      - 127.0.0.1:${GATEWAY_HOST_PORT:-8080}:8080
     healthcheck:
       test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8081/internal/health/ready]
       interval: 5s

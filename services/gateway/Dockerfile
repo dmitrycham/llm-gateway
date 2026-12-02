@@ -13,5 +13,5 @@ FROM alpine:3.24.4
 RUN adduser -D -H -u 10001 app
 COPY --from=build /out/gateway /usr/local/bin/gateway
 USER 10001
-EXPOSE 8081
+EXPOSE 8080 8081
 ENTRYPOINT ["/usr/local/bin/gateway"]
