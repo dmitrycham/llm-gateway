@@ -25,6 +25,8 @@ const (
 	DefaultLLMProvider    = catalog.ProviderOllama
 	DefaultOllamaBaseURL  = "http://host.docker.internal:11434"
 	DefaultMockChunkDelay = 20 * time.Millisecond
+	// DefaultMaxDeadline is enough for a small local model; spec §10 sets no value yet.
+	DefaultMaxDeadline = 60 * time.Second
 )
 
 // Config holds the gateway settings.
@@ -51,6 +53,10 @@ type Config struct {
 	// MockChunkDelay is the mock adapter's delay before each chunk
 	// (GATEWAY_MOCK_CHUNK_DELAY, a Go duration such as "20ms"; 0 disables it).
 	MockChunkDelay time.Duration
+	// MaxDeadline bounds every public request (GATEWAY_MAX_DEADLINE, a Go duration). It
+	// applies when X-Request-Deadline-Ms is absent, and a larger header value is clamped
+	// to it (gateway.yaml).
+	MaxDeadline time.Duration
 }
 
 // Load reads the settings through getenv (os.Getenv in production). An unset or empty
@@ -66,6 +72,7 @@ func Load(getenv func(string) string) (Config, error) {
 		ModelCatalog:   getenv("GATEWAY_MODEL_CATALOG"),
 		OllamaBaseURL:  or(getenv("GATEWAY_OLLAMA_BASE_URL"), DefaultOllamaBaseURL),
 		MockChunkDelay: DefaultMockChunkDelay,
+		MaxDeadline:    DefaultMaxDeadline,
 	}
 	var errs []error
 
@@ -88,6 +95,18 @@ func Load(getenv func(string) string) (Config, error) {
 			errs = append(errs, fmt.Errorf("GATEWAY_MOCK_CHUNK_DELAY: must not be negative, got %q", v))
 		default:
 			cfg.MockChunkDelay = d
+		}
+	}
+	if v := getenv("GATEWAY_MAX_DEADLINE"); v != "" {
+		d, err := time.ParseDuration(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("GATEWAY_MAX_DEADLINE: %w", err))
+		case d < time.Millisecond:
+			// The deadline header counts milliseconds, so a smaller maximum is meaningless.
+			errs = append(errs, fmt.Errorf("GATEWAY_MAX_DEADLINE: must be at least 1ms, got %q", v))
+		default:
+			cfg.MaxDeadline = d
 		}
 	}
 

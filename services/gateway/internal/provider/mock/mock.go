@@ -92,7 +92,7 @@ func before(ctx context.Context, model string) error {
 	case ModelError:
 		return &provider.Error{
 			Class: provider.ClassProviderUnavailable, Retryable: true, Provider: name,
-			Err: errors.New("simulated outage"),
+			NotSent: true, Err: errors.New("simulated outage"),
 		}
 	default:
 		return &provider.Error{

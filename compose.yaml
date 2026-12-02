@@ -105,6 +105,9 @@ services:
     # OrbStack resolve host.docker.internal themselves; Linux (CI) needs this entry.
     extra_hosts:
       - host.docker.internal:host-gateway
+    # Above the gateway's shutdown: drain (GATEWAY_MAX_DEADLINE 60s + 5s) plus the trace
+    # flush (5s), so in-flight chat calls record their usage before Docker sends SIGKILL.
+    stop_grace_period: 75s
     ports:
       - 127.0.0.1:${GATEWAY_HOST_PORT:-8080}:8080
     healthcheck:

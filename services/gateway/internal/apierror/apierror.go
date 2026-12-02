@@ -12,14 +12,24 @@ import (
 
 // Error types of gateway.yaml (the OpenAI error class, derived from the status).
 const (
+	TypeInvalidRequest = "invalid_request_error"
 	TypeAuthentication = "authentication_error"
+	TypeRateLimit      = "rate_limit_error"
 	TypeAPI            = "api_error"
+	TypeTimeout        = "timeout_error"
 )
 
 // Error codes of gateway.yaml.
 const (
+	CodeInvalidRequest        = "invalid_request"
+	CodeUnsupportedParameter  = "unsupported_parameter"
 	CodeUnauthenticated       = "unauthenticated"
+	CodeModelNotFound         = "model_not_found"
+	CodeRateLimited           = "rate_limited"
+	CodeProviderError         = "provider_error"
+	CodeProviderUnavailable   = "provider_unavailable"
 	CodeDependencyUnavailable = "dependency_unavailable"
+	CodeTimeout               = "timeout"
 )
 
 // ShouldRetryHeader is read by the OpenAI SDKs instead of their status-code retry rules.
@@ -44,9 +54,21 @@ type response struct {
 // Write sends e with status. The request ID comes from the context, so
 // requestid.Middleware must run first.
 func Write(w http.ResponseWriter, r *http.Request, status int, e Error) {
+	reqID := requestid.FromContext(r.Context())
+	body, err := json.Marshal(response{Error: e, RequestID: reqID})
+	if err != nil {
+		// Only Details can fail to encode (a programmer error: a func or NaN in the map).
+		// Drop it and keep the rest of the contract's envelope.
+		e.Details = nil
+		body, _ = json.Marshal(response{Error: e, RequestID: reqID})
+	}
+	body = append(body, '\n')
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set(ShouldRetryHeader, strconv.FormatBool(e.Retryable))
+	// With Content-Length the reply is complete as soon as it is flushed; a chunked one
+	// would end only when the handler returns, after the usage insert.
+	h.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(response{Error: e, RequestID: requestid.FromContext(r.Context())})
+	_, _ = w.Write(body)
 }

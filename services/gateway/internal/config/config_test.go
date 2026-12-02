@@ -23,6 +23,7 @@ func TestDefaults(t *testing.T) {
 		LLMProvider:    "ollama",
 		OllamaBaseURL:  DefaultOllamaBaseURL,
 		MockChunkDelay: DefaultMockChunkDelay,
+		MaxDeadline:    DefaultMaxDeadline,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -39,6 +40,7 @@ func TestOverrides(t *testing.T) {
 		"GATEWAY_MODEL_CATALOG":    "/etc/gateway/models.json",
 		"GATEWAY_OLLAMA_BASE_URL":  "http://127.0.0.1:11434",
 		"GATEWAY_MOCK_CHUNK_DELAY": "0",
+		"GATEWAY_MAX_DEADLINE":     "30s",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +54,7 @@ func TestOverrides(t *testing.T) {
 		ModelCatalog:   "/etc/gateway/models.json",
 		OllamaBaseURL:  "http://127.0.0.1:11434",
 		MockChunkDelay: 0,
+		MaxDeadline:    30 * time.Second,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -129,5 +132,35 @@ func TestDelayParsed(t *testing.T) {
 	cfg, err := Load(env(map[string]string{"GATEWAY_MOCK_CHUNK_DELAY": "150ms"}))
 	if err != nil || cfg.MockChunkDelay != 150*time.Millisecond {
 		t.Errorf("Load() = %v, %v", cfg.MockChunkDelay, err)
+	}
+}
+
+func TestMaxDeadline(t *testing.T) {
+	if DefaultMaxDeadline != 60*time.Second {
+		t.Errorf("DefaultMaxDeadline = %v, want 60s", DefaultMaxDeadline)
+	}
+	valid := map[string]time.Duration{
+		"":       DefaultMaxDeadline,
+		"30s":    30 * time.Second,
+		"1500ms": 1500 * time.Millisecond,
+		"2m":     2 * time.Minute,
+		"1ms":    time.Millisecond,
+	}
+	for v, want := range valid {
+		cfg, err := Load(env(map[string]string{"GATEWAY_MAX_DEADLINE": v}))
+		if err != nil || cfg.MaxDeadline != want {
+			t.Errorf("GATEWAY_MAX_DEADLINE=%q: Load() = %v, %v; want %v", v, cfg.MaxDeadline, err, want)
+		}
+	}
+	// Below 1ms the budget is zero in X-Request-Deadline-Ms units.
+	for _, v := range []string{"0", "0s", "-1s", "abc", "60", "500us", "999999ns"} {
+		_, err := Load(env(map[string]string{"GATEWAY_MAX_DEADLINE": v}))
+		if err == nil {
+			t.Errorf("GATEWAY_MAX_DEADLINE=%q accepted", v)
+			continue
+		}
+		if !strings.Contains(err.Error(), "GATEWAY_MAX_DEADLINE") {
+			t.Errorf("GATEWAY_MAX_DEADLINE=%q: error does not name the variable: %v", v, err)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -37,7 +38,11 @@ type Error struct {
 	Provider   string
 	// Status is the provider's HTTP status, or zero when there was no response.
 	Status int
-	Err    error
+	// NotSent is true when the request certainly never reached the provider (the
+	// connection could not be opened), so repeating it cannot cause a second paid call
+	// (gateway.yaml ServiceUnavailable). False means the outcome may be unknown.
+	NotSent bool
+	Err     error
 }
 
 func (e *Error) Error() string {
@@ -72,7 +77,11 @@ func FromTransport(ctx context.Context, provider string, err error) *Error {
 		e.Err = err
 		return e
 	}
-	return &Error{Class: ClassProviderUnavailable, Retryable: true, Provider: provider, Err: err}
+	// A failed dial (refused, DNS, dial timeout) sent nothing. Any later failure, such as
+	// a reset, may have reached the provider.
+	var opErr *net.OpError
+	notSent := errors.As(err, &opErr) && opErr.Op == "dial"
+	return &Error{Class: ClassProviderUnavailable, Retryable: true, Provider: provider, NotSent: notSent, Err: err}
 }
 
 // FromStatus classifies a non-2xx provider response. retryAfter is the raw Retry-After

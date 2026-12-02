@@ -3,7 +3,11 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"syscall"
 	"testing"
 	"time"
 
@@ -49,6 +53,42 @@ func TestFromTransport(t *testing.T) {
 	cancel()
 	if e := FromTransport(ctx, "p", errDial); e.Class != ClassCancelled || e.Retryable {
 		t.Errorf("cancelled: %+v", e)
+	}
+}
+
+// Only a failed dial proves the request never reached the provider.
+func TestFromTransportNotSent(t *testing.T) {
+	dial := &url.Error{Op: "Post", URL: "http://p/api/chat", Err: &net.OpError{
+		Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED,
+	}}
+	cases := map[string]struct {
+		err     error
+		notSent bool
+	}{
+		"dial refused":         {dial, true},
+		"dial wrapped again":   {fmt.Errorf("ollama: %w", dial), true},
+		"bare dial op error":   {&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("no such host")}, true},
+		"read after connect":   {&url.Error{Op: "Post", URL: "http://p", Err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}}, false},
+		"write after connect":  {&url.Error{Op: "Post", URL: "http://p", Err: &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}}, false},
+		"connection reset":     {syscall.ECONNRESET, false},
+		"plain error":          {errors.New("unexpected EOF"), false},
+		"url error without op": {&url.Error{Op: "Post", URL: "http://p", Err: errors.New("EOF")}, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := FromTransport(t.Context(), "p", tc.err)
+			if e.Class != ClassProviderUnavailable || !e.Retryable || e.NotSent != tc.notSent || !errors.Is(e, tc.err) {
+				t.Errorf("FromTransport = %+v, want provider_unavailable, retryable, NotSent %v", e, tc.notSent)
+			}
+		})
+	}
+
+	// The context's own error still wins over a failed dial.
+	ctx, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	<-ctx.Done()
+	if e := FromTransport(ctx, "p", dial); e.Class != ClassTimeout || !errors.Is(e, dial) {
+		t.Errorf("dial after the deadline = %+v, want timeout", e)
 	}
 }
 

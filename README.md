@@ -103,6 +103,21 @@ make smoke                    # scripts/smoke-test.sh
     `mock-broken-stream` and `mock-error`. The gateway logs a warning while it is active.
 
   `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead.
+- Chat: `POST /v1/chat/completions` on the gateway (non-streaming for now). Any OpenAI
+  client works with base URL `http://127.0.0.1:8080/v1` and a dev key:
+
+  ```sh
+  KEY=$(make -s dev-key)
+  curl -sS http://127.0.0.1:8080/v1/chat/completions \
+    -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+    -d '{"model":"default-chat","messages":[{"role":"user","content":"Name three primes."}]}'
+  ```
+
+  `X-Request-Deadline-Ms` sets a time budget; without it, or above the maximum, the
+  gateway uses `GATEWAY_MAX_DEADLINE` (a Go duration, default `60s`). Compose does not
+  pass it, so the default applies there; raising it also means raising the gateway's
+  `stop_grace_period`, or shutdown cuts off in-flight calls. `Idempotency-Key` is
+  rejected with `400 unsupported_parameter` until idempotent replay is built (ADR-009).
 - `docker compose down` keeps the data. `docker compose down -v` is **destructive**: it
   deletes the database volume. Roles and their passwords are created only on the first
   start of an empty volume.
