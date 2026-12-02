@@ -25,10 +25,11 @@ pg_db="$(docker compose exec -T postgres printenv POSTGRES_DB)" ||
 gateway_password="$(docker compose exec -T gateway printenv PGPASSWORD)" ||
   fail "gateway: could not read its database password"
 
-# The same URL as the migrate service in compose.yaml; it reads PGPASSWORD and
-# PGDATABASE from its own environment.
+# The same URL as the migrate service in compose.yaml; it reads PGPASSWORD from its own
+# environment. PGDATABASE is passed explicitly: a new container takes POSTGRES_DB from
+# this shell, which may differ from the one the running stack was started with.
 migrate_gateway() {
-  docker compose run --rm --no-deps -T --entrypoint migrate migrate \
+  docker compose run --rm --no-deps -T -e PGDATABASE="$pg_db" --entrypoint migrate migrate \
     -path /migrations/gateway \
     -database "postgres://migrator@postgres:5432?sslmode=disable&search_path=public&x-migrations-table=schema_migrations_gateway" \
     "$@"
