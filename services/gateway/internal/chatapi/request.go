@@ -331,7 +331,10 @@ func decodeStop(raw map[string]json.RawMessage, in *chatInput) *apierror.Error {
 	return nil
 }
 
-// decodeUser checks user; it is stored with usage later and never sent to providers.
+// decodeUser checks user, which is never sent to providers. ADR-013 stores it with usage,
+// but gateway.llm_usage_events has no column for it yet, so it is checked and dropped
+// until a migration adds one (a follow-up; it is an end-user ID, so retention is part of
+// that decision).
 func decodeUser(raw map[string]json.RawMessage, _ *chatInput) *apierror.Error {
 	user, e := field[string](raw, "user")
 	if e != nil {
