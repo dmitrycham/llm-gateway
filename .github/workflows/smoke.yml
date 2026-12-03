@@ -27,8 +27,11 @@ jobs:
       - name: Create .env
         run: cp .env.example .env
 
+      # The mock adapter: no Ollama in CI, and its broken-stream alias drives the SDK test.
       - name: Start the stack
         run: docker compose up --build --detach
+        env:
+          LLM_PROVIDER: mock
 
       - name: Smoke test
         run: scripts/smoke-test.sh
@@ -38,6 +41,14 @@ jobs:
           node-version: '26'
           cache: npm
           cache-dependency-path: web/package-lock.json
+
+      # A throwaway key for the OpenAI SDK test in the E2E run (web/e2e/openai-sdk.spec.ts).
+      # Masked anyway, so a debug print of the env cannot show it.
+      - name: Issue an API key for the SDK test
+        run: |
+          key="$(make -s dev-key NAME=ci-sdk)"
+          echo "::add-mask::$key"
+          echo "GATEWAY_API_KEY=$key" >> "$GITHUB_ENV"
 
       # API tests only for now, so no browser download (web/playwright.config.ts).
       - name: E2E tests

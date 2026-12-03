@@ -103,7 +103,7 @@ make smoke                    # scripts/smoke-test.sh
     `mock-broken-stream` and `mock-error`. The gateway logs a warning while it is active.
 
   `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead.
-- Chat: `POST /v1/chat/completions` on the gateway (non-streaming for now). Any OpenAI
+- Chat: `POST /v1/chat/completions` on the gateway, plain or streaming (SSE). Any OpenAI
   client works with base URL `http://127.0.0.1:8080/v1` and a dev key:
 
   ```sh
@@ -144,8 +144,39 @@ Playwright lives in `web/` (tests in `web/e2e`). It runs against the running sta
 make e2e   # npm ci + playwright test; E2E_BASE_URL overrides http://127.0.0.1:8090
 ```
 
-So far there is one API test (go-api `/health/live`) and no browser; Stage 9 adds
-browser tests for the widget.
+So far there are only API tests (go-api `/health/live` and the OpenAI SDK test below) and
+no browser; Stage 9 adds browser tests for the widget.
+
+#### OpenAI SDK contract test
+
+`web/e2e/openai-sdk.spec.ts` calls the gateway through the official OpenAI Node SDK (pinned
+in `web/package.json`): a plain request, a stream that ends normally, a stream that the
+provider breaks and an invalid key. On the broken stream, `finalChatCompletion()` of the
+`chat.completions.stream()` helper rejects with "missing finish_reason". A raw
+`create({ stream: true })` loop just ends without an error, so such clients must check
+`finish_reason` themselves.
+CI runs the test in `make e2e` on the mock provider. Env:
+
+| Variable           | Default                    | Meaning                                                        |
+|--------------------|----------------------------|----------------------------------------------------------------|
+| `GATEWAY_API_KEY`  | none                       | dev key; without it the test is skipped (fails in CI)          |
+| `GATEWAY_BASE_URL` | `http://127.0.0.1:8080/v1` | the gateway's OpenAI base URL                                  |
+| `GATEWAY_PROVIDER` | `mock`                     | the stack's `LLM_PROVIDER`; set `ollama` for the default stack |
+
+Against the mock provider, as in CI:
+
+```sh
+LLM_PROVIDER=mock docker compose up --build -d
+GATEWAY_API_KEY=$(make -s dev-key NAME=sdk) make sdk-test
+```
+
+Against local Ollama (`ollama serve` with `qwen3.5:4b` pulled; `LLM_PROVIDER` unset or
+`ollama`). The broken-stream case needs the mock, so it is skipped:
+
+```sh
+docker compose up --build -d
+GATEWAY_API_KEY=$(make -s dev-key NAME=sdk) GATEWAY_PROVIDER=ollama make sdk-test
+```
 
 ### Observability (ADR-011)
 

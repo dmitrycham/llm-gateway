@@ -13,7 +13,7 @@ AICLIENT   := $(GO_API)/internal/aiclient/aiclient.gen.go
 BASE       ?= origin/main
 
 .PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke \
-	test-db dev-key e2e up-obs trace-check generate check-generated check-drift check-compat check-compat-test
+	test-db dev-key e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -74,6 +74,12 @@ dev-key: ## Issue a gateway API key (NAME=dev, optional WORKSPACE_ID=<uuid>); pr
 
 e2e: ## Run the Playwright tests against the running Compose stack
 	cd web && npm ci --no-audit --no-fund && npx playwright test
+
+# Env: GATEWAY_API_KEY (without it the spec is skipped, and fails in CI), GATEWAY_BASE_URL,
+# GATEWAY_PROVIDER (mock or ollama); README "OpenAI SDK contract test". `make e2e` runs the
+# same spec with the rest.
+sdk-test: ## Run only the OpenAI SDK contract test against the running Compose stack
+	cd web && npm ci --no-audit --no-fund && npx playwright test e2e/openai-sdk.spec.ts
 
 # A Compose profile cannot set the apps' environment, so the endpoint is set here; without
 # it the apps do not export and Tempo stays empty (ADR-011, README "Observability").
