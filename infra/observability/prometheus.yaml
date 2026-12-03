@@ -1,0 +1,12 @@
+# Prometheus for the `observability` Compose profile (ADR-011). It scrapes each
+# service's /metrics on its internal listener; the gateway serves it on :8081, never on
+# the public :8080. Grafana reads it through the provisioned data source.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: gateway
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["gateway:8081"]

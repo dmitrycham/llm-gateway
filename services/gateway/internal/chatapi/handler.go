@@ -3,7 +3,7 @@
 // Server-Sent Events (ADR-004).
 //
 // One request makes one provider attempt; retries and fallback come later (ADR-003).
-// Every attempt is recorded in gateway.llm_usage_events.
+// Every attempt is recorded in gateway.llm_usage_events and in the metrics (ADR-011).
 package chatapi
 
 import (
@@ -22,6 +22,7 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
@@ -77,18 +78,28 @@ type UsageRecorder interface {
 	InsertUsageEvent(ctx context.Context, e store.UsageEvent) (uuid.UUID, error)
 }
 
+// AttemptObserver records the metrics of one provider attempt (*metrics.Metrics).
+// result is metrics.ResultSuccess or the usage error code.
+type AttemptObserver interface {
+	ObserveAttempt(model, adapter, result string, d time.Duration)
+	ObserveTTFC(model, adapter string, d time.Duration)
+}
+
 // Handler serves POST /v1/chat/completions. auth.Middleware and requestid.Middleware
 // must run first.
 type Handler struct {
 	models      Resolver
 	usage       UsageRecorder
+	observer    AttemptObserver
 	maxDeadline time.Duration
 	logger      *slog.Logger
 }
 
 // New returns the handler. maxDeadline bounds every request (GATEWAY_MAX_DEADLINE).
-func New(models Resolver, usage UsageRecorder, maxDeadline time.Duration, logger *slog.Logger) *Handler {
-	return &Handler{models: models, usage: usage, maxDeadline: maxDeadline, logger: logger}
+func New(models Resolver, usage UsageRecorder, observer AttemptObserver, maxDeadline time.Duration,
+	logger *slog.Logger,
+) *Handler {
+	return &Handler{models: models, usage: usage, observer: observer, maxDeadline: maxDeadline, logger: logger}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +127,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in, e := decodeRequest(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if e == nil && in.stream {
+		// Before the key check, so a refused stream request is still counted as a stream.
+		metrics.MarkStream(ctx)
+	}
 	// The key check needs the decoded body, because a stream gets its own error, but it
 	// still wins over every body error and over the model lookup.
 	if r.Header.Values(idempotencyKeyHeader) != nil {
@@ -323,6 +338,15 @@ func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode stri
 		attrs = append(attrs, "time_to_first_chunk_ms", a.ttfc.Milliseconds())
 	}
 	h.logger.InfoContext(ctx, "provider attempt", attrs...)
+
+	result := errorCode
+	if outcome == store.OutcomeSuccess {
+		result = metrics.ResultSuccess
+	}
+	h.observer.ObserveAttempt(a.route.Entry.Alias, a.route.Entry.Provider, result, a.latency)
+	if a.ttfc > 0 {
+		h.observer.ObserveTTFC(a.route.Entry.Alias, a.route.Entry.Provider, a.ttfc)
+	}
 
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageWriteTimeout)
 	defer cancel()

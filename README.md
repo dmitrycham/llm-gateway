@@ -150,13 +150,23 @@ browser tests for the widget.
 ### Observability (ADR-011)
 
 ```sh
-make up-obs        # stack + otel-collector, tempo, grafana, with trace export on
+make up-obs        # stack + otel-collector, tempo, prometheus, grafana, with trace export on
 make trace-check   # one traced request: ai-service -> gateway, found in Tempo
 ```
 
 Grafana: `http://127.0.0.1:3000` (`GRAFANA_HOST_PORT`), anonymous read-only; open
-Explore → Tempo and search a trace ID. Tempo and the Collector have no host ports, and
-traces are lost when Tempo stops.
+Explore → Tempo and search a trace ID. Tempo, Prometheus and the Collector have no host
+ports, and traces and metrics are lost when their container stops.
+
+Metrics: the gateway serves Prometheus `/metrics` on its internal listener `:8081` only,
+never on the public `:8080`. Prometheus scrapes it every 15s. In Grafana, open
+Dashboards → **Gateway** (requests, latency, provider attempts, time to first chunk), or
+Explore → Prometheus and query a metric such as `gateway_upstream_attempts_total`. The raw
+output, also without the profile:
+
+```sh
+docker compose exec gateway wget -q -O - http://127.0.0.1:8081/metrics
+```
 
 `make up-obs` runs
 `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile observability up --build -d`.
