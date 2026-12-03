@@ -1,6 +1,6 @@
 # OpenTelemetry Collector for the `observability` Compose profile (ADR-011).
-# Services send OTLP/HTTP here; the Collector forwards traces to Tempo. Prometheus and
-# metrics pipelines come with the first /metrics endpoint (Stage 2).
+# Services send OTLP/HTTP here; the Collector forwards traces to Tempo. Metrics do not
+# pass through it: Prometheus scrapes each service's /metrics (prometheus.yaml).
 receivers:
   otlp:
     protocols:

@@ -88,6 +88,14 @@ status_code="$(curl -sS --max-time 5 -o /dev/null -D "$headers" -w '%{http_code}
 grep -qi '^x-request-id: ' "$headers" || fail "gateway: no X-Request-ID header on the 401"
 ok "gateway public listener: 401 without an API key"
 
+# The 401 above is counted in the gateway metrics, served on the internal listener only
+# (ADR-011).
+body="$(docker compose exec -T gateway wget -q -O - http://127.0.0.1:8081/metrics)" ||
+  fail "gateway: GET :8081/metrics failed"
+grep -q '^gateway_http_requests_total{.*status="401"' <<<"$body" ||
+  fail "gateway: no gateway_http_requests_total sample with status=\"401\" on /metrics"
+ok "gateway /metrics: the 401 is counted"
+
 body="$(docker compose exec -T ai-service python -c \
   "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/internal/health/ready', timeout=2).read().decode())")" ||
   fail "ai-service: /internal/health/ready failed"

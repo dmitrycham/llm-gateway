@@ -267,6 +267,7 @@ type setup struct {
 type env struct {
 	h         http.Handler
 	usage     *usageRecorder
+	obs       *attemptObserver
 	fake      *fakeAdapter
 	principal store.Principal
 }
@@ -304,12 +305,13 @@ func newEnv(t *testing.T, s setup) *env {
 	if s.logs != nil {
 		logger = slog.New(slog.NewJSONHandler(s.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
+	obs := &attemptObserver{}
 	h := requestid.Middleware(auth.Middleware(keys{p: p, delay: s.lookupDelay}, logger)(
-		chatapi.New(reg, usage, maxDeadline, logger)))
+		chatapi.New(reg, usage, obs, maxDeadline, logger)))
 	if s.arrival {
 		h = chatapi.Arrival(h)
 	}
-	return &env{h: h, usage: usage, fake: fake, principal: p}
+	return &env{h: h, usage: usage, obs: obs, fake: fake, principal: p}
 }
 
 func (e *env) post(t *testing.T, body string, header map[string]string) *httptest.ResponseRecorder {
@@ -1790,7 +1792,8 @@ func TestWithoutPrincipal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := requestid.Middleware(chatapi.New(reg, usage, time.Second, slog.New(slog.DiscardHandler)))
+	obs := &attemptObserver{}
+	h := requestid.Middleware(chatapi.New(reg, usage, obs, time.Second, slog.New(slog.DiscardHandler)))
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(chatBody(aliasFake, "")))
 	req.Header.Set(requestid.Header, reqID)
@@ -1802,6 +1805,9 @@ func TestWithoutPrincipal(t *testing.T) {
 	}
 	if events, _ := usage.recorded(); len(events) != 0 {
 		t.Errorf("usage events = %+v, want none", events)
+	}
+	if got := obs.attemptCalls(); len(got) != 0 {
+		t.Errorf("ObserveAttempt calls = %+v, want none", got)
 	}
 }
 

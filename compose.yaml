@@ -1,10 +1,10 @@
 # Local stack for Stage 1 (spec §11). Usage: README.md, "Local stack".
 #
 # Profiles (the base `docker compose up --build` must keep working without them):
-#   observability: otel-collector, tempo, grafana (ADR-011). Start it with `make up-obs`:
-#                  the apps export traces only when OTEL_EXPORTER_OTLP_ENDPOINT is set, and
-#                  a profile cannot set another service's environment. Prometheus is added
-#                  with the first /metrics endpoint.
+#   observability: otel-collector, tempo, prometheus, grafana (ADR-011). Start it with
+#                  `make up-obs`: the apps export traces only when OTEL_EXPORTER_OTLP_ENDPOINT
+#                  is set, and a profile cannot set another service's environment.
+#                  Prometheus scrapes the gateway's /metrics on :8081 either way.
 #   events:        kafka, webhook-dispatcher, usage-consumer (ADR-010), not defined yet.
 #   docs:          api-docs, a dev-only Swagger UI for api/openapi/public.yaml.
 #
@@ -207,11 +207,28 @@ services:
     tmpfs:
       - /var/tempo:uid=10001,gid=10001
 
+  # Scrapes the gateway's internal /metrics (infra/observability/prometheus.yaml).
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: [observability]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./infra/observability/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+    # Metrics are kept only while the container runs, like Tempo's traces. Prometheus
+    # runs as nobody (65534), and a tmpfs is mounted root-owned, so it is handed to that user.
+    tmpfs:
+      - /prometheus:uid=65534,gid=65534
+    depends_on:
+      - gateway
+
   grafana:
     image: grafana/grafana:13.3.2
     profiles: [observability]
     depends_on:
       - tempo
+      - prometheus
     environment:
       # Local, read-only access without an account: anonymous Viewer, and viewers may
       # use Explore. No login form and no basic auth, so the built-in admin account
@@ -225,6 +242,7 @@ services:
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
     volumes:
       - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
       - 127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000
 

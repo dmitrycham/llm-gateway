@@ -1,10 +1,10 @@
 // Command gateway is the AI Gateway service.
 //
-// It serves the health probes on the internal listener (:8081) and the OpenAI-compatible
-// public listener (:8080, gateway.yaml). The public listener authenticates application
-// API keys and serves POST /v1/chat/completions; streaming comes with LGW-37. At startup
-// it also loads the model catalog and builds the provider adapters, so a bad config
-// fails at once.
+// It serves the health probes and the Prometheus /metrics on the internal listener
+// (:8081), and the OpenAI-compatible public listener (:8080, gateway.yaml). The public
+// listener authenticates application API keys and serves POST /v1/chat/completions, as
+// JSON or as an SSE stream. At startup it also loads the model catalog and builds the
+// provider adapters, so a bad config fails at once.
 //
 // `gateway issue-key` creates a dev API key instead (issuekey.go).
 package main
@@ -28,6 +28,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/health"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/ollama"
@@ -39,6 +40,8 @@ import (
 const (
 	readinessTimeout = time.Second
 	shutdownTimeout  = 5 * time.Second
+	// chatRoute is the public chat pattern; it is also the route label of its metrics.
+	chatRoute = "POST /v1/chat/completions"
 )
 
 // listenFunc opens the listener; tests pass one that needs no port.
@@ -135,11 +138,10 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	logger.Info("listening", "addr", internalLn.Addr().String(), "public_addr", publicLn.Addr().String())
 
 	var dialer net.Dialer
-	internalHandler := health.Traced(
-		health.Handler(health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), readinessTimeout))
+	m := metrics.New()
 	servers := []*http.Server{
-		newServer(internalHandler, logger),
-		newServer(publicHandler(db, chatapi.New(models, db, cfg.MaxDeadline, logger), logger), logger),
+		newServer(internalHandler(health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), m), logger),
+		newServer(publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger), m, logger), logger),
 	}
 	serveErr := make(chan error, len(servers))
 	for i, ln := range []net.Listener{internalLn, publicLn} {
@@ -176,15 +178,26 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	return nil
 }
 
+// internalHandler serves the internal listener: the probes, and /metrics for Prometheus
+// (ADR-011: metrics are never on the public listener).
+func internalHandler(postgres health.Check, m *metrics.Metrics) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m.Handler())
+	mux.Handle("/", health.Handler(postgres, readinessTimeout))
+	return health.Traced(mux)
+}
+
 // publicHandler serves the OpenAI-compatible listener. Every request needs an API key;
-// chat serves POST /v1/chat/completions, and any other route is 404.
+// chat serves POST /v1/chat/completions, and any other route is 404. Every request,
+// including a 401, is counted in m.
 //
 // The listener is public, so an incoming traceparent is linked, not joined: a client must
 // not pick our trace IDs or sampling decision (as in go-api).
-func publicHandler(keys auth.KeyLookup, chat http.Handler, logger *slog.Logger) http.Handler {
+func publicHandler(keys auth.KeyLookup, chat http.Handler, m *metrics.Metrics, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("POST /v1/chat/completions", chat)
+	mux.Handle(chatRoute, chat)
 	h := chatapi.Arrival(requestid.Middleware(auth.Middleware(keys, logger)(mux)))
+	h = m.Middleware(metrics.Routes(mux, chatRoute), h)
 	return otelhttp.NewHandler(h, "gateway-public",
 		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }))
 }
