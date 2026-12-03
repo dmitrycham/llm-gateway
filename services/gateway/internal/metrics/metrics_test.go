@@ -604,16 +604,34 @@ func TestMiddlewareKeepsResponseController(t *testing.T) {
 		}
 	})
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway/v1/chat/completions", http.NoBody)
+	// Bounds every client step: if Flush cannot reach the connection, no headers are
+	// sent while the handler holds the response open, and Do would otherwise wait until
+	// the go test timeout. The deadline also cancels the server request, so the handler
+	// returns and the cleanup does not hang either.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway/v1/chat/completions", http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}
 	res, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
-		t.Fatal(err)
+		// Report what the handler saw, without waiting for it.
+		handler := "no report from the handler"
+		select {
+		case got := <-results:
+			handler = fmt.Sprintf("SetWriteDeadline: %v, Flush: %v", got.deadlineErr, got.flushErr)
+		default:
+		}
+		t.Fatalf("no response headers while the handler runs (%s): %v", handler, err)
 	}
 	defer res.Body.Close()
-	got := <-results
+	var got result
+	select {
+	case got = <-results:
+	case <-ctx.Done():
+		t.Fatal("the handler did not report its SetWriteDeadline and Flush results")
+	}
 	if got.deadlineErr != nil {
 		t.Errorf("SetWriteDeadline through Middleware: %v", got.deadlineErr)
 	}
