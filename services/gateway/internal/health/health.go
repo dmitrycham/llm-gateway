@@ -19,6 +19,11 @@ type liveness struct {
 	Status string `json:"status"`
 }
 
+// shuttingDownBody is the readiness answer once a graceful shutdown has started.
+type shuttingDownBody struct {
+	Status string `json:"status"`
+}
+
 type readiness struct {
 	Status   string            `json:"status"`
 	Degraded bool              `json:"degraded"`
@@ -27,12 +32,20 @@ type readiness struct {
 
 // Handler returns the probe routes of the internal listener (:8081). postgres decides
 // readiness; timeout bounds the whole check so a stalled one cannot hold the probe.
-func Handler(postgres Check, timeout time.Duration) http.Handler {
+//
+// Once shuttingDown reports true, readiness answers 503 without checking postgres: the
+// internal listener outlives the public drain so /metrics stays scraped (LGW-42), and
+// callers must stop routing traffic to the gateway from the first moment of shutdown.
+func Handler(postgres Check, timeout time.Duration, shuttingDown func() bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /internal/health/live", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, liveness{Status: "ok"})
 	})
 	mux.HandleFunc("GET /internal/health/ready", func(w http.ResponseWriter, r *http.Request) {
+		if shuttingDown() {
+			writeJSON(w, http.StatusServiceUnavailable, shuttingDownBody{Status: "shutting_down"})
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		// No provider checks yet: providers arrive in Stage 2, so degraded stays false.

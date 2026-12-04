@@ -41,7 +41,7 @@ func newMetricsEnv(t *testing.T) metricsEnv {
 	m := metrics.New()
 	return metricsEnv{
 		public:   publicHandler(fakeKeys{hash: hash}, chatapi.New(reg, nopUsage{}, m, 10*time.Second, logger), m, logger),
-		internal: internalHandler(func(context.Context) bool { return true }, m),
+		internal: internalHandler(func(context.Context) bool { return true }, m, func() bool { return false }),
 		key:      key,
 	}
 }

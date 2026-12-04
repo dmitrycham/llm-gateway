@@ -38,7 +38,7 @@ func recordSpans(t *testing.T) *tracetest.SpanRecorder {
 }
 
 func tracedProbe() http.Handler {
-	return health.Traced(health.Handler(func(context.Context) bool { return true }, time.Second))
+	return health.Traced(health.Handler(func(context.Context) bool { return true }, time.Second, func() bool { return false }))
 }
 
 func serve(t *testing.T, h http.Handler, path string, headers map[string]string) int {
