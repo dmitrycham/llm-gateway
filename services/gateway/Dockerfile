@@ -9,9 +9,10 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 
 # Alpine instead of distroless: busybox wget serves the Compose healthcheck.
 # Kubernetes probes use httpGet and do not need it.
-FROM alpine:3.24.4
+FROM alpine:3.24.4 AS runtime
 # The base tag lags behind Alpine security fixes, and the release Trivy gate fails on
 # fixable HIGH/CRITICAL findings: upgrade the installed packages from the 3.24 repo.
+# release builds this stage with no-cache-filters, so a cached layer cannot hide new fixes.
 RUN apk upgrade --no-cache && adduser -D -H -u 10001 app
 COPY --from=build /out/gateway /usr/local/bin/gateway
 USER 10001
