@@ -13,13 +13,14 @@ COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
 
-FROM python:3.14.10-slim
-# Trivy gate (LGW-27): the newest base tag still ships libzstd1 1.5.7+dfsg-1 (fixed in +deb13u1)
-# and system pip, whose vendored urllib3/msgpack/setuptools have fixable HIGH CVEs. The runtime
-# only runs uvicorn from /app/.venv, so pip is not needed. The libzstd1 upgrade does nothing once
-# the base image includes the fix.
+FROM python:3.14.10-slim AS runtime
+# The base tag lags behind Debian security fixes, and the release Trivy gate fails on
+# fixable HIGH/CRITICAL findings: upgrade the installed packages from the trixie repos.
+# release builds this stage with no-cache-filters, so a cached layer cannot hide new fixes.
+# System pip is removed too: its vendored urllib3/msgpack/setuptools have fixable HIGH CVEs
+# (LGW-27), and the runtime only runs uvicorn from /app/.venv.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
  && rm -rf /var/lib/apt/lists/* \
  && python -m pip uninstall -y pip \
  && useradd --system --uid 10001 --no-create-home app

@@ -26,12 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         service: [go-api, gateway, ai-service]
-        # Stage rebuilt without cache on every run (see the Build step). ai-service has
-        # none: its runtime stage does no general upgrade, only a new base digest helps.
+        # Stage rebuilt without cache on every run (see the Build step): each runtime
+        # stage upgrades its OS packages, and a cached layer would keep newer fixes out.
         include:
           - service: go-api
             uncached_stage: runtime
           - service: gateway
+            uncached_stage: runtime
+          - service: ai-service
             uncached_stage: runtime
     # Serialized per service and ref; queue: max keeps every pending run instead of
     # cancelling all but the newest, so no main commit loses its sha-* image and report.
