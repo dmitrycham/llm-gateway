@@ -588,6 +588,10 @@ paths:
 
         Providers are optional checks: when one is down the gateway stays ready, reports
         `degraded: true` and routes to the remaining allowed providers.
+
+        From the start of a graceful shutdown it returns 503 `shutting_down` without
+        checking dependencies. The internal listener, with `/metrics`, stays up until the
+        public listener has drained.
       security: []
       responses:
         '200':
@@ -616,18 +620,27 @@ paths:
                       ollama: fail
                       anthropic: ok
         '503':
-          description: Not ready. PostgreSQL is unreachable.
+          description: Not ready. PostgreSQL is unreachable, or the gateway is shutting down.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ReadinessNotReady'
-              example:
-                status: not_ready
-                degraded: false
-                checks:
-                  postgres: fail
-                  ollama: ok
-                  anthropic: ok
+                oneOf:
+                  - $ref: '#/components/schemas/ReadinessNotReady'
+                  - $ref: '#/components/schemas/ReadinessShuttingDown'
+              examples:
+                postgresDown:
+                  summary: PostgreSQL unreachable
+                  value:
+                    status: not_ready
+                    degraded: false
+                    checks:
+                      postgres: fail
+                      ollama: ok
+                      anthropic: ok
+                shuttingDown:
+                  summary: Graceful shutdown in progress
+                  value:
+                    status: shutting_down
 
 components:
   securitySchemes:
@@ -1269,6 +1282,16 @@ components:
           description: '`true` when a provider check fails.'
         checks:
           $ref: '#/components/schemas/NotReadyChecks'
+
+    ReadinessShuttingDown:
+      type: object
+      additionalProperties: false
+      required: [status]
+      description: Graceful shutdown has started; no dependency is checked.
+      properties:
+        status:
+          type: string
+          const: shutting_down
 
     ReadinessChecks:
       type: object

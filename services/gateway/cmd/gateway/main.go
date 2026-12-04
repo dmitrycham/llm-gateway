@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,6 +41,9 @@ import (
 const (
 	readinessTimeout = time.Second
 	shutdownTimeout  = 5 * time.Second
+	// internalShutdownTimeout bounds the internal listener's shutdown, which comes after
+	// the public drain. Its requests are a scrape or a probe bounded by readinessTimeout.
+	internalShutdownTimeout = 2 * time.Second
 	// chatRoute is the public chat pattern; it is also the route label of its metrics.
 	chatRoute = "POST /v1/chat/completions"
 )
@@ -137,12 +141,14 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	}
 	logger.Info("listening", "addr", internalLn.Addr().String(), "public_addr", publicLn.Addr().String())
 
-	var dialer net.Dialer
+	var (
+		dialer       net.Dialer
+		shuttingDown atomic.Bool
+	)
 	m := metrics.New()
-	servers := []*http.Server{
-		newServer(internalHandler(health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), m), logger),
-		newServer(publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger), m, logger), logger),
-	}
+	internalSrv := newServer(internalHandler(health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), m, shuttingDown.Load), logger)
+	publicSrv := newServer(publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger), m, logger), logger)
+	servers := []*http.Server{internalSrv, publicSrv}
 	serveErr := make(chan error, len(servers))
 	for i, ln := range []net.Listener{internalLn, publicLn} {
 		go func() { serveErr <- servers[i].Serve(ln) }()
@@ -153,21 +159,20 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 		return errors.Join(fmt.Errorf("serve: %w", err), closeAll(servers))
 	case <-ctx.Done():
 	}
+	// Readiness fails from here on, while /metrics keeps answering through the drain.
+	shuttingDown.Store(true)
 	// Restore the default handling, so a second signal kills the process at once.
 	stop()
 	logger.Info("shutting down")
 
 	// A chat request may run up to MaxDeadline, then writes its reply or the rest of its
-	// stream (at most 2s past its deadline) and its usage row (at most 2s). Cutting it off would drop the row of a call the provider may
-	// bill, so drain for that long.
-	// Compose's stop_grace_period must stay above this.
+	// stream (at most 2s past its deadline) and its usage row (at most 2s). Cutting it off
+	// would drop the row of a call the provider may bill, so drain for that long.
+	// Compose's stop_grace_period must stay above the drain, internalShutdownTimeout and
+	// the trace flush.
 	drain := cfg.MaxDeadline + shutdownTimeout
-	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drain)
-	defer cancel()
-	for _, srv := range servers {
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			return errors.Join(fmt.Errorf("shutdown: %w", err), closeAll(servers))
-		}
+	if err := shutdownServers(ctx, gatewayServers{internal: internalSrv, public: publicSrv}, drain); err != nil {
+		return err
 	}
 	for range servers {
 		if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
@@ -178,12 +183,40 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	return nil
 }
 
+// gatewayServers names the two servers, so shutdownServers cannot get them swapped: both
+// are *http.Server, and a swap would bring back the order LGW-42 fixed.
+type gatewayServers struct {
+	internal, public *http.Server
+}
+
+// shutdownServers drains the public server for up to drain, then shuts the internal one
+// down. The internal listener goes last so Prometheus keeps scraping /metrics, with the
+// drained requests in flight, until the public drain ends (LGW-42). Counts from the last
+// scrape interval before the end may still be missed. On a failure it closes both servers
+// at once.
+func shutdownServers(ctx context.Context, s gatewayServers, drain time.Duration) error {
+	internal, public := s.internal, s.public
+	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drain)
+	defer cancel()
+	if err := public.Shutdown(drainCtx); err != nil {
+		return errors.Join(fmt.Errorf("shutdown public: %w", err), closeAll([]*http.Server{internal, public}))
+	}
+	// A fresh timeout: the drain may have used up its own.
+	internalCtx, cancelInternal := context.WithTimeout(context.WithoutCancel(ctx), internalShutdownTimeout)
+	defer cancelInternal()
+	if err := internal.Shutdown(internalCtx); err != nil {
+		return errors.Join(fmt.Errorf("shutdown internal: %w", err), closeAll([]*http.Server{internal, public}))
+	}
+	return nil
+}
+
 // internalHandler serves the internal listener: the probes, and /metrics for Prometheus
-// (ADR-011: metrics are never on the public listener).
-func internalHandler(postgres health.Check, m *metrics.Metrics) http.Handler {
+// (ADR-011: metrics are never on the public listener). Readiness fails once shuttingDown
+// reports true.
+func internalHandler(postgres health.Check, m *metrics.Metrics, shuttingDown func() bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m.Handler())
-	mux.Handle("/", health.Handler(postgres, readinessTimeout))
+	mux.Handle("/", health.Handler(postgres, readinessTimeout, shuttingDown))
 	return health.Traced(mux)
 }
 

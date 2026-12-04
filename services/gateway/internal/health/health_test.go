@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -18,11 +19,14 @@ func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
 	return rec
 }
 
+// notShuttingDown is the shuttingDown flag of a gateway that is serving normally.
+func notShuttingDown() bool { return false }
+
 func TestLive(t *testing.T) {
 	h := Handler(func(context.Context) bool {
 		t.Error("liveness must not run dependency checks")
 		return false
-	}, time.Second)
+	}, time.Second, notShuttingDown)
 
 	rec := get(t, h, "/internal/health/live")
 	if rec.Code != http.StatusOK {
@@ -50,7 +54,7 @@ func TestReady(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := Handler(func(context.Context) bool { return tc.postgres }, time.Second)
+			h := Handler(func(context.Context) bool { return tc.postgres }, time.Second, notShuttingDown)
 			rec := get(t, h, "/internal/health/ready")
 			if rec.Code != tc.code {
 				t.Errorf("status = %d, want %d", rec.Code, tc.code)
@@ -62,6 +66,76 @@ func TestReady(t *testing.T) {
 	}
 }
 
+// Once shutdown starts, readiness fails at once without asking postgres, whatever its
+// state, while liveness still passes: the internal listener outlives the public drain
+// (LGW-42) and must not be routed traffic in the meantime.
+func TestShuttingDown(t *testing.T) {
+	cases := map[string]struct {
+		path     string
+		code     int
+		body     string
+		postgres bool
+	}{
+		"ready with postgres up": {
+			path: "/internal/health/ready", code: http.StatusServiceUnavailable,
+			body: `{"status":"shutting_down"}` + "\n", postgres: true,
+		},
+		"ready with postgres down": {
+			path: "/internal/health/ready", code: http.StatusServiceUnavailable,
+			body: `{"status":"shutting_down"}` + "\n", postgres: false,
+		},
+		"live": {
+			path: "/internal/health/live", code: http.StatusOK,
+			body: `{"status":"ok"}` + "\n", postgres: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := Handler(func(context.Context) bool {
+				t.Error("a probe ran the postgres check during shutdown")
+				return tc.postgres
+			}, time.Second, func() bool { return true })
+
+			rec := get(t, h, tc.path)
+			if rec.Code != tc.code {
+				t.Errorf("status = %d, want %d", rec.Code, tc.code)
+			}
+			if got := rec.Body.String(); got != tc.body {
+				t.Errorf("body = %q, want %q", got, tc.body)
+			}
+			if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", ct)
+			}
+		})
+	}
+}
+
+// The flag is read on every probe, not once when the handler is built: a ready gateway
+// turns not-ready as soon as shutdown starts.
+func TestReadyFollowsShutdownFlag(t *testing.T) {
+	var shuttingDown atomic.Bool
+	var checks atomic.Int32
+	h := Handler(func(context.Context) bool {
+		checks.Add(1)
+		return true
+	}, time.Second, shuttingDown.Load)
+
+	if rec := get(t, h, "/internal/health/ready"); rec.Code != http.StatusOK {
+		t.Fatalf("before shutdown: status = %d, want 200; body %s", rec.Code, rec.Body)
+	}
+	shuttingDown.Store(true)
+	rec := get(t, h, "/internal/health/ready")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("after shutdown: status = %d, want 503", rec.Code)
+	}
+	if got, want := rec.Body.String(), `{"status":"shutting_down"}`+"\n"; got != want {
+		t.Errorf("after shutdown: body = %q, want %q", got, want)
+	}
+	if n := checks.Load(); n != 1 {
+		t.Errorf("postgres checks = %d, want 1 (only before shutdown)", n)
+	}
+}
+
 func TestReadyCheckHasDeadline(t *testing.T) {
 	h := Handler(func(ctx context.Context) bool {
 		deadline, ok := ctx.Deadline()
@@ -69,12 +143,12 @@ func TestReadyCheckHasDeadline(t *testing.T) {
 			t.Errorf("check context deadline = %v (set: %v), want within 50ms", deadline, ok)
 		}
 		return true
-	}, 50*time.Millisecond)
+	}, 50*time.Millisecond, notShuttingDown)
 	get(t, h, "/internal/health/ready")
 }
 
 func TestUnknownPathAndMethod(t *testing.T) {
-	h := Handler(func(context.Context) bool { return true }, time.Second)
+	h := Handler(func(context.Context) bool { return true }, time.Second, notShuttingDown)
 	if rec := get(t, h, "/v1/models"); rec.Code != http.StatusNotFound {
 		t.Errorf("GET /v1/models status = %d, want 404", rec.Code)
 	}
