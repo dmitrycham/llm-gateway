@@ -26,6 +26,13 @@ jobs:
       fail-fast: false
       matrix:
         service: [go-api, gateway, ai-service]
+        # Stage rebuilt without cache on every run (see the Build step). ai-service has
+        # none: its runtime stage does no general upgrade, only a new base digest helps.
+        include:
+          - service: go-api
+            uncached_stage: runtime
+          - service: gateway
+            uncached_stage: runtime
     # Serialized per service and ref; queue: max keeps every pending run instead of
     # cancelling all but the newest, so no main commit loses its sha-* image and report.
     concurrency:
@@ -73,6 +80,10 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          # The Dockerfile and the base digest rarely change, so a cached `apk upgrade`
+          # layer would keep packages fixed since then out of the image. Only this stage
+          # skips the cache; the Go build stage is still served from it. Empty: no filter.
+          no-cache-filters: ${{ matrix.uncached_stage }}
 
       - name: Record the scanned image
         id: own
