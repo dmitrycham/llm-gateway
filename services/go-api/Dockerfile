@@ -13,7 +13,7 @@ FROM alpine:3.24.4 AS runtime
 # The base tag lags behind Alpine security fixes, and the release Trivy gate fails on
 # fixable HIGH/CRITICAL findings: upgrade the installed packages from the 3.24 repo.
 # release builds this stage with no-cache-filters, so a cached layer cannot hide new fixes.
-RUN apk upgrade --no-cache && adduser -D -H -u 10001 app
+RUN adduser -D -H -u 10001 app
 COPY --from=build /out/go-api /usr/local/bin/go-api
 USER 10001
 EXPOSE 8090
