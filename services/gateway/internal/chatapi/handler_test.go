@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
@@ -42,6 +44,9 @@ const (
 	// aliasBare declares no capabilities.
 	aliasBare     = "fake-bare"
 	fakeBareModel = "fake-bare-model"
+	// aliasFakeCloud is a cloud model served by fakeAdapter, so pii_mode applies to it.
+	aliasFakeCloud = "fake-cloud"
+	fakeCloudModel = "fake-cloud-model"
 )
 
 // keys accepts every Bearer key and returns one principal.
@@ -259,6 +264,7 @@ type setup struct {
 	maxDeadline time.Duration // 0 means 10s
 	usageErr    error
 	lookupDelay time.Duration // how long the API key lookup takes
+	piiMode     pii.Mode      // the principal's pii_mode; empty is what an unknown mode gets
 	// arrival wraps the chain in chatapi.Arrival, as publicHandler does. Without it the
 	// handler falls back to its own entry time.
 	arrival bool
@@ -284,6 +290,10 @@ func newEnv(t *testing.T, s setup) *env {
 			Capabilities: []string{"temperature", "stop", "name", "seed"}, ReasoningEffort: fakeReasoning,
 		},
 		catalog.Entry{Alias: aliasBare, Provider: catalog.ProviderOllama, ProviderModel: fakeBareModel},
+		catalog.Entry{
+			Alias: aliasFakeCloud, Provider: catalog.ProviderOllama, ProviderModel: fakeCloudModel,
+			Capabilities: []string{"name"}, Locality: catalog.LocalityCloud,
+		},
 	)
 	fake := &fakeAdapter{fn: s.fn, script: s.stream}
 	reg, err := provider.NewRegistry(cat, map[string]provider.ChatProvider{
@@ -300,6 +310,7 @@ func newEnv(t *testing.T, s setup) *env {
 	usage := &usageRecorder{err: s.usageErr, order: s.order}
 	p := store.Principal{
 		KeyID: uuid.Must(uuid.NewV7()), ApplicationID: uuid.Must(uuid.NewV7()), WorkspaceID: uuid.Must(uuid.NewV7()),
+		PIIMode: s.piiMode,
 	}
 	logger := slog.New(slog.DiscardHandler)
 	if s.logs != nil {
@@ -532,7 +543,8 @@ func TestChatCompletion(t *testing.T) {
 		LatencyMs:     ev.LatencyMs,
 		Outcome:       store.OutcomeSuccess,
 	}
-	if ev != want {
+	// A local model is not checked, so PIIRedactions stays nil (SQL NULL).
+	if !reflect.DeepEqual(ev, want) {
 		t.Errorf("usage event = %+v, want %+v", ev, want)
 	}
 	if ev.LatencyMs < 0 {

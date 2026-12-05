@@ -35,6 +35,16 @@ var Capabilities = []string{
 // thinking.values) before a value goes into a catalog.
 var ReasoningEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh"}
 
+// Localities of a model: where the provider runs. Personal-data redaction (pii_mode)
+// applies to cloud models only (ADR-016).
+const (
+	LocalityLocal = "local"
+	LocalityCloud = "cloud"
+)
+
+// Localities are the allowed values of an entry's locality; empty means local.
+var Localities = []string{LocalityLocal, LocalityCloud}
+
 //go:embed ollama.json mock.json
 var embedded embed.FS
 
@@ -47,6 +57,16 @@ type Entry struct {
 	// ReasoningEffort is a gateway-side setting sent with every call to this model;
 	// clients cannot set it (ADR-013 closed schema). Empty means the provider default.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// Locality says whether the provider runs locally or in the cloud. Empty means local.
+	// It is set per entry, not per provider, so the mock adapter can stand in for a cloud
+	// model in tests (mock-cloud).
+	Locality string `json:"locality,omitempty"`
+}
+
+// Cloud reports whether requests to the model leave the deployment, so the
+// application's pii_mode applies to them (ADR-016).
+func (e Entry) Cloud() bool {
+	return e.Locality == LocalityCloud
 }
 
 // Supports reports whether the model honours the optional request field.
@@ -127,6 +147,9 @@ func (c Catalog) validate() error {
 		}
 		if m.ReasoningEffort != "" && !slices.Contains(ReasoningEfforts, m.ReasoningEffort) {
 			errs = append(errs, fmt.Errorf("models[%d] %q: unknown reasoning_effort %q", i, m.Alias, m.ReasoningEffort))
+		}
+		if m.Locality != "" && !slices.Contains(Localities, m.Locality) {
+			errs = append(errs, fmt.Errorf("models[%d] %q: unknown locality %q", i, m.Alias, m.Locality))
 		}
 	}
 	return errors.Join(errs...)

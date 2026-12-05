@@ -68,9 +68,10 @@ test-db: ## Gateway DB tests against the running Compose stack (wipes gateway.* 
 	scripts/test-db.sh
 
 # -T keeps stdout clean, so KEY=$$(make -s dev-key) captures the key alone.
-dev-key: ## Issue a gateway API key (NAME=dev, optional WORKSPACE_ID=<uuid>); printed once
+dev-key: ## Issue a gateway API key (NAME=dev, optional WORKSPACE_ID=<uuid>, PII_MODE=off|redact|block); printed once
 	docker compose exec -T gateway gateway issue-key --name "$(or $(NAME),dev)" \
-		$(if $(WORKSPACE_ID),--workspace-id "$(WORKSPACE_ID)")
+		$(if $(WORKSPACE_ID),--workspace-id "$(WORKSPACE_ID)") \
+		$(if $(PII_MODE),--pii-mode "$(PII_MODE)")
 
 e2e: ## Run the Playwright tests against the running Compose stack
 	cd web && npm ci --no-audit --no-fund && npx playwright test

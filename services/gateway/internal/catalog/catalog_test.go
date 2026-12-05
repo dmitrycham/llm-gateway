@@ -79,6 +79,9 @@ func TestParseRejects(t *testing.T) {
 		"empty model":      {`{"models":[{"alias":"a","provider":"mock","provider_model":""}]}`, "empty provider_model"},
 		"bad capability":   {`{"models":[{"alias":"a","provider":"mock","provider_model":"echo","capabilities":["tools"]}]}`, "unknown capability"},
 		"bad effort":       {`{"models":[{"alias":"a","provider":"mock","provider_model":"echo","reasoning_effort":"turbo"}]}`, "unknown reasoning_effort"},
+		"bad locality":     {`{"models":[{"alias":"a","provider":"mock","provider_model":"echo","locality":"remote"}]}`, "unknown locality"},
+		"upper locality":   {`{"models":[{"alias":"a","provider":"mock","provider_model":"echo","locality":"Cloud"}]}`, "unknown locality"},
+		"locality number":  {`{"models":[{"alias":"a","provider":"mock","provider_model":"echo","locality":1}]}`, "locality"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -109,5 +112,85 @@ func TestSupports(t *testing.T) {
 	e := Entry{Capabilities: []string{"seed", "stop"}}
 	if !e.Supports("seed") || e.Supports("temperature") {
 		t.Errorf("Supports is wrong for %v", e.Capabilities)
+	}
+}
+
+// locality is optional; only cloud makes the application's pii_mode apply (ADR-016).
+func TestParseLocality(t *testing.T) {
+	c, err := Parse([]byte(`{"models":[
+		{"alias":"local","provider":"ollama","provider_model":"m","locality":"local"},
+		{"alias":"cloud","provider":"mock","provider_model":"echo","locality":"cloud"},
+		{"alias":"unset","provider":"ollama","provider_model":"m"},
+		{"alias":"empty","provider":"ollama","provider_model":"m","locality":""}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct {
+		locality string
+		cloud    bool
+	}{
+		"local": {locality: LocalityLocal, cloud: false},
+		"cloud": {locality: LocalityCloud, cloud: true},
+		"unset": {locality: "", cloud: false},
+		"empty": {locality: "", cloud: false},
+	}
+	for alias, tc := range cases {
+		t.Run(alias, func(t *testing.T) {
+			e, ok := c.Lookup(alias)
+			if !ok {
+				t.Fatalf("no entry %q", alias)
+			}
+			if e.Locality != tc.locality || e.Cloud() != tc.cloud {
+				t.Errorf("locality = %q, Cloud() = %v; want %q, %v", e.Locality, e.Cloud(), tc.locality, tc.cloud)
+			}
+		})
+	}
+}
+
+// The mock catalog has a cloud stand-in for redaction tests; every other embedded entry,
+// including the real Ollama model, is local.
+func TestEmbeddedLocality(t *testing.T) {
+	m, err := Load(ProviderMock, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc, ok := m.Lookup("mock-cloud")
+	if !ok {
+		t.Fatal("mock catalog lacks mock-cloud")
+	}
+	if !mc.Cloud() || mc.Provider != ProviderMock || mc.ProviderModel != "echo" {
+		t.Errorf("mock-cloud = %+v, want the mock echo model with locality cloud", mc)
+	}
+	for _, field := range Capabilities {
+		if !mc.Supports(field) {
+			t.Errorf("mock-cloud does not declare %q", field)
+		}
+	}
+	for _, e := range m.Models {
+		if e.Alias != "mock-cloud" && e.Cloud() {
+			t.Errorf("mock %s is cloud, want local", e.Alias)
+		}
+	}
+
+	o, err := Load(ProviderOllama, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range o.Models {
+		if e.Cloud() {
+			t.Errorf("ollama %s is cloud, want local", e.Alias)
+		}
+	}
+	if e, _ := o.Lookup("default-chat"); e.Cloud() {
+		t.Error("ollama default-chat is cloud")
+	}
+}
+
+func TestCloud(t *testing.T) {
+	cases := map[string]bool{"": false, LocalityLocal: false, LocalityCloud: true, "Cloud": false, "remote": false}
+	for locality, want := range cases {
+		if got := (Entry{Locality: locality}).Cloud(); got != want {
+			t.Errorf("Entry{Locality: %q}.Cloud() = %v, want %v", locality, got, want)
+		}
 	}
 }

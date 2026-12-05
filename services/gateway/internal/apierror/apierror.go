@@ -21,8 +21,11 @@ const (
 
 // Error codes of gateway.yaml.
 const (
-	CodeInvalidRequest        = "invalid_request"
-	CodeUnsupportedParameter  = "unsupported_parameter"
+	CodeInvalidRequest       = "invalid_request"
+	CodeUnsupportedParameter = "unsupported_parameter"
+	// CodePIIDetected refuses a request with personal data for a cloud model when the
+	// application's pii_mode is block (ADR-016).
+	CodePIIDetected           = "pii_detected"
 	CodeUnauthenticated       = "unauthenticated"
 	CodeModelNotFound         = "model_not_found"
 	CodeRateLimited           = "rate_limited"
