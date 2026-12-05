@@ -98,8 +98,9 @@ paths:
         `[EMAIL_1]` before any provider call, so every attempt, including a fallback, gets
         the same redacted text; the answer is not changed back. `block` refuses a request
         with a detected value as `400 pii_detected` before any provider call. `off` sends the
-        text unchanged. Values are never logged or stored; the usage record keeps counts by
-        type.
+        text unchanged. The policy never logs or stores the values it detects; the usage
+        record keeps counts by type. Answers are not scanned, so a model can repeat personal
+        data it received, for example with `off`.
 
         **Validation errors are `400`** (OpenAI behaviour), with `param` naming the field.
         The only `422` is `idempotency_key_reuse`. Limits that are deployment settings

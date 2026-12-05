@@ -33,7 +33,7 @@ const (
 var rawNeedles = []string{
 	"Jane.Roe", "jane.roe", "345-67-89", "4111 1111", "3704 0044", "DE89 3704",
 	// The values of the boundary cases in TestPIIBlock.
-	"4111111111111111", "123-45-67",
+	"4111111111111111", "123-45-67", "123-89",
 }
 
 // piiMessages hold one value of every type, the email three times in two spellings and
@@ -270,6 +270,10 @@ func TestPIIBlock(t *testing.T) {
 		"card right after plus": {msgs: user1("card +4111111111111111"), types: []string{"card"}},
 		// A national phone glued to a word is still a phone.
 		"phone glued to a word": {msgs: user1("tel(495)123-45-67"), types: []string{"phone"}},
+		// "UTC+3" is not a phone, so the card after it is checked on its own.
+		"card after a time zone": {msgs: user1("UTC+3 4111111111111111"), types: []string{"card"}},
+		// The card takes in the whole phone, so only the card type is reported.
+		"phone taken into the card": {msgs: user1("(495) 123-89 4111 1111 1111 1111"), types: []string{"card"}},
 		"email in name only": {
 			msgs:  []provider.Message{{Role: provider.RoleUser, Name: rawEmail, Content: "hello"}},
 			types: []string{"email"},

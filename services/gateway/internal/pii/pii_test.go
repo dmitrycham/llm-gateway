@@ -523,6 +523,61 @@ func TestRedactPlusAndWordBoundaries(t *testing.T) {
 	}
 }
 
+// Leaks found by the second CodeRabbit run: a card after "UTC+3" (not a phone, so the
+// card must not wait for 8 phone digits), a card written right after '+' in groups, a
+// national phone with a short subscriber part, and a card that shares a group with a
+// phone. When a card overlaps a phone, the card placeholder covers whatever part of the
+// phone would otherwise be left, so no digit of either is sent.
+func TestRedactCardPhoneOverlap(t *testing.T) {
+	cases := map[string]struct {
+		in, want string
+		counts   pii.Counts
+		raw      []string // must not appear in the output
+	}{
+		"card after a time zone": {
+			in: "UTC+3 4111111111111111", want: "UTC+3 [CARD_1]",
+			counts: pii.Counts{pii.TypeCard: 1}, raw: []string{"4111", "1111111111"},
+		},
+		"short national phone": {
+			in: "(123)4567", want: "[PHONE_1]",
+			counts: pii.Counts{pii.TypePhone: 1}, raw: []string{"123", "4567"},
+		},
+		"national phone then card": {
+			in: "(495) 1234-89 4111 1111 1111 1111", want: "[PHONE_1]-[CARD_1]",
+			counts: pii.Counts{pii.TypePhone: 1, pii.TypeCard: 1},
+			raw:    []string{"495", "1234", "4111", "1111 1111"},
+		},
+		// What is left of the phone after the card took "89" is too short to be a phone,
+		// so the card placeholder covers the whole phone.
+		"phone taken into the card": {
+			in: "(495) 123-89 4111 1111 1111 1111", want: "[CARD_1]",
+			counts: pii.Counts{pii.TypeCard: 1},
+			raw:    []string{"495", "123-89", "123", "4111", "1111 1111"},
+		},
+		"grouped card right after plus": {
+			in: "+4111 1111 1111 1111", want: "+[CARD_1]",
+			counts: pii.Counts{pii.TypeCard: 1}, raw: []string{"4111", "1111 1111"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, c := redactOne(t, tc.in)
+			for _, r := range tc.raw {
+				if strings.Contains(got, r) {
+					t.Errorf("Redact(%q) = %q: %q reaches the model", tc.in, got, r)
+				}
+			}
+			if got != tc.want {
+				t.Errorf("Redact(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			wantCounts(t, c, tc.counts)
+			if d := pii.Detect(user(tc.in)); !maps.Equal(d, tc.counts) {
+				t.Errorf("Detect = %v, want %v (block mode)", d, tc.counts)
+			}
+		})
+	}
+}
+
 // The first of two adjacent phones is a value of its own: alone in a later message it
 // gets the same placeholder, so its key does not include the second phone's digits.
 func TestRedactAdjacentPhoneKey(t *testing.T) {
@@ -586,21 +641,42 @@ func TestRedactLongInputs(t *testing.T) {
 		t.Skip("1 MB inputs take seconds under -race")
 	}
 	const bound = 20 * time.Second
-	for _, unit := range []string{"1234 ", "+1 1 1 ", "(123) 1 1 ", "1 1 1 ", "A1 "} {
-		t.Run(unit, func(t *testing.T) {
-			in := strings.Repeat(unit, 1<<20/len(unit)) // about 1 MB
+	cases := []struct {
+		unit string
+		// values: every repetition holds a card, so values are found; otherwise none.
+		values bool
+	}{
+		{unit: "1234 "},
+		{unit: "+1 1 1 "},
+		{unit: "(123) 1 1 "},
+		{unit: "1 1 1 "},
+		{unit: "A1 "},
+		{unit: "(123)1234 4111111111111111 ", values: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.unit, func(t *testing.T) {
+			in := strings.Repeat(tc.unit, 1<<20/len(tc.unit)) // about 1 MB
 			start := time.Now()
 			got, c := redactOne(t, in)
 			elapsed := time.Since(start)
-			t.Logf("%d bytes in %v", len(in), elapsed)
+			t.Logf("%d bytes in %v, counts %v", len(in), elapsed, c)
 			if elapsed > bound {
 				t.Errorf("Redact took %v, want under %v", elapsed, bound)
 			}
-			if c.Total() != 0 {
-				t.Errorf("counts = %v, want none", c)
+			if !tc.values {
+				if c.Total() != 0 {
+					t.Errorf("counts = %v, want none", c)
+				}
+				if got != in {
+					t.Errorf("Redact changed the input (len %d -> %d)", len(in), len(got))
+				}
+				return
 			}
-			if got != in {
-				t.Errorf("Redact changed the input (len %d -> %d)", len(in), len(got))
+			if c.Total() == 0 {
+				t.Error("counts are empty, want the cards found")
+			}
+			if strings.Contains(got, "4111111111111111") {
+				t.Error("a card number is left in the output")
 			}
 		})
 	}

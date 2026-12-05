@@ -42,20 +42,25 @@ need no change when the cloud adapter arrives.
   3. card number: 13 to 19 digits, with optional single spaces or dashes; valid only if
      the Luhn check passes;
   4. phone: a leading `+` (not right after a letter or digit, so `UTC+3` is not one) with 8
-     to 15 digits, or a national number with a 3 to 5 digit area code in parentheses
-     (`8 (912) 345-67-89`). A bare run of digits is never a phone, so order numbers and
-     dates do not match.
+     to 15 digits, or a national number with a 3 to 5 digit area code in parentheses and
+     7 to 15 digits in all (`8 (912) 345-67-89`, `(123)4567`). A bare run of digits is
+     never a phone, so order numbers and dates do not match.
 
   Card numbers and IBANs are searched inside the whole run of number groups, at every
   group boundary, because a value often follows another number (`invoice 2026 4111 1111
   1111 1111`). Overlapping valid candidates become one placeholder: when the split between
   two numbers is unclear, both are replaced, so the error is too much redaction, never part
-  of a value sent. In a run that follows `+`, a card may start only after the first 8
-  digits (the shortest phone), so a phone and the year after it do not pass as a card, and
-  a card later in the run is still found. A card at the very start of such a run is still
-  checked when it has 16 or more digits, which no phone has (`+4111111111111111`). A phone match that runs into the next number is
-  cut to its longest valid prefix, never inside parentheses, and the scan resumes right
-  after it, so a second phone in a row is found too.
+  of a value sent. In a run that starts with a phone (after a `+` that is not glued to a
+  word, with 8 to 15 digits), a card may start only after the first 8 digits (the shortest
+  phone), so a phone and the year after it do not pass as a card, and a card later in the
+  run is still found. A card at the very start of such a run is still checked when it has
+  16 or more digits, which no phone has (`+4111 1111 1111 1111`); after `UTC+3` the run is
+  not a phone at all. When a card overlaps a phone and the rest of the phone would be too
+  short to be found on its own, the card placeholder takes in the whole phone
+  (`(495) 123-89 4111 1111 1111 1111` becomes one `[CARD_1]`), so no phone digits are
+  sent. A phone match that runs into the next number is cut to its longest valid prefix,
+  never inside parentheses, and the scan resumes right after it, so a second phone in a
+  row is found too.
 - **Placement.** The policy runs once per request in the chat handler: after validation,
   model resolution and the capability check, and before the budget, the deadline and any
   provider call. Every attempt of the request uses the redacted request, including retries
@@ -109,6 +114,9 @@ Negative, known limitations:
 - A redacted message `name` holds a bracketed placeholder (`[EMAIL_1]`). A provider that
   restricts `name` to `[A-Za-z0-9_-]` would reject it; the cloud adapter decides how it
   sends `name` (the Claude API has no such field) when it is built.
+- Answers are not scanned. With `off`, or for a value the patterns miss, the model can
+  repeat personal data it received, and the answer goes to the client (and, once
+  idempotent replay exists, into the stored result) unchanged.
 - Placeholders are not changed back in the answer, so the client sees `[EMAIL_1]` where the
   model repeats a value.
 - Redaction changes the prompt, so a question about the value itself ("is this IBAN

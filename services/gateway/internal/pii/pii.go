@@ -123,13 +123,20 @@ type detector struct {
 	// startOK, if set, rejects a group that cannot start a value, before any candidate
 	// that starts with it is built.
 	startOK func(group string) bool
-	// afterPhone: a run right after '+' starts with an international phone number, so a
-	// value may start only after the first 8 digits of the run (the shortest phone).
-	// Otherwise the phone's digits plus the next number could pass as a card. A value
-	// further on is still checked, so a card after "+phone 2027" is found. A value at the
-	// start of the run is still checked when it has 16 or more digits: no phone is that
-	// long, so "+4111111111111111" is a card, not a phone the phone check would reject.
+	// afterPhone: a run that starts with an international phone number (right after a '+'
+	// that is not glued to a word, with 8 to 15 digits up to some group) lets a value
+	// start only after the first 8 digits of the run (the shortest phone). Otherwise the
+	// phone's digits plus the next number could pass as a card. A value further on is
+	// still checked, so a card after "+phone 2027" is found. A value at the start of the
+	// run is still checked when it has 16 or more digits, which no phone has
+	// ("+4111 1111 1111 1111"). After "UTC+3" the run is not a phone, so "UTC+3
+	// 4111111111111111" is checked as usual.
 	afterPhone bool
+	// coverPhones: a value that overlaps a phone the phone detector would find takes in
+	// the part of the phone that would be left too short to be found on its own, so no
+	// phone digits are sent ("(495) 123-89 4111 1111 1111 1111"). It runs before the
+	// phone detector, so a card does not lose its first groups to a phone match.
+	coverPhones bool
 	// noPlusAfterWord rejects a match that starts with '+' right after a letter or digit,
 	// such as the "+3" of "UTC+3". A match that starts with '(' after a word ("tel(495)
 	// 123-45-67") is still a phone.
@@ -162,14 +169,15 @@ var detectors = []detector{
 	{
 		// A run of digit groups separated by single spaces or dashes; validCard wants 13
 		// to 19 digits that pass the Luhn check.
-		typ:        TypeCard,
-		re:         regexp.MustCompile(`\b[0-9]+(?:[ -][0-9]+)*\b`),
-		valid:      validCard,
-		norm:       digits,
-		search:     searchAnywhere,
-		minLen:     13,
-		maxLen:     19,
-		afterPhone: true,
+		typ:         TypeCard,
+		re:          regexp.MustCompile(`\b[0-9]+(?:[ -][0-9]+)*\b`),
+		valid:       validCard,
+		norm:        digits,
+		search:      searchAnywhere,
+		minLen:      13,
+		maxLen:      19,
+		afterPhone:  true,
+		coverPhones: true,
 	},
 	{
 		// International (leading '+') or national with a 3 to 5 digit area code in
@@ -177,7 +185,7 @@ var detectors = []detector{
 		// match. The length caps keep every match short: a phone has at most 15 digits.
 		typ: TypePhone,
 		re: regexp.MustCompile(
-			`\+[0-9][0-9 ().-]{6,40}[0-9]|(?:\b[0-9]{1,2}[ -]?)?\([0-9]{3,5}\)[ -]?[0-9][0-9 -]{3,30}[0-9]`),
+			`\+[0-9][0-9 ().-]{6,40}[0-9]|(?:\b[0-9]{1,2}[ -]?)?\([0-9]{3,5}\)[ -]?[0-9][0-9 -]{2,30}[0-9]`),
 		valid:           validPhone,
 		norm:            digits,
 		search:          searchPrefix,
@@ -196,51 +204,119 @@ func newRedactor() *redactor {
 	return &redactor{counts: Counts{}, seen: map[string]string{}, next: map[string]int{}}
 }
 
+// phoneDetector is the detector coverPhones asks where the phones are.
+var phoneDetector = func() detector {
+	for _, d := range detectors {
+		if d.typ == TypePhone {
+			return d
+		}
+	}
+	panic("pii: no phone detector")
+}()
+
 // text runs every detector over s in order and returns the rewritten text.
 func (r *redactor) text(s string) string {
 	if s == "" {
 		return s
 	}
 	for _, d := range detectors {
-		s = r.apply(d, s)
+		vs := d.find(s)
+		if d.coverPhones && len(vs) > 0 {
+			vs = coverPhones(s, vs, phoneDetector.find(s))
+		}
+		s = r.replace(d, s, vs)
 	}
 	return s
 }
 
-// apply replaces the values d finds in s. It scans from a moving offset rather than
-// taking all matches at once: when a phone match yields no value, or only a prefix, the
-// rest of the match may hold another phone ("GMT+3 (495) 123-45-67", or two phones in a
-// row), so the scan resumes inside it.
-func (r *redactor) apply(d detector, s string) string {
+// replace puts a placeholder in place of each span of s.
+func (r *redactor) replace(d detector, s string, vs []span) string {
+	if len(vs) == 0 {
+		return s
+	}
 	var b strings.Builder
-	last, pos := 0, 0
-	for pos < len(s) {
+	last := 0
+	for _, v := range vs {
+		b.WriteString(s[last:v.start])
+		b.WriteString(r.placeholder(d, s[v.start:v.end]))
+		last = v.end
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// find returns the spans of the values d finds in s, in order and not overlapping. It
+// scans from a moving offset rather than taking all matches at once: when a phone match
+// yields no value, or only a prefix, the rest of the match may hold another phone
+// ("GMT+3 (495) 123-45-67", or two phones in a row), so the scan resumes inside it.
+func (d detector) find(s string) []span {
+	var out []span
+	for pos := 0; pos < len(s); {
 		m := d.re.FindStringIndex(s[pos:])
 		if m == nil {
 			break
 		}
 		start, end := pos+m[0], pos+m[1]
 		vs := d.values(s, start, end)
-		for _, v := range vs {
-			b.WriteString(s[last:v.start])
-			b.WriteString(r.placeholder(d, s[v.start:v.end]))
-			last = v.end
-		}
+		out = append(out, vs...)
 		switch {
 		case d.search != searchPrefix:
 			// The whole match was examined.
 			pos = end
 		case len(vs) > 0:
-			pos = last
+			pos = vs[len(vs)-1].end
 		default:
 			pos = start + 1
 		}
 	}
-	if last == 0 {
-		return s
+	return out
+}
+
+// coverPhones widens each value in vs over the parts of an overlapping phone in phones
+// that the phone detector would not find on their own once the value is replaced. Both
+// lists are sorted; the result is sorted and merged.
+func coverPhones(s string, vs, phones []span) []span {
+	out := make([]span, 0, len(vs))
+	j := 0
+	for _, v := range vs {
+		for j < len(phones) && phones[j].end <= v.start {
+			j++
+		}
+		for k := j; k < len(phones) && phones[k].start < v.end; k++ {
+			p := phones[k]
+			if p.start < v.start && !phoneCovers(s[p.start:v.start]) {
+				v.start = p.start
+			}
+			if p.end > v.end && !phoneCovers(s[v.end:p.end]) {
+				v.end = p.end
+			}
+		}
+		if n := len(out); n > 0 && v.start < out[n-1].end {
+			out[n-1].end = max(out[n-1].end, v.end)
+		} else {
+			out = append(out, v)
+		}
 	}
-	b.WriteString(s[last:])
-	return b.String()
+	return out
+}
+
+// phoneCovers reports whether the phone detector, run on part alone, replaces every
+// digit of it.
+func phoneCovers(part string) bool {
+	vs := phoneDetector.find(part)
+	k := 0
+	for i := range len(part) {
+		if !isDigit(part[i]) {
+			continue
+		}
+		for k < len(vs) && vs[k].end <= i {
+			k++
+		}
+		if k == len(vs) || i < vs[k].start {
+			return false
+		}
+	}
+	return true
 }
 
 type span struct{ start, end int }
@@ -276,7 +352,7 @@ func (d detector) values(s string, start, end int) []span {
 // Each group starts at most maxLen candidates, so the cost is linear in the run.
 func (d detector) anywhere(s string, start, end int) []span {
 	groups := groupsOf(s, start, end)
-	plus := d.afterPhone && start > 0 && s[start-1] == '+'
+	plus := d.afterPhone && startsWithPhone(s, start, groups)
 	seen := 0 // characters of the run before group i, besides separators
 	var out []span
 	for i, g := range groups {
@@ -308,6 +384,25 @@ func (d detector) anywhere(s string, start, end int) []span {
 		}
 	}
 	return out
+}
+
+// startsWithPhone reports whether the run whose groups start at start follows a '+'
+// that can start a phone (not glued to a word, as in "UTC+3") and reaches 8 to 15 digits
+// at the end of some group.
+func startsWithPhone(s string, start int, groups []span) bool {
+	if start == 0 || s[start-1] != '+' || start > 1 && isWordByte(s[start-2]) {
+		return false
+	}
+	n := 0
+	for _, g := range groups {
+		if n += g.end - g.start; n > maxPhoneDigits {
+			return false
+		}
+		if n >= 8 {
+			return true
+		}
+	}
+	return false
 }
 
 // groupsOf splits s[start:end] at separators into its groups of letters and digits.
