@@ -52,14 +52,17 @@ make check-compat-test  # tests of the breaking-change script
 
 ## CI
 
-| Workflow       | When                       | What                                                    |
-|----------------|----------------------------|---------------------------------------------------------|
-| `ci.yaml`      | PR, push to `main`         | lint, tests, generated code, drift, contract-compat     |
-| `smoke.yml`    | PR, push to `main`         | Compose stack smoke test, then `make e2e` (Playwright)  |
-| `release.yaml` | push to `main`, `v*` tags  | build images, Trivy, push to GHCR                       |
+| Workflow          | When                       | What                                                    |
+|-------------------|----------------------------|---------------------------------------------------------|
+| `ci.yaml`         | PR, push to `main`         | lint, tests, generated code, drift, contract-compat     |
+| `smoke.yml`       | PR, push to `main`         | Compose stack smoke test, then `make e2e` (Playwright)  |
+| `release.yaml`    | push to `main`, `v*` tags  | build images, Trivy, push to GHCR                       |
+| `image-scan.yaml` | PR, daily, manual          | build images without push, same Trivy gate as `release` |
 
-- Required checks on `main` (strict, branch must be up to date): every `ci.yaml` job and
-  `Compose smoke test`.
+- Required checks on `main` (strict, branch must be up to date): every `ci.yaml` job,
+  `Compose smoke test`, and `image-scan (go-api)`, `image-scan (gateway)`, `image-scan (ai-service)`.
+- The Trivy gate (version, severities, fixable only) is defined once in
+  `.github/actions/trivy-gate` and used by both `release.yaml` and `image-scan.yaml`.
 - Images: `ghcr.io/dmitrycham/llm-gateway-<service>`. `main` publishes `sha-<short>` and
   `main`; a `v1.2.3` tag publishes `1.2.3`. Each image is built once, scanned by Trivy
   (fails on fixable HIGH/CRITICAL), and only that scanned image is pushed. Reports go to
