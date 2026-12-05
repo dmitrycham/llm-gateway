@@ -50,15 +50,17 @@ need no change when the cloud adapter arrives.
   group boundary, because a value often follows another number (`invoice 2026 4111 1111
   1111 1111`). Overlapping valid candidates become one placeholder: when the split between
   two numbers is unclear, both are replaced, so the error is too much redaction, never part
-  of a value sent. In a run that starts with a phone (after a `+` that is not glued to a
-  word, with 8 to 15 digits), a card may start only after the first 8 digits (the shortest
-  phone), so a phone and the year after it do not pass as a card, and a card later in the
-  run is still found. A card at the very start of such a run is still checked when it has
-  16 or more digits, which no phone has (`+4111 1111 1111 1111`); after `UTC+3` the run is
-  not a phone at all. When a card overlaps a phone and the rest of the phone would be too
-  short to be found on its own, the card placeholder takes in the whole phone
-  (`(495) 123-89 4111 1111 1111 1111` becomes one `[CARD_1]`), so no phone digits are
-  sent. A phone match that runs into the next number is cut to its longest valid prefix,
+  of a value sent. In a run that starts with a phone (the phone pattern matches at the
+  `+`), a card that starts inside the phone counts only if it ends after the phone and the
+  cards found after the phone leave some of those digits unredacted. So a phone and the
+  year after it do not pass as a card (`+7 912 345-67-89 2026` stays `[PHONE_1]`), a card
+  after the phone is still found, and a card the phone would only cut is redacted whole
+  (`+1 4111 1111 1111 1111` becomes `[CARD_1]`). After `UTC+3`, or before 16 digits in one
+  group, no phone matches, and the run is checked as usual. When a card overlaps a phone
+  and the rest of the phone would be too short to be found on its own, the card
+  placeholder takes in the whole phone (`(495) 123-89 4111 1111 1111 1111` becomes one
+  `[CARD_1]`), so no phone digits are sent; a country code before a card goes into the
+  card placeholder the same way. A phone match that runs into the next number is cut to its longest valid prefix,
   never inside parentheses, and the scan resumes right after it, so a second phone in a
   row is found too.
 - **Placement.** The policy runs once per request in the chat handler: after validation,
@@ -92,7 +94,7 @@ Positive:
   and the fault-injection tests check exactly that.
 - The checks are deterministic, with no model and no network call, and their cost is
   linear in the text: every candidate has a bounded length (19 digits for a card, 34
-  characters for an IBAN, 15 digits for a phone), so a 1 MB body of digit runs takes well
+  characters for an IBAN, 15 digits for a phone), so a 1 MB body of digit runs takes
   under a second. The policy runs before the request deadline and does not watch it, so
   this bound matters.
 - The usage records show how often each application sends personal data, without storing

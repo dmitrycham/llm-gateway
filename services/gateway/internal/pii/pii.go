@@ -123,14 +123,15 @@ type detector struct {
 	// startOK, if set, rejects a group that cannot start a value, before any candidate
 	// that starts with it is built.
 	startOK func(group string) bool
-	// afterPhone: a run that starts with an international phone number (right after a '+'
-	// that is not glued to a word, with 8 to 15 digits up to some group) lets a value
-	// start only after the first 8 digits of the run (the shortest phone). Otherwise the
-	// phone's digits plus the next number could pass as a card. A value further on is
-	// still checked, so a card after "+phone 2027" is found. A value at the start of the
-	// run is still checked when it has 16 or more digits, which no phone has
-	// ("+4111 1111 1111 1111"). After "UTC+3" the run is not a phone, so "UTC+3
-	// 4111111111111111" is checked as usual.
+	// afterPhone: in a run right after a '+' where the phone detector finds a phone, a
+	// value that starts inside the phone counts only if it ends after the phone, and only
+	// if the values that start after the phone leave some of those digits unredacted.
+	// Otherwise the phone's digits (or the phone and the year after it) could pass as a
+	// card, while the phone detector redacts them anyway. A value that runs past the
+	// phone is a card the phone would only cut ("+1 4111 1111 1111 1111"); coverPhones
+	// then takes in the rest of the phone. A value that starts after the phone is checked
+	// as usual, so a card after "+phone 2027" is found. Where the phone detector finds no
+	// phone ("UTC+3", or 16 digits in one group), the run is checked as usual.
 	afterPhone bool
 	// coverPhones: a value that overlaps a phone the phone detector would find takes in
 	// the part of the phone that would be left too short to be found on its own, so no
@@ -185,7 +186,7 @@ var detectors = []detector{
 		// match. The length caps keep every match short: a phone has at most 15 digits.
 		typ: TypePhone,
 		re: regexp.MustCompile(
-			`\+[0-9][0-9 ().-]{6,40}[0-9]|(?:\b[0-9]{1,2}[ -]?)?\([0-9]{3,5}\)[ -]?[0-9][0-9 -]{2,30}[0-9]`),
+			`\+[0-9][0-9 ().-]{6,40}[0-9]|(?:\b[0-9]{1,2}[ -]?)?\([0-9]{3,5}\)[ -]?[0-9][0-9 -]{0,30}[0-9]`),
 		valid:           validPhone,
 		norm:            digits,
 		search:          searchPrefix,
@@ -303,20 +304,7 @@ func coverPhones(s string, vs, phones []span) []span {
 // phoneCovers reports whether the phone detector, run on part alone, replaces every
 // digit of it.
 func phoneCovers(part string) bool {
-	vs := phoneDetector.find(part)
-	k := 0
-	for i := range len(part) {
-		if !isDigit(part[i]) {
-			continue
-		}
-		for k < len(vs) && vs[k].end <= i {
-			k++
-		}
-		if k == len(vs) || i < vs[k].start {
-			return false
-		}
-	}
-	return true
+	return digitsCovered(part, 0, len(part), phoneDetector.find(part))
 }
 
 type span struct{ start, end int }
@@ -352,57 +340,100 @@ func (d detector) values(s string, start, end int) []span {
 // Each group starts at most maxLen candidates, so the cost is linear in the run.
 func (d detector) anywhere(s string, start, end int) []span {
 	groups := groupsOf(s, start, end)
-	plus := d.afterPhone && startsWithPhone(s, start, groups)
-	seen := 0 // characters of the run before group i, besides separators
+	phoneEnd := -1 // end of the phone the run starts with, if any
+	if d.afterPhone {
+		phoneEnd = leadingPhoneEnd(s, start)
+	}
 	var out []span
+	cross := span{-1, -1} // the widest value that starts inside the phone and ends after it
 	for i, g := range groups {
-		if i > 0 {
-			seen += groups[i-1].end - groups[i-1].start
-		}
-		if plus && i > 0 && seen < 8 {
-			continue
-		}
 		if d.startOK != nil && !d.startOK(s[g.start:g.end]) {
 			continue
 		}
+		inPhone := g.start < phoneEnd
 		n := 0
 		for _, h := range groups[i:] {
 			if n += h.end - h.start; n > d.maxLen {
 				break
 			}
-			if plus && i == 0 && n < maxPhoneDigits+1 {
+			if inPhone && h.end <= phoneEnd {
 				continue
 			}
 			if n < d.minLen || !d.valid(s[g.start:h.end]) {
 				continue
 			}
-			if n := len(out); n > 0 && g.start < out[n-1].end {
-				out[n-1].end = max(out[n-1].end, h.end)
-			} else {
-				out = append(out, span{g.start, h.end})
+			if inPhone {
+				if cross.start < 0 {
+					cross.start = g.start
+				}
+				cross.end = max(cross.end, h.end)
+				continue
 			}
+			out = addSpan(out, span{g.start, h.end})
 		}
+	}
+	// A value across the phone's end is used only when the values after the phone leave
+	// some of its digits after the phone unredacted: otherwise the phone and the card
+	// after it ("+7 912 345-67-89 4111 1111 1111 1111") stay two values, not one.
+	if cross.start >= 0 && !digitsCovered(s, phoneEnd, cross.end, out) {
+		// cross starts before every span in out, which all start after the phone.
+		merged := []span{cross}
+		for _, v := range out {
+			merged = addSpan(merged, v)
+		}
+		out = merged
 	}
 	return out
 }
 
-// startsWithPhone reports whether the run whose groups start at start follows a '+'
-// that can start a phone (not glued to a word, as in "UTC+3") and reaches 8 to 15 digits
-// at the end of some group.
-func startsWithPhone(s string, start int, groups []span) bool {
-	if start == 0 || s[start-1] != '+' || start > 1 && isWordByte(s[start-2]) {
-		return false
+// addSpan appends v to out, sorted by start, merging it into the last span when they
+// overlap.
+func addSpan(out []span, v span) []span {
+	if n := len(out); n > 0 && v.start < out[n-1].end {
+		out[n-1].end = max(out[n-1].end, v.end)
+		return out
 	}
-	n := 0
-	for _, g := range groups {
-		if n += g.end - g.start; n > maxPhoneDigits {
+	return append(out, v)
+}
+
+// digitsCovered reports whether every digit of s[from:to] lies in one of the sorted
+// spans vs.
+func digitsCovered(s string, from, to int, vs []span) bool {
+	k := 0
+	for i := from; i < to; i++ {
+		if !isDigit(s[i]) {
+			continue
+		}
+		for k < len(vs) && vs[k].end <= i {
+			k++
+		}
+		if k == len(vs) || i < vs[k].start {
 			return false
 		}
-		if n >= 8 {
-			return true
-		}
 	}
-	return false
+	return true
+}
+
+// maxPhoneMatch is the longest text the international phone pattern matches: '+', a
+// digit, at most 40 more characters and a final digit.
+const maxPhoneMatch = 43
+
+// leadingPhoneEnd returns the end of the phone the phone detector finds at the '+'
+// right before start, or -1 if there is none. It searches only a window as long as the
+// longest phone match, so a text of many short runs after '+' costs linear time.
+func leadingPhoneEnd(s string, start int) int {
+	if start == 0 || s[start-1] != '+' {
+		return -1
+	}
+	m := phoneDetector.re.FindStringIndex(s[start-1 : min(len(s), start-1+maxPhoneMatch)])
+	if m == nil || m[0] != 0 {
+		return -1
+	}
+	vs := phoneDetector.values(s, start-1, start-1+m[1])
+	if len(vs) == 0 {
+		return -1
+	}
+	return vs[0].end
 }
 
 // groupsOf splits s[start:end] at separators into its groups of letters and digits.

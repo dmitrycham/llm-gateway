@@ -384,11 +384,10 @@ func TestRedactCardAfterDigitGroup(t *testing.T) {
 		"order number before card": {
 			"order 12345 4111 1111 1111 1111", "order 12345 [CARD_1]", pii.Counts{pii.TypeCard: 1},
 		},
-		// The split is unclear: the phone's last group "89" joins the card candidate, and the
-		// phone keeps "+7 912 345-67" (8 digits). Both are replaced, so no digit is sent.
+		// The phone pattern could take "4111" as its last digits (11 + 4 = 15) and cut the
+		// card, so a card that runs past the phone takes in the whole phone (approved rule).
 		"phone before card": {
-			"+7 912 345-67-89 4111 1111 1111 1111", "[PHONE_1]-[CARD_1]",
-			pii.Counts{pii.TypePhone: 1, pii.TypeCard: 1},
+			"+7 912 345-67-89 4111 1111 1111 1111", "[CARD_1]", pii.Counts{pii.TypeCard: 1},
 		},
 		"phone, word, compact card": {
 			"+44 20 7946 0958 and 4111111111111111", "[PHONE_1] and [CARD_1]",
@@ -404,7 +403,7 @@ func TestRedactCardAfterDigitGroup(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			got, c := redactOne(t, tc.in)
-			for _, leak := range []string{"1111 1111 1111", "0000 0000 0004", "4111111111111111"} {
+			for _, leak := range []string{"1111 1111 1111", "0000 0000 0004", "4111111111111111", "4111", "912", "345-67"} {
 				if strings.Contains(got, leak) {
 					t.Errorf("Redact(%q) = %q: card digits reach the model", tc.in, got)
 				}
@@ -558,6 +557,34 @@ func TestRedactCardPhoneOverlap(t *testing.T) {
 			in: "+4111 1111 1111 1111", want: "+[CARD_1]",
 			counts: pii.Counts{pii.TypeCard: 1}, raw: []string{"4111", "1111 1111"},
 		},
+		// A short '+' prefix could be a phone only by taking card digits, so the card takes
+		// in the prefix (approved rule: a card that runs past the phone takes the whole phone).
+		"card after +1": {
+			in: "+1 4111 1111 1111 1111", want: "[CARD_1]",
+			counts: pii.Counts{pii.TypeCard: 1}, raw: []string{"4111", "1111 1111"},
+		},
+		"card after +44": {
+			in: "+44 4111 1111 1111 1111", want: "[CARD_1]",
+			counts: pii.Counts{pii.TypeCard: 1}, raw: []string{"4111", "1111 1111", "44"},
+		},
+		"card after +7 912": {
+			in: "+7 912 4111 1111 1111 1111", want: "[CARD_1]",
+			counts: pii.Counts{pii.TypeCard: 1}, raw: []string{"4111", "1111 1111", "912"},
+		},
+		"national phone without a subscriber separator": {
+			in: "(01234)567", want: "[PHONE_1]",
+			counts: pii.Counts{pii.TypePhone: 1}, raw: []string{"01234", "567"},
+		},
+		// Five digits are too few for a phone (at least 7).
+		"too short for a national phone": {
+			in: "(495) 12", want: "(495) 12", counts: pii.Counts{},
+		},
+		// The phone ends before the card: both keep their own placeholders.
+		"full phone, year, card": {
+			in: "+44 20 7946 0958 2027 4111 1111 1111 1111", want: "[PHONE_1] 2027 [CARD_1]",
+			counts: pii.Counts{pii.TypePhone: 1, pii.TypeCard: 1},
+			raw:    []string{"7946", "0958", "4111", "1111 1111"},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -633,14 +660,18 @@ func TestRedactRuns(t *testing.T) {
 }
 
 // Long runs of numbers and phone-like text are checked in linear time: candidates are
-// bounded by the longest card or IBAN, and phone matches are length-capped. Each input
-// takes about 0.15 s without -race and 2 to 3 s with it; a quadratic scan of 1 MB would
-// take minutes, so the bound is far above both and does not flake on a slow runner.
+// bounded by the longest card or IBAN, and phone matches are length-capped. Without -race
+// each 1 MB input takes 0.1 to 0.9 s ("+1+1+1..." is the slowest), so 5 s is a wide
+// margin; a quadratic scan would take minutes. -race makes the scan about 25 times
+// slower, so it runs a quarter of the input with a 20 s bound.
 func TestRedactLongInputs(t *testing.T) {
 	if testing.Short() {
-		t.Skip("1 MB inputs take seconds under -race")
+		t.Skip("large inputs take seconds")
 	}
-	const bound = 20 * time.Second
+	size, bound := 1<<20, 5*time.Second
+	if raceEnabled {
+		size, bound = 1<<18, 20*time.Second
+	}
 	cases := []struct {
 		unit string
 		// values: every repetition holds a card, so values are found; otherwise none.
@@ -652,10 +683,12 @@ func TestRedactLongInputs(t *testing.T) {
 		{unit: "1 1 1 "},
 		{unit: "A1 "},
 		{unit: "(123)1234 4111111111111111 ", values: true},
+		{unit: "+1"}, // "+1+1+1...": the slowest input
+		{unit: "+1 4111 1111 1111 1111 ", values: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.unit, func(t *testing.T) {
-			in := strings.Repeat(tc.unit, 1<<20/len(tc.unit)) // about 1 MB
+			in := strings.Repeat(tc.unit, size/len(tc.unit))
 			start := time.Now()
 			got, c := redactOne(t, in)
 			elapsed := time.Since(start)
@@ -675,8 +708,8 @@ func TestRedactLongInputs(t *testing.T) {
 			if c.Total() == 0 {
 				t.Error("counts are empty, want the cards found")
 			}
-			if strings.Contains(got, "4111111111111111") {
-				t.Error("a card number is left in the output")
+			if strings.Contains(got, "4111") {
+				t.Error("card digits are left in the output")
 			}
 		})
 	}

@@ -274,6 +274,8 @@ func TestPIIBlock(t *testing.T) {
 		"card after a time zone": {msgs: user1("UTC+3 4111111111111111"), types: []string{"card"}},
 		// The card takes in the whole phone, so only the card type is reported.
 		"phone taken into the card": {msgs: user1("(495) 123-89 4111 1111 1111 1111"), types: []string{"card"}},
+		// A card after a short '+' prefix takes the prefix in; only the card is reported.
+		"card after +1": {msgs: user1("+1 4111 1111 1111 1111"), types: []string{"card"}},
 		"email in name only": {
 			msgs:  []provider.Message{{Role: provider.RoleUser, Name: rawEmail, Content: "hello"}},
 			types: []string{"email"},
