@@ -90,6 +90,18 @@ paths:
         `400 unsupported_parameter` before any provider call, and it is never stored as a
         result. The per-provider mapping is in ADR-013.
 
+        **Personal data (ADR-016).** When a request can reach a model that runs at a cloud
+        provider, the application's `pii_mode` applies to message `content` and `name`;
+        requests that only reach local models are not checked. It detects email addresses, phone numbers, card numbers (Luhn check) and
+        IBANs (mod-97 check) with simple patterns; names and addresses are not detected.
+        `redact` (the default) replaces each value with a typed placeholder such as
+        `[EMAIL_1]` before any provider call, so every attempt, including a fallback, gets
+        the same redacted text; the answer is not changed back. `block` refuses a request
+        with a detected value as `400 pii_detected` before any provider call. `off` sends the
+        text unchanged. The policy never logs or stores the values it detects; the usage
+        record keeps counts by type. Answers are not scanned, so a model can repeat personal
+        data it received, for example with `off`.
+
         **Validation errors are `400`** (OpenAI behaviour), with `param` naming the field.
         The only `422` is `idempotency_key_reuse`. Limits that are deployment settings
         (maximum output tokens, total prompt size) are not fixed in this schema; the gateway
@@ -1361,6 +1373,7 @@ components:
           enum:
             - invalid_request
             - unsupported_parameter
+            - pii_detected
             - unauthenticated
             - model_not_found
             - not_found
@@ -1388,8 +1401,9 @@ components:
   responses:
     PublicBadRequest:
       description: |
-        Invalid JSON, header or field, an unsupported parameter, or `stream: true` with
-        `Idempotency-Key`.
+        Invalid JSON, header or field, an unsupported parameter, `stream: true` with
+        `Idempotency-Key`, or personal data in a request for a cloud model when the
+        application's `pii_mode` is `block` (ADR-016).
       headers:
         X-Request-ID:
           $ref: '#/components/headers/XRequestId'
@@ -1439,6 +1453,20 @@ components:
                   code: invalid_request
                   param: Idempotency-Key
                   retryable: false
+                request_id: 0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a
+            piiDetected:
+              summary: Personal data refused by pii_mode block
+              value:
+                error:
+                  message: >-
+                    The request contains personal data (card, email), which this
+                    application does not send to the model 'cloud-chat'
+                  type: invalid_request_error
+                  code: pii_detected
+                  param: messages
+                  retryable: false
+                  details:
+                    types: [card, email]
                 request_id: 0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a
 
     InternalBadRequest:

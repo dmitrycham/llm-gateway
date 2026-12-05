@@ -23,6 +23,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
@@ -159,6 +160,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Model = route.Entry.ProviderModel
 	// From the catalog only; the closed schema keeps clients from setting it (ADR-013).
 	req.ReasoningEffort = route.Entry.ReasoningEffort
+	// Once, before any provider call: every attempt of this request, including a later
+	// retry or fallback, must get the redacted messages (ADR-016).
+	redactions, blocked := h.applyPIIPolicy(ctx, principal, route, &req)
+	if blocked != nil {
+		apierror.Write(w, r, http.StatusBadRequest, *blocked)
+		return
+	}
 
 	callCtx, cancel := context.WithDeadline(ctx, arrived.Add(budget))
 	defer cancel()
@@ -167,7 +175,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a := attempt{principal: principal, requestID: reqID, route: route}
+	a := attempt{principal: principal, requestID: reqID, route: route, redactions: redactions}
 	if in.stream {
 		h.serveStream(callCtx, w, r, a, in, req, arrived)
 		return
@@ -195,6 +203,45 @@ type attempt struct {
 	latency   time.Duration
 	// ttfc is the time from arrival to the first flushed SSE chunk; zero when none was.
 	ttfc time.Duration
+	// redactions are the personal-data counts by type; nil when redaction did not apply.
+	redactions pii.Counts
+}
+
+// applyPIIPolicy applies the application's pii_mode to a request for a cloud model
+// (ADR-016). It rewrites req.Messages in redact mode and returns the counts, or returns
+// the error for a request that block mode refuses. Local models are not checked, and the
+// counts are nil for them and for mode off.
+func (h *Handler) applyPIIPolicy(ctx context.Context, principal store.Principal, route provider.Route,
+	req *provider.ChatRequest,
+) (pii.Counts, *apierror.Error) {
+	if !route.Entry.Cloud() {
+		return nil, nil
+	}
+	switch principal.PIIMode {
+	case pii.ModeOff:
+		return nil, nil
+	case pii.ModeBlock:
+		found := pii.Detect(req.Messages)
+		if found.Total() == 0 {
+			return found, nil
+		}
+		// Types and counts only: the values never reach a log or a response.
+		h.logger.InfoContext(ctx, "request blocked by pii_mode",
+			"request_id", requestid.FromContext(ctx), "model_alias", route.Entry.Alias, "pii", found)
+		types := found.Types()
+		return nil, &apierror.Error{
+			Message: fmt.Sprintf("The request contains personal data (%s), which this application does not send to "+
+				"the model '%s'", strings.Join(types, ", "), route.Entry.Alias),
+			Type: apierror.TypeInvalidRequest, Code: apierror.CodePIIDetected, Param: paramPtr("messages"),
+			Details: map[string]any{"types": types},
+		}
+	default:
+		// redact, and any mode this code does not know: a cloud model gets redacted text
+		// rather than raw values when the policy is unclear.
+		var counts pii.Counts
+		req.Messages, counts = pii.Redact(req.Messages)
+		return counts, nil
+	}
 }
 
 // idempotencyKeyError refuses an Idempotency-Key. A valid stream request gets the
@@ -337,6 +384,9 @@ func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode stri
 	if a.ttfc > 0 {
 		attrs = append(attrs, "time_to_first_chunk_ms", a.ttfc.Milliseconds())
 	}
+	if a.redactions != nil {
+		attrs = append(attrs, "pii_redactions", a.redactions)
+	}
 	h.logger.InfoContext(ctx, "provider attempt", attrs...)
 
 	result := errorCode
@@ -361,6 +411,7 @@ func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode stri
 		LatencyMs:     int32(ms), //nolint:gosec // clamped to MaxInt32 above
 		Outcome:       outcome,
 		ErrorCode:     errorCode,
+		PIIRedactions: a.redactions,
 	})
 	if err != nil {
 		h.logger.ErrorContext(ctx, "usage event not recorded", "request_id", a.requestID, "error", err)

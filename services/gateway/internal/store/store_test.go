@@ -2,7 +2,9 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apikey"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -57,10 +60,16 @@ type issued struct {
 
 func issueKey(t *testing.T, db *store.Store) issued {
 	t.Helper()
+	return issueKeyMode(t, db, pii.ModeRedact)
+}
+
+// issueKeyMode is issueKey for an application with the given pii_mode.
+func issueKeyMode(t *testing.T, db *store.Store, mode pii.Mode) issued {
+	t.Helper()
 	ctx := t.Context()
 	k := issued{workspaceID: uuid.Must(uuid.NewV7())}
 	var err error
-	if k.appID, err = db.CreateApplication(ctx, k.workspaceID, "store-test"); err != nil {
+	if k.appID, err = db.CreateApplication(ctx, k.workspaceID, "store-test", mode); err != nil {
 		t.Fatal(err)
 	}
 	k.key, k.prefix, k.hash = apikey.Generate()
@@ -91,7 +100,9 @@ func TestLookupKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LookupKey = %v", err)
 	}
-	want := store.Principal{KeyID: k.keyID, ApplicationID: k.appID, WorkspaceID: k.workspaceID}
+	want := store.Principal{
+		KeyID: k.keyID, ApplicationID: k.appID, WorkspaceID: k.workspaceID, PIIMode: pii.ModeRedact,
+	}
 	if p != want {
 		t.Errorf("LookupKey = %+v, want %+v", p, want)
 	}
@@ -319,6 +330,172 @@ func TestInsertUsageEventRejected(t *testing.T) {
 			// 23514 check_violation, 23503 foreign_key_violation.
 			if pgErr.Code != "23514" && pgErr.Code != "23503" {
 				t.Errorf("SQLSTATE = %s (%s), want a constraint violation", pgErr.Code, pgErr.Message)
+			}
+		})
+	}
+}
+
+// An application inserted without a pii_mode gets redact, so a row created by older code
+// or by hand never sends raw personal data to a cloud model (migration 000003).
+func TestApplicationPIIModeDefault(t *testing.T) {
+	db := openStore(t)
+	conn := rawConn(t)
+	ctx := t.Context()
+
+	appID, workspaceID := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO gateway.applications (id, workspace_id, name) VALUES ($1, $2, $3)`,
+		appID, workspaceID, "store-test-default",
+	); err != nil {
+		t.Fatal(err)
+	}
+	var mode string
+	if err := conn.QueryRow(ctx, `SELECT pii_mode FROM gateway.applications WHERE id = $1`, appID).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != string(pii.ModeRedact) {
+		t.Errorf("pii_mode = %q, want the default redact", mode)
+	}
+
+	key, prefix, hash := apikey.Generate()
+	if _, err := db.CreateKey(ctx, appID, prefix, hash); err != nil {
+		t.Fatal(err)
+	}
+	p, err := db.LookupKey(ctx, apikey.Hash(key))
+	if err != nil {
+		t.Fatalf("LookupKey = %v", err)
+	}
+	if p.PIIMode != pii.ModeRedact {
+		t.Errorf("LookupKey PIIMode = %q, want redact", p.PIIMode)
+	}
+}
+
+// LookupKey returns the pii_mode the application was created with.
+func TestLookupKeyPIIMode(t *testing.T) {
+	db := openStore(t)
+	for _, mode := range []pii.Mode{pii.ModeOff, pii.ModeRedact, pii.ModeBlock} {
+		t.Run(string(mode), func(t *testing.T) {
+			k := issueKeyMode(t, db, mode)
+			p, err := db.LookupKey(t.Context(), apikey.Hash(k.key))
+			if err != nil {
+				t.Fatalf("LookupKey = %v", err)
+			}
+			if p.PIIMode != mode || p.ApplicationID != k.appID {
+				t.Errorf("LookupKey = %+v, want application %v with pii_mode %q", p, k.appID, mode)
+			}
+		})
+	}
+}
+
+// The column CHECK allows only off, redact and block, through the store and by hand.
+func TestPIIModeRejected(t *testing.T) {
+	db := openStore(t)
+	conn := rawConn(t)
+	ctx := t.Context()
+	k := issueKey(t, db)
+
+	cases := map[string]func() error{
+		"CreateApplication unknown mode": func() error {
+			_, err := db.CreateApplication(ctx, uuid.Must(uuid.NewV7()), "store-test", pii.Mode("strict"))
+			return err
+		},
+		"CreateApplication empty mode": func() error {
+			_, err := db.CreateApplication(ctx, uuid.Must(uuid.NewV7()), "store-test", pii.Mode(""))
+			return err
+		},
+		"CreateApplication upper case": func() error {
+			_, err := db.CreateApplication(ctx, uuid.Must(uuid.NewV7()), "store-test", pii.Mode("REDACT"))
+			return err
+		},
+		"UPDATE to unknown mode": func() error {
+			_, err := conn.Exec(ctx, `UPDATE gateway.applications SET pii_mode = 'strict' WHERE id = $1`, k.appID)
+			return err
+		},
+		"UPDATE to NULL": func() error {
+			_, err := conn.Exec(ctx, `UPDATE gateway.applications SET pii_mode = NULL WHERE id = $1`, k.appID)
+			return err
+		},
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			var pgErr *pgconn.PgError
+			if err := run(); !errors.As(err, &pgErr) {
+				t.Fatalf("err = %v, want a PostgreSQL constraint error", err)
+			}
+			// 23514 check_violation, 23502 not_null_violation.
+			if pgErr.Code != "23514" && pgErr.Code != "23502" {
+				t.Errorf("SQLSTATE = %s (%s), want a constraint violation", pgErr.Code, pgErr.Message)
+			}
+		})
+	}
+	// The failed updates left the application as it was.
+	p, err := db.LookupKey(ctx, apikey.Hash(k.key))
+	if err != nil || p.PIIMode != pii.ModeRedact {
+		t.Errorf("LookupKey = %+v, %v; want pii_mode redact", p, err)
+	}
+}
+
+// pii_redactions is NULL when redaction did not apply, {} when it found nothing, and the
+// counts by type otherwise (ADR-016).
+func TestInsertUsageEventPIIRedactions(t *testing.T) {
+	db := openStore(t)
+	conn := rawConn(t)
+	k := issueKey(t, db)
+	ctx := t.Context()
+
+	cases := map[string]struct {
+		counts pii.Counts
+		want   map[string]int // nil means SQL NULL
+	}{
+		"nil is NULL": {counts: nil, want: nil},
+		"empty is {}": {counts: pii.Counts{}, want: map[string]int{}},
+		"one type":    {counts: pii.Counts{pii.TypeEmail: 2}, want: map[string]int{"email": 2}},
+		"several types": {
+			counts: pii.Counts{pii.TypeEmail: 1, pii.TypePhone: 2, pii.TypeCard: 3, pii.TypeIBAN: 4},
+			want:   map[string]int{"email": 1, "phone": 2, "card": 3, "iban": 4},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			id, err := db.InsertUsageEvent(ctx, store.UsageEvent{
+				WorkspaceID:   k.workspaceID,
+				ApplicationID: uuid.NullUUID{UUID: k.appID, Valid: true},
+				RequestID:     "0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2d",
+				Operation:     "chat.completions",
+				Provider:      "mock",
+				Model:         "echo",
+				Attempt:       1,
+				LatencyMs:     1,
+				Outcome:       store.OutcomeSuccess,
+				PIIRedactions: tc.counts,
+			})
+			if err != nil {
+				t.Fatalf("InsertUsageEvent = %v", err)
+			}
+			var (
+				raw  *string
+				kind *string
+			)
+			if err := conn.QueryRow(ctx,
+				`SELECT pii_redactions::text, jsonb_typeof(pii_redactions) FROM gateway.llm_usage_events WHERE id = $1`,
+				id).Scan(&raw, &kind); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == nil {
+				if raw != nil {
+					t.Errorf("pii_redactions = %s, want NULL", *raw)
+				}
+				return
+			}
+			if raw == nil || kind == nil || *kind != "object" {
+				t.Fatalf("pii_redactions = %v (type %v), want a JSON object", raw, kind)
+			}
+			var got map[string]int
+			if err := json.Unmarshal([]byte(*raw), &got); err != nil {
+				t.Fatalf("pii_redactions %q: %v", *raw, err)
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("pii_redactions = %v, want %v", got, tc.want)
 			}
 		})
 	}

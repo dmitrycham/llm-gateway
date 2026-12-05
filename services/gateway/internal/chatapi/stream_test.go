@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -280,7 +281,7 @@ func TestStream(t *testing.T) {
 		LatencyMs:     ev.LatencyMs,
 		Outcome:       store.OutcomeSuccess,
 	}
-	if ev != want {
+	if !reflect.DeepEqual(ev, want) {
 		t.Errorf("usage event = %+v, want %+v", ev, want)
 	}
 

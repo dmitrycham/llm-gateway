@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apikey"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
 // Argument errors are reported before config.Load, so before any database access: the
@@ -26,6 +31,14 @@ func TestIssueKeyRejectsBadArgs(t *testing.T) {
 		"extra after flags":    {args: []string{"--name", "dev", "extra"}, wantErr: "unexpected arguments"},
 		"unknown flag":         {args: []string{"--key", "x"}, wantErr: "not defined"},
 		"flag without value":   {args: []string{"--name"}, wantErr: "needs an argument"},
+		"unknown pii mode":     {args: []string{"--pii-mode", "strict"}, wantErr: "--pii-mode"},
+		"empty pii mode":       {args: []string{"--pii-mode", ""}, wantErr: "--pii-mode"},
+		"upper-case pii mode":  {args: []string{"--pii-mode", "BLOCK"}, wantErr: "--pii-mode"},
+		"pii mode with others": {
+			args:    []string{"--workspace-id", "0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a", "--name", "x", "--pii-mode=none"},
+			wantErr: "--pii-mode",
+		},
+		"pii mode without value": {args: []string{"--pii-mode"}, wantErr: "needs an argument"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -90,14 +103,16 @@ type fakeIssuer struct {
 
 	gotWorkspace uuid.UUID
 	gotName      string
+	gotMode      pii.Mode
 	keyCalled    bool
 	gotAppID     uuid.UUID
 	gotPrefix    string
 	gotHash      []byte
 }
 
-func (f *fakeIssuer) CreateApplication(_ context.Context, workspaceID uuid.UUID, name string) (uuid.UUID, error) {
-	f.gotWorkspace, f.gotName = workspaceID, name
+func (f *fakeIssuer) CreateApplication(_ context.Context, workspaceID uuid.UUID, name string, piiMode pii.Mode,
+) (uuid.UUID, error) {
+	f.gotWorkspace, f.gotName, f.gotMode = workspaceID, name, piiMode
 	if f.appErr != nil {
 		return uuid.Nil, f.appErr
 	}
@@ -117,7 +132,7 @@ func TestIssue(t *testing.T) {
 	f := &fakeIssuer{appID: uuid.Must(uuid.NewV7()), keyID: uuid.Must(uuid.NewV7())}
 	workspace := uuid.Must(uuid.NewV7())
 	var stdout, stderr bytes.Buffer
-	if err := issue(t.Context(), f, workspace, "my-app", &stdout, &stderr); err != nil {
+	if err := issue(t.Context(), f, workspace, "my-app", pii.ModeBlock, &stdout, &stderr); err != nil {
 		t.Fatalf("issue = %v", err)
 	}
 
@@ -130,8 +145,9 @@ func TestIssue(t *testing.T) {
 		t.Errorf("stdout = %q, want the bare key", key)
 	}
 
-	if f.gotWorkspace != workspace || f.gotName != "my-app" {
-		t.Errorf("CreateApplication(%v, %q), want (%v, %q)", f.gotWorkspace, f.gotName, workspace, "my-app")
+	if f.gotWorkspace != workspace || f.gotName != "my-app" || f.gotMode != pii.ModeBlock {
+		t.Errorf("CreateApplication(%v, %q, %q), want (%v, %q, %q)",
+			f.gotWorkspace, f.gotName, f.gotMode, workspace, "my-app", pii.ModeBlock)
 	}
 	if f.gotAppID != f.appID {
 		t.Errorf("CreateKey application = %v, want the created %v", f.gotAppID, f.appID)
@@ -152,6 +168,7 @@ func TestIssue(t *testing.T) {
 		"application_id=" + f.appID.String(),
 		"key_id=" + f.keyID.String(),
 		"key_prefix=" + f.gotPrefix,
+		"pii_mode=block\n",
 	} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errOut)
@@ -171,7 +188,7 @@ func TestIssueErrors(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			err := issue(t.Context(), tc.f, uuid.Must(uuid.NewV7()), "dev", &stdout, &stderr)
+			err := issue(t.Context(), tc.f, uuid.Must(uuid.NewV7()), "dev", pii.ModeRedact, &stdout, &stderr)
 			if !errors.Is(err, errDB) {
 				t.Errorf("issue = %v, want %v", err, errDB)
 			}
@@ -195,8 +212,112 @@ func (failWriter) Write([]byte) (int, error) { return 0, errors.New("closed pipe
 func TestIssueStdoutFailure(t *testing.T) {
 	f := &fakeIssuer{appID: uuid.Must(uuid.NewV7()), keyID: uuid.Must(uuid.NewV7())}
 	var stderr bytes.Buffer
-	err := issue(t.Context(), f, uuid.Must(uuid.NewV7()), "dev", failWriter{}, &stderr)
+	err := issue(t.Context(), f, uuid.Must(uuid.NewV7()), "dev", pii.ModeRedact, failWriter{}, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "print key") {
 		t.Errorf("issue = %v, want the print error", err)
+	}
+}
+
+// Without --pii-mode the application gets redact: the help shows the default, and the
+// default passes validation (issue-key goes on to load the config).
+func TestIssueKeyPIIModeDefault(t *testing.T) {
+	t.Run("help shows the default", func(t *testing.T) {
+		getenv := func(k string) string {
+			t.Errorf("getenv(%q) called for --help", k)
+			return ""
+		}
+		var stdout, stderr bytes.Buffer
+		err := issueKey(t.Context(), []string{"-h"}, getenv, &stdout, &stderr)
+		if !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("issueKey(-h) = %v, want flag.ErrHelp", err)
+		}
+		if out := stderr.String(); !strings.Contains(out, "-pii-mode") || !strings.Contains(out, `(default "redact")`) {
+			t.Errorf("help lacks the pii-mode flag with default redact:\n%s", out)
+		}
+	})
+
+	// A bad database URL stops issue-key at the config, after the flags were accepted.
+	for _, args := range [][]string{nil, {"--pii-mode", "off"}, {"--pii-mode", "redact"}, {"--pii-mode=block"}} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			read := false
+			getenv := func(k string) string {
+				read = true
+				return map[string]string{"GATEWAY_DATABASE_URL": "postgres://u:secretpw@h:bad-port/db"}[k]
+			}
+			var stdout, stderr bytes.Buffer
+			err := issueKey(t.Context(), args, getenv, &stdout, &stderr)
+			if err == nil || !strings.Contains(err.Error(), "config") || strings.Contains(err.Error(), "pii") {
+				t.Errorf("issueKey(%q) = %v, want the config error, not a --pii-mode one", args, err)
+			}
+			if !read {
+				t.Error("config not loaded: the pii mode was refused")
+			}
+		})
+	}
+}
+
+// TestIssueKeyWithStore issues keys on the real store and reads the mode back. It needs
+// PostgreSQL with the gateway migrations (scripts/test-db.sh) and skips without
+// GATEWAY_TEST_DATABASE_URL.
+func TestIssueKeyWithStore(t *testing.T) {
+	dsn := os.Getenv("GATEWAY_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("GATEWAY_TEST_DATABASE_URL is not set")
+	}
+	db, err := store.Open(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+
+	cases := map[string]struct {
+		args []string
+		want pii.Mode
+	}{
+		"default": {args: nil, want: pii.ModeRedact},
+		"off":     {args: []string{"--pii-mode", "off"}, want: pii.ModeOff},
+		"block":   {args: []string{"--pii-mode", "block"}, want: pii.ModeBlock},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			getenv := func(k string) string {
+				return map[string]string{"GATEWAY_DATABASE_URL": dsn}[k]
+			}
+			var stdout, stderr bytes.Buffer
+			if err := issueKey(t.Context(), append([]string{"--name", "issuekey-test"}, tc.args...),
+				getenv, &stdout, &stderr); err != nil {
+				t.Fatalf("issueKey = %v; stderr %s", err, stderr.String())
+			}
+			if want := "pii_mode=" + string(tc.want) + "\n"; !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr lacks %q:\n%s", want, stderr.String())
+			}
+			p, err := db.LookupKey(t.Context(), apikey.Hash(strings.TrimSpace(stdout.String())))
+			if err != nil {
+				t.Fatalf("LookupKey = %v", err)
+			}
+			if p.PIIMode != tc.want {
+				t.Errorf("pii_mode = %q, want %q", p.PIIMode, tc.want)
+			}
+		})
+	}
+}
+
+// issue passes every mode through unchanged and prints it last on the stderr line.
+func TestIssuePIIMode(t *testing.T) {
+	for _, mode := range []pii.Mode{pii.ModeOff, pii.ModeRedact, pii.ModeBlock} {
+		t.Run(string(mode), func(t *testing.T) {
+			f := &fakeIssuer{appID: uuid.Must(uuid.NewV7()), keyID: uuid.Must(uuid.NewV7())}
+			var stdout, stderr bytes.Buffer
+			if err := issue(t.Context(), f, uuid.Must(uuid.NewV7()), "dev", mode, &stdout, &stderr); err != nil {
+				t.Fatalf("issue = %v", err)
+			}
+			if f.gotMode != mode {
+				t.Errorf("CreateApplication mode = %q, want %q", f.gotMode, mode)
+			}
+			first, _, _ := strings.Cut(stderr.String(), "\n")
+			if !strings.HasSuffix(first, " pii_mode="+string(mode)) {
+				t.Errorf("stderr line = %q, want it to end with pii_mode=%s", first, mode)
+			}
+		})
 	}
 }

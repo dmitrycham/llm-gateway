@@ -11,6 +11,7 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apikey"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
@@ -30,7 +31,7 @@ func TestMiddlewareWithStore(t *testing.T) {
 	t.Cleanup(db.Close)
 
 	workspaceID := uuid.Must(uuid.NewV7())
-	appID, err := db.CreateApplication(ctx, workspaceID, "auth-test")
+	appID, err := db.CreateApplication(ctx, workspaceID, "auth-test", pii.ModeBlock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +71,9 @@ func TestMiddlewareWithStore(t *testing.T) {
 				t.Errorf("next called = %v, want %v", called, wantCalled)
 			}
 			if called {
-				want := store.Principal{KeyID: keyID, ApplicationID: appID, WorkspaceID: workspaceID}
+				want := store.Principal{
+					KeyID: keyID, ApplicationID: appID, WorkspaceID: workspaceID, PIIMode: pii.ModeBlock,
+				}
 				if got != want {
 					t.Errorf("principal = %+v, want %+v", got, want)
 				}

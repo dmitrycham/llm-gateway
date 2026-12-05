@@ -89,6 +89,8 @@ make smoke                    # scripts/smoke-test.sh
 
 - `make dev-key` issues a gateway API key for local clients
   (`Authorization: Bearer <key>`). The key is printed once; only its hash is stored.
+  `PII_MODE=off|redact|block` sets the application's personal-data policy for cloud
+  models (default `redact`, see "Personal data" below).
 - `make test-db` runs the gateway DB tests against the running stack. It rolls the
   `gateway` migrations down and up first, so it **deletes all `gateway.*` rows**,
   including issued dev keys.
@@ -103,7 +105,8 @@ make smoke                    # scripts/smoke-test.sh
   - `ollama` (default): `default-chat` is `qwen3.5:4b`; pull it once with
     `ollama pull qwen3.5:4b`;
   - `mock`: deterministic fake answers for tests and CI, with the extra aliases
-    `mock-broken-stream` and `mock-error`. The gateway logs a warning while it is active.
+    `mock-broken-stream`, `mock-error` and `mock-cloud` (the echo model marked as a cloud
+    model, for the personal-data policy). The gateway logs a warning while it is active.
 
   `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead.
 - Chat: `POST /v1/chat/completions` on the gateway, plain or streaming (SSE). Any OpenAI
@@ -121,6 +124,21 @@ make smoke                    # scripts/smoke-test.sh
   pass it, so the default applies there; raising it also means raising the gateway's
   `stop_grace_period`, or shutdown cuts off in-flight calls. `Idempotency-Key` is
   rejected with `400 unsupported_parameter` until idempotent replay is built (ADR-009).
+- Personal data (ADR-016): for catalog entries with `"locality": "cloud"`, the
+  application's `pii_mode` applies to message text. `redact` replaces email addresses,
+  phone numbers, card numbers and IBANs with placeholders such as `[EMAIL_1]` before the
+  provider call; `block` refuses the request with `400 pii_detected`; `off` sends the text
+  unchanged. Local models are never checked. Usage rows keep only the counts by type, in
+  `gateway.llm_usage_events.pii_redactions`. With `LLM_PROVIDER=mock`:
+
+  ```sh
+  KEY=$(make -s dev-key NAME=pii)
+  curl -sS http://127.0.0.1:8080/v1/chat/completions \
+    -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+    -d '{"model":"mock-cloud","messages":[{"role":"user","content":"Mail jane@example.com"}]}'
+  ```
+
+  The echoed answer contains `[EMAIL_1]` instead of the address.
 - `docker compose down` keeps the data. `docker compose down -v` is **destructive**: it
   deletes the database volume. Roles and their passwords are created only on the first
   start of an empty volume.
