@@ -61,13 +61,18 @@ need no change when the cloud adapter arrives.
   placeholder takes in the whole phone (`(495) 123-89 4111 1111 1111 1111` becomes one
   `[CARD_1]`), so no phone digits are sent; a country code before a card goes into the
   card placeholder the same way. A phone match that runs into the next number is cut to its longest valid prefix,
-  never inside parentheses, and the scan resumes right after it, so a second phone in a
-  row is found too.
+  never inside parentheses, and a `(` after a complete phone starts the next phone's area
+  code (`+1 2125 550 (495) 123-45-67` is two phones). The scan resumes right after the
+  prefix, so a second phone in a row is found too.
 - **Placement.** The policy runs once per request in the chat handler: after validation,
   model resolution and the capability check, and before the budget, the deadline and any
   provider call. Every attempt of the request uses the redacted request, including retries
   and fallbacks when they arrive; they must reuse it and never re-read the client's
-  messages.
+  messages. Today a request has one route, so the policy applies when that route is
+  cloud. When fallback arrives, the policy must apply, and `block` must refuse, whenever
+  any route the request may try is cloud, before the first attempt, even if that attempt
+  is local: otherwise a local attempt followed by a cloud fallback would send the client's
+  text unchanged.
 - **`redact`** replaces each value with a typed placeholder: `[EMAIL_1]`, `[PHONE_1]`,
   `[CARD_1]`, `[IBAN_1]`. Numbers count per type in order of appearance across the request,
   and the same value (email in lower case, digits only, IBAN without spaces) always gets the
@@ -90,8 +95,10 @@ exchange for detection that misses anything outside four fixed formats.
 
 Positive:
 
-- A cloud provider never receives a value the patterns detect, whatever attempt sends it,
-  and the fault-injection tests check exactly that.
+- A cloud provider never receives a value the patterns detect, whatever attempt sends it.
+  The fault-injection tests check this for the single attempt a request makes today
+  (plain and stream, success and failure); retry and fallback tests must check that a
+  second attempt sends the same redacted request when those features arrive.
 - The checks are deterministic, with no model and no network call, and their cost is
   linear in the text: every candidate has a bounded length (19 digits for a card, 34
   characters for an IBAN, 15 digits for a phone), so a 1 MB body of digit runs takes
@@ -108,6 +115,11 @@ Negative, known limitations:
 - Phone numbers without a leading `+` or a parenthesized area code are missed, and so are
   values written in unusual ways (an email with spaces around `@`, a lower-case IBAN, digits
   split across lines).
+- A national phone with a single subscriber digit (`8 (01234) 5`) is missed: allowing it
+  would also match text such as `page 1 (12345) 6`.
+- When a card placeholder also covers phone digits next to it (`+1 4111 1111 1111 1111`),
+  the placeholder is keyed by the whole replaced text, so the same card written alone
+  elsewhere gets a different number (`[CARD_1]` and `[CARD_2]`).
 - About one in ten 13 to 19 digit numbers passes the Luhn check by chance, so a long order
   or tracking number, or adjacent numbers read together, can be redacted as a card, and a
   number next to a value can be swallowed by its placeholder.

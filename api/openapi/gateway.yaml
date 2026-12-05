@@ -90,9 +90,9 @@ paths:
         `400 unsupported_parameter` before any provider call, and it is never stored as a
         result. The per-provider mapping is in ADR-013.
 
-        **Personal data (ADR-016).** For a model that runs at a cloud provider, the
-        application's `pii_mode` applies to message `content` and `name`; local models are
-        not checked. It detects email addresses, phone numbers, card numbers (Luhn check) and
+        **Personal data (ADR-016).** When a request can reach a model that runs at a cloud
+        provider, the application's `pii_mode` applies to message `content` and `name`;
+        requests that only reach local models are not checked. It detects email addresses, phone numbers, card numbers (Luhn check) and
         IBANs (mod-97 check) with simple patterns; names and addresses are not detected.
         `redact` (the default) replaces each value with a typed placeholder such as
         `[EMAIL_1]` before any provider call, so every attempt, including a fallback, gets

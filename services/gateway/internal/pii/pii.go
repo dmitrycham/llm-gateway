@@ -476,12 +476,17 @@ func (r *redactor) placeholder(d detector, value string) string {
 // digit followed by a separator (or the end), has no open parenthesis, and passes valid;
 // or 0. A greedy phone pattern can run into the next number ("+7 912 345-67-89 2026") or
 // the next phone's area code, which must not be cut in half. It stops after 15 digits,
-// the most a phone has.
+// the most a phone has, and at a '(' once a valid prefix exists: that '(' starts the next
+// phone's area code ("+1 2125 550 (495) 123-45-67"), while a '(' before the phone is
+// complete belongs to it ("+1 (212) 555-0123").
 func longestValidPrefix(match string, valid func(string) bool) int {
 	best, n, depth := 0, 0, 0
 	for i := range len(match) {
 		switch c := match[i]; {
 		case c == '(':
+			if best > 0 {
+				return best
+			}
 			depth++
 		case c == ')':
 			depth--

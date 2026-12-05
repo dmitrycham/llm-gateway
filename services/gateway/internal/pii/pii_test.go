@@ -451,6 +451,22 @@ func TestRedactPhoneNeighbours(t *testing.T) {
 			counts: pii.Counts{pii.TypePhone: 2},
 			raw:    []string{"912", "345-67", "495", "123-45-67"},
 		},
+		// The first phone is valid before the '(' that starts the next one's area code, so
+		// it stops there instead of running into the second phone.
+		"short phone, then a national phone": {
+			in: "+1 2125 550 (495) 123-45-67", want: "[PHONE_1] [PHONE_2]",
+			counts: pii.Counts{pii.TypePhone: 2},
+			raw:    []string{"2125", "550", "495", "123-45-67", "45-67"},
+		},
+		// A '(' before any valid prefix belongs to this phone.
+		"international phone with an area code in parentheses": {
+			in: "+1 (212) 555-0123", want: "[PHONE_1]",
+			counts: pii.Counts{pii.TypePhone: 1}, raw: []string{"212", "555-0123"},
+		},
+		"international phone with a trunk zero in parentheses": {
+			in: "+44 (0) 20 7946 0958", want: "[PHONE_1]",
+			counts: pii.Counts{pii.TypePhone: 1}, raw: []string{"7946", "0958"},
+		},
 		"phone after a time zone": {
 			in: "GMT+3 (495) 123-45-67", want: "GMT+[PHONE_1]",
 			counts: pii.Counts{pii.TypePhone: 1},
