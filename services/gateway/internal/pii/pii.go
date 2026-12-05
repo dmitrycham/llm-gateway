@@ -126,11 +126,14 @@ type detector struct {
 	// afterPhone: a run right after '+' starts with an international phone number, so a
 	// value may start only after the first 8 digits of the run (the shortest phone).
 	// Otherwise the phone's digits plus the next number could pass as a card. A value
-	// further on is still checked, so a card after "+phone 2027" is found.
+	// further on is still checked, so a card after "+phone 2027" is found. A value at the
+	// start of the run is still checked when it has 16 or more digits: no phone is that
+	// long, so "+4111111111111111" is a card, not a phone the phone check would reject.
 	afterPhone bool
-	// noWordBefore rejects a match right after a letter or digit, such as the "+3" of
-	// "UTC+3".
-	noWordBefore bool
+	// noPlusAfterWord rejects a match that starts with '+' right after a letter or digit,
+	// such as the "+3" of "UTC+3". A match that starts with '(' after a word ("tel(495)
+	// 123-45-67") is still a phone.
+	noPlusAfterWord bool
 }
 
 // The order matters: a later detector never sees text an earlier one replaced. Email
@@ -175,10 +178,10 @@ var detectors = []detector{
 		typ: TypePhone,
 		re: regexp.MustCompile(
 			`\+[0-9][0-9 ().-]{6,40}[0-9]|(?:\b[0-9]{1,2}[ -]?)?\([0-9]{3,5}\)[ -]?[0-9][0-9 -]{3,30}[0-9]`),
-		valid:        validPhone,
-		norm:         digits,
-		search:       searchPrefix,
-		noWordBefore: true,
+		valid:           validPhone,
+		norm:            digits,
+		search:          searchPrefix,
+		noPlusAfterWord: true,
 	},
 }
 
@@ -242,9 +245,12 @@ func (r *redactor) apply(d detector, s string) string {
 
 type span struct{ start, end int }
 
+// maxPhoneDigits is the most digits a phone number has (E.164).
+const maxPhoneDigits = 15
+
 // values returns the spans of s[start:end] to replace, in order and not overlapping.
 func (d detector) values(s string, start, end int) []span {
-	if d.noWordBefore && start > 0 && isWordByte(s[start-1]) {
+	if d.noPlusAfterWord && s[start] == '+' && start > 0 && isWordByte(s[start-1]) {
 		return nil
 	}
 	switch d.search {
@@ -277,7 +283,7 @@ func (d detector) anywhere(s string, start, end int) []span {
 		if i > 0 {
 			seen += groups[i-1].end - groups[i-1].start
 		}
-		if plus && seen < 8 {
+		if plus && i > 0 && seen < 8 {
 			continue
 		}
 		if d.startOK != nil && !d.startOK(s[g.start:g.end]) {
@@ -287,6 +293,9 @@ func (d detector) anywhere(s string, start, end int) []span {
 		for _, h := range groups[i:] {
 			if n += h.end - h.start; n > d.maxLen {
 				break
+			}
+			if plus && i == 0 && n < maxPhoneDigits+1 {
+				continue
 			}
 			if n < d.minLen || !d.valid(s[g.start:h.end]) {
 				continue
@@ -351,7 +360,7 @@ func longestValidPrefix(match string, valid func(string) bool) int {
 		case c == ')':
 			depth--
 		case isDigit(c):
-			if n++; n > 15 {
+			if n++; n > maxPhoneDigits {
 				return best
 			}
 			if depth == 0 && (i+1 == len(match) || isSeparator(match[i+1])) && valid(match[:i+1]) {
@@ -435,7 +444,7 @@ func validIBAN(s string) bool {
 func validPhone(s string) bool {
 	n := len(digits(s))
 	if strings.HasPrefix(s, "+") {
-		return n >= 8 && n <= 15
+		return n >= 8 && n <= maxPhoneDigits
 	}
-	return n >= 7 && n <= 15
+	return n >= 7 && n <= maxPhoneDigits
 }

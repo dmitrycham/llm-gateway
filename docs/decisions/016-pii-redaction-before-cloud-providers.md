@@ -52,7 +52,8 @@ need no change when the cloud adapter arrives.
   two numbers is unclear, both are replaced, so the error is too much redaction, never part
   of a value sent. In a run that follows `+`, a card may start only after the first 8
   digits (the shortest phone), so a phone and the year after it do not pass as a card, and
-  a card later in the run is still found. A phone match that runs into the next number is
+  a card later in the run is still found. A card at the very start of such a run is still
+  checked when it has 16 or more digits, which no phone has (`+4111111111111111`). A phone match that runs into the next number is
   cut to its longest valid prefix, never inside parentheses, and the scan resumes right
   after it, so a second phone in a row is found too.
 - **Placement.** The policy runs once per request in the chat handler: after validation,

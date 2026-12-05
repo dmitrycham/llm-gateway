@@ -477,6 +477,52 @@ func TestRedactPhoneNeighbours(t *testing.T) {
 	}
 }
 
+// Leaks found by CodeRabbit: a card written right after '+' (too many digits for a
+// phone), and a national phone in parentheses glued to a word. Only a '+' right after a
+// word is not a phone ("UTC+3").
+func TestRedactPlusAndWordBoundaries(t *testing.T) {
+	cases := map[string]struct {
+		in, want string
+		counts   pii.Counts
+		raw      []string // must not appear in the output
+	}{
+		"card right after plus": {
+			in: "card +4111111111111111", want: "card +[CARD_1]",
+			counts: pii.Counts{pii.TypeCard: 1}, raw: []string{"4111", "1111111111"},
+		},
+		"phone glued to a word": {
+			in: "tel(495)123-45-67", want: "tel[PHONE_1]",
+			counts: pii.Counts{pii.TypePhone: 1}, raw: []string{"495", "123-45-67"},
+		},
+		"glued phone and a time zone": {
+			in: "tel(495) 123-45-67 and UTC+3 2026-12-05", want: "tel[PHONE_1] and UTC+3 2026-12-05",
+			counts: pii.Counts{pii.TypePhone: 1}, raw: []string{"495", "123-45-67"},
+		},
+		// 13 digits fit a phone (at most 15), so after '+' they stay one.
+		"13 digits after plus stay a phone": {
+			in: "+4111111111111", want: "[PHONE_1]",
+			counts: pii.Counts{pii.TypePhone: 1}, raw: []string{"4111"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, c := redactOne(t, tc.in)
+			for _, r := range tc.raw {
+				if strings.Contains(got, r) {
+					t.Errorf("Redact(%q) = %q: %q reaches the model", tc.in, got, r)
+				}
+			}
+			if got != tc.want {
+				t.Errorf("Redact(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			wantCounts(t, c, tc.counts)
+			if d := pii.Detect(user(tc.in)); !maps.Equal(d, tc.counts) {
+				t.Errorf("Detect = %v, want %v (block mode)", d, tc.counts)
+			}
+		})
+	}
+}
+
 // The first of two adjacent phones is a value of its own: alone in a later message it
 // gets the same placeholder, so its key does not include the second phone's digits.
 func TestRedactAdjacentPhoneKey(t *testing.T) {
