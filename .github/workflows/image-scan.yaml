@@ -24,6 +24,10 @@ jobs:
     permissions:
       contents: read
       security-events: write
+    env:
+      # The release image's repository, only as a local tag (nothing is pushed): Trivy derives the
+      # SARIF location of OS findings from it, so PR alerts match main's instead of library/<name>.
+      IMAGE: ghcr.io/${{ github.repository_owner }}/llm-gateway-${{ matrix.service }}:scan
     strategy:
       # A finding in one service must not cancel the other scans and reports.
       fail-fast: false
@@ -47,7 +51,7 @@ jobs:
           push: false
           provenance: false
           sbom: false
-          tags: llm-gateway-${{ matrix.service }}:scan
+          tags: ${{ env.IMAGE }}
           cache-from: type=gha,scope=${{ matrix.service }}
           # Same as release: a cached apk/apt upgrade layer would hide packages fixed since.
           no-cache-filters: runtime
@@ -57,5 +61,5 @@ jobs:
       # keeps them from replacing release's results for main.
       - uses: ./.github/actions/trivy-gate
         with:
-          image-ref: llm-gateway-${{ matrix.service }}:scan
+          image-ref: ${{ env.IMAGE }}
           name: trivy-${{ matrix.service }}${{ github.event_name != 'pull_request' && '-daily' || '' }}
