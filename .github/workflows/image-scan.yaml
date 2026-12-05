@@ -1,0 +1,61 @@
+name: image-scan
+
+# The release Trivy gate, before the merge: every PR, and daily on main, because new CVEs in
+# unchanged base images otherwise surface only on the next release run.
+on:
+  # No path filter: the checks are required, and a required check that never reports stays pending.
+  pull_request:
+  schedule:
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: image-scan (${{ matrix.service }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      # A finding in one service must not cancel the other scans and reports.
+      fail-fast: false
+      matrix:
+        service: [go-api, gateway, ai-service]
+    steps:
+      # Pinned to a commit: a moved tag cannot change what runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Built like release.yaml, but not pushed. The cache is read only: release on main stays
+      # its only writer, so PR runs do not fill the repo cache or evict main's entries.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: services/${{ matrix.service }}
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: llm-gateway-${{ matrix.service }}:scan
+          cache-from: type=gha,scope=${{ matrix.service }}
+          # Same as release: a cached apk/apt upgrade layer would hide packages fixed since.
+          no-cache-filters: runtime
+
+      # PRs share release's code scanning category, so their alerts are compared with main.
+      # Daily and manual runs scan a fresh rebuild, not the published image: their own category
+      # keeps them from replacing release's results for main.
+      - uses: ./.github/actions/trivy-gate
+        with:
+          image-ref: llm-gateway-${{ matrix.service }}:scan
+          name: trivy-${{ matrix.service }}${{ github.event_name != 'pull_request' && '-daily' || '' }}

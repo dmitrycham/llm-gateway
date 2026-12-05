@@ -99,34 +99,12 @@ jobs:
           echo "tag=$own" >> "$GITHUB_OUTPUT"
           echo "scanned_id=$(docker image inspect --format '{{.Id}}' "$own")" >> "$GITHUB_OUTPUT"
 
-      # Gate: HIGH/CRITICAL with a fix. Without limit-severities-for-sarif, SARIF mode drops
-      # the severity filter and a fixable LOW/MEDIUM finding would fail the build.
-      - name: Trivy scan
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      # Gate: fixable HIGH/CRITICAL fails the job before the push. Shared with image-scan.yaml,
+      # which runs the same gate on PRs and daily.
+      - uses: ./.github/actions/trivy-gate
         with:
-          version: v0.76.2
-          scan-type: image
           image-ref: ${{ steps.own.outputs.tag }}
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: '1'
-          format: sarif
-          output: trivy.sarif
-          limit-severities-for-sarif: 'true'
-
-      - name: Upload Trivy results to code scanning
-        if: ${{ always() && hashFiles('trivy.sarif') != '' }}
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: trivy.sarif
-          category: trivy-${{ matrix.service }}
-
-      - name: Upload Trivy report
-        if: ${{ always() && hashFiles('trivy.sarif') != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
           name: trivy-${{ matrix.service }}
-          path: trivy.sarif
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:

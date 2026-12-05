@@ -1,0 +1,59 @@
+name: Trivy gate
+description: >-
+  Scan a local image with Trivy and fail on fixable HIGH/CRITICAL findings. Used by release.yaml
+  and image-scan.yaml, so the gate settings live only here.
+
+inputs:
+  image-ref:
+    description: Image in the local Docker store to scan.
+    required: true
+  name:
+    description: Code scanning category and artifact name, e.g. trivy-gateway.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Reports first, gate last: the SARIF report is uploaded even when the gate fails, without
+    # always(). Without limit-severities-for-sarif, SARIF mode drops the severity filter and the
+    # report would list LOW/MEDIUM findings too.
+    - name: Trivy report
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        version: v0.76.2
+        scan-type: image
+        image-ref: ${{ inputs.image-ref }}
+        severity: HIGH,CRITICAL
+        ignore-unfixed: true
+        exit-code: '0'
+        format: sarif
+        output: trivy.sarif
+        limit-severities-for-sarif: 'true'
+
+    - name: Upload Trivy results to code scanning
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        sarif_file: trivy.sarif
+        category: ${{ inputs.name }}
+
+    - name: Upload Trivy report
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: trivy.sarif
+
+    # Gate: HIGH/CRITICAL with a fix. A table, so the findings are readable in the job log.
+    # trivy-action keeps its settings in a per-call env file, not $GITHUB_ENV, so the report
+    # call above does not leak into this one; the DB downloaded above is reused.
+    # Runs even if an upload failed, so the log still shows the findings (the job fails anyway).
+    - name: Trivy gate
+      if: ${{ !cancelled() }}
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        version: v0.76.2
+        scan-type: image
+        image-ref: ${{ inputs.image-ref }}
+        severity: HIGH,CRITICAL
+        ignore-unfixed: true
+        exit-code: '1'
+        format: table
