@@ -170,12 +170,14 @@ func TestPublicHandler(t *testing.T) {
 	}
 }
 
-// nopUsage accepts every usage event.
+// nopUsage accepts every usage row and audit event.
 type nopUsage struct{}
 
-func (nopUsage) InsertUsageEvent(context.Context, store.UsageEvent) (uuid.UUID, error) {
-	return uuid.Must(uuid.NewV7()), nil
-}
+var _ chatapi.AttemptRecorder = nopUsage{}
+
+func (nopUsage) RecordAttempt(context.Context, store.UsageEvent, store.AuditEvent) error { return nil }
+
+func (nopUsage) InsertAuditEvent(context.Context, store.AuditEvent) error { return nil }
 
 // publicHandler starts the client's budget before the key lookup (chatapi.Arrival runs
 // outside auth), so a slow lookup uses it up. The fake clock makes the timing exact.
@@ -279,13 +281,18 @@ type pipeAddr struct{}
 func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
 
-// usageCh hands every usage event to the test.
+// usageCh hands the usage row of every attempt to the test. A blocked request has no
+// usage row, so it never reaches the channel.
 type usageCh chan store.UsageEvent
 
-func (u usageCh) InsertUsageEvent(_ context.Context, e store.UsageEvent) (uuid.UUID, error) {
+var _ chatapi.AttemptRecorder = usageCh(nil)
+
+func (u usageCh) RecordAttempt(_ context.Context, e store.UsageEvent, _ store.AuditEvent) error {
 	u <- e
-	return uuid.Must(uuid.NewV7()), nil
+	return nil
 }
+
+func (u usageCh) InsertAuditEvent(context.Context, store.AuditEvent) error { return nil }
 
 // A stream outlives the server's ReadTimeout: once the body is read, net/http clears
 // the read deadline (startBackgroundRead), so the request context is not cancelled

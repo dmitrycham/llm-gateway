@@ -3,7 +3,9 @@
 // Server-Sent Events (ADR-004).
 //
 // One request makes one provider attempt; retries and fallback come later (ADR-003).
-// Every attempt is recorded in gateway.llm_usage_events and in the metrics (ADR-011).
+// Every attempt is recorded in gateway.llm_usage_events, in the append-only
+// gateway.audit_events (LGW-31) and in the metrics (ADR-011). A request that a policy
+// blocks gets an audit event only.
 package chatapi
 
 import (
@@ -40,8 +42,8 @@ const idempotencyKeyHeader = "Idempotency-Key"
 // Operation is the usage label of public chat completions.
 const Operation = "chat.completions"
 
-// usageWriteTimeout bounds the usage insert, which runs after the provider call and
-// outlives a client that already left.
+// usageWriteTimeout bounds the usage and audit inserts, which run after the provider
+// call and outlive a client that already left.
 const usageWriteTimeout = 2 * time.Second
 
 // replyWriteTimeout bounds writing the reply, and each SSE chunk of a stream. A client
@@ -74,9 +76,11 @@ type Resolver interface {
 	Resolve(alias string) (provider.Route, error)
 }
 
-// UsageRecorder stores one row per provider attempt (*store.Store).
-type UsageRecorder interface {
-	InsertUsageEvent(ctx context.Context, e store.UsageEvent) (uuid.UUID, error)
+// AttemptRecorder stores the usage row and the audit event of every provider attempt,
+// and the audit event of a blocked request (*store.Store).
+type AttemptRecorder interface {
+	RecordAttempt(ctx context.Context, u store.UsageEvent, a store.AuditEvent) error
+	InsertAuditEvent(ctx context.Context, a store.AuditEvent) error
 }
 
 // AttemptObserver records the metrics of one provider attempt (*metrics.Metrics).
@@ -90,17 +94,17 @@ type AttemptObserver interface {
 // must run first.
 type Handler struct {
 	models      Resolver
-	usage       UsageRecorder
+	recorder    AttemptRecorder
 	observer    AttemptObserver
 	maxDeadline time.Duration
 	logger      *slog.Logger
 }
 
 // New returns the handler. maxDeadline bounds every request (GATEWAY_MAX_DEADLINE).
-func New(models Resolver, usage UsageRecorder, observer AttemptObserver, maxDeadline time.Duration,
+func New(models Resolver, recorder AttemptRecorder, observer AttemptObserver, maxDeadline time.Duration,
 	logger *slog.Logger,
 ) *Handler {
-	return &Handler{models: models, usage: usage, observer: observer, maxDeadline: maxDeadline, logger: logger}
+	return &Handler{models: models, recorder: recorder, observer: observer, maxDeadline: maxDeadline, logger: logger}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -164,7 +168,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// retry or fallback, must get the redacted messages (ADR-016).
 	redactions, blocked := h.applyPIIPolicy(ctx, principal, route, &req)
 	if blocked != nil {
+		// Reply first, as for an attempt: the audit insert must not delay the 400.
+		limitWrite(w)
 		apierror.Write(w, r, http.StatusBadRequest, *blocked)
+		flush(w)
+		h.recordBlocked(ctx, principal, route, blocked.Code)
 		return
 	}
 
@@ -175,7 +183,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a := attempt{principal: principal, requestID: reqID, route: route, redactions: redactions}
+	a := attempt{
+		principal: principal, requestID: reqID, route: route, redactions: redactions,
+		promptHash: promptHash(req.Messages),
+	}
 	if in.stream {
 		h.serveStream(callCtx, w, r, a, in, req, arrived)
 		return
@@ -185,7 +196,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	res, callErr := route.Adapter.Generate(callCtx, req)
 	a.latency = time.Since(start)
 	if callErr == nil {
-		// Reply first: the usage insert must not delay an answer that is already paid for.
+		// Reply first: the usage and audit write must not delay an answer that is already
+		// paid for.
 		limitWrite(w)
 		writeJSON(w, http.StatusOK, newCompletion(in.alias, res, time.Now()))
 		flush(w)
@@ -195,7 +207,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.fail(w, r, a, callErr, errors.Is(callCtx.Err(), context.DeadlineExceeded))
 }
 
-// attempt is what the usage row and the log line need about one provider call.
+// attempt is what the usage row, the audit event and the log line need about one
+// provider call.
 type attempt struct {
 	principal store.Principal
 	requestID string
@@ -205,6 +218,8 @@ type attempt struct {
 	ttfc time.Duration
 	// redactions are the personal-data counts by type; nil when redaction did not apply.
 	redactions pii.Counts
+	// promptHash is the SHA-256 of the messages as sent, after redaction (audit only).
+	promptHash []byte
 }
 
 // applyPIIPolicy applies the application's pii_mode to a request for a cloud model
@@ -372,9 +387,10 @@ func mapError(pe *provider.Error, deadlineHit bool) mapped {
 	}
 }
 
-// record stores the usage row of an attempt and logs it. The insert outlives the
-// request, so a client that left still gets its row; a failed insert does not change
-// the response, because the provider call has already happened.
+// record stores the usage row and the audit event of an attempt, in one transaction,
+// and logs it. The write outlives the request, so a client that left still gets its
+// rows; a failed write does not change the response, because the provider call has
+// already happened. usageWriteTimeout covers the whole transaction.
 func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode string) {
 	ms := min(a.latency.Milliseconds(), math.MaxInt32)
 	attrs := []any{
@@ -400,7 +416,7 @@ func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode stri
 
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageWriteTimeout)
 	defer cancel()
-	_, err := h.usage.InsertUsageEvent(wctx, store.UsageEvent{
+	err := h.recorder.RecordAttempt(wctx, store.UsageEvent{
 		WorkspaceID:   a.principal.WorkspaceID,
 		ApplicationID: uuid.NullUUID{UUID: a.principal.ApplicationID, Valid: true},
 		RequestID:     a.requestID,
@@ -412,9 +428,9 @@ func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode stri
 		Outcome:       outcome,
 		ErrorCode:     errorCode,
 		PIIRedactions: a.redactions,
-	})
+	}, auditEvent(a, outcome, errorCode))
 	if err != nil {
-		h.logger.ErrorContext(ctx, "usage event not recorded", "request_id", a.requestID, "error", err)
+		h.logger.ErrorContext(ctx, "usage and audit not recorded", "request_id", a.requestID, "error", err)
 	}
 }
 

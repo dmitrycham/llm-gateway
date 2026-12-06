@@ -311,7 +311,8 @@ func TestPIIBlock(t *testing.T) {
 			if n := len(e.fake.calls()); n != 0 {
 				t.Errorf("adapter calls = %d, want 0", n)
 			}
-			e.noEvents(t)
+			// No usage row, only the audit event of the refusal (LGW-31).
+			wantBlockedAudit(t, e.oneBlocked(t), e, aliasFakeCloud)
 			if got := e.obs.attemptCalls(); len(got) != 0 {
 				t.Errorf("attempts observed = %+v, want none", got)
 			}
@@ -380,7 +381,9 @@ func TestPIIPolicyNotApplied(t *testing.T) {
 		for _, extra := range []string{"", `"stream":true`} {
 			t.Run(name+", stream="+fmt.Sprint(extra != ""), func(t *testing.T) {
 				var logs bytes.Buffer
-				e := newEnv(t, setup{logs: &logs, piiMode: tc.mode, stream: &streamScript{recv: words("a"), res: stopped}})
+				e := newEnv(t, setup{
+					logs: &logs, piiMode: tc.mode, rawPIIMode: true, stream: &streamScript{recv: words("a"), res: stopped},
+				})
 				rec := e.post(t, messagesBody(t, tc.alias, piiMessages, extra), nil)
 				if rec.Code != http.StatusOK {
 					t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body)
@@ -390,6 +393,7 @@ func TestPIIPolicyNotApplied(t *testing.T) {
 				}
 				wantRedactions(t, e.oneEvent(t).PIIRedactions, nil)
 				wantAttemptLog(t, &logs, nil)
+				wantAuditPIIMode(t, e, tc.mode)
 			})
 		}
 	}
@@ -400,7 +404,7 @@ func TestPIIPolicyNotApplied(t *testing.T) {
 func TestPIIUnknownModeRedacts(t *testing.T) {
 	for _, mode := range []pii.Mode{"", "strict", "OFF", "Block"} {
 		t.Run(fmt.Sprintf("%q", mode), func(t *testing.T) {
-			e := newEnv(t, setup{piiMode: mode})
+			e := newEnv(t, setup{piiMode: mode, rawPIIMode: true})
 			rec := e.post(t, messagesBody(t, aliasFakeCloud, piiMessages, ""), nil)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body)
@@ -411,7 +415,24 @@ func TestPIIUnknownModeRedacts(t *testing.T) {
 			}
 			noRawValues(t, "provider request", fmt.Sprintf("%+v", req))
 			wantRedactions(t, e.oneEvent(t).PIIRedactions, piiCounts)
+			wantAuditPIIMode(t, e, mode)
 		})
+	}
+}
+
+// wantAuditPIIMode checks the pii_mode the audit event of a request records for the
+// principal's mode: a valid mode as it is, and an unknown or empty one as redact, the
+// mode the handler enforces for it, so the table CHECK accepts the row. The fake
+// recorder fails the test on any event the CHECKs reject.
+func wantAuditPIIMode(t *testing.T, e *env, mode pii.Mode) {
+	t.Helper()
+	_, a := e.oneRecord(t)
+	want := mode
+	if _, err := pii.ParseMode(string(mode)); err != nil {
+		want = pii.ModeRedact
+	}
+	if a.PIIMode != want {
+		t.Errorf("audit PIIMode = %q, want %q for the principal's %q", a.PIIMode, want, mode)
 	}
 }
 
@@ -441,7 +462,7 @@ func TestPIIPolicyOrder(t *testing.T) {
 			e := newEnv(t, setup{piiMode: pii.ModeBlock, arrival: true, lookupDelay: 100 * time.Millisecond})
 			rec := e.post(t, messagesBody(t, aliasFakeCloud, piiMessages, ""), map[string]string{chatapi.DeadlineHeader: "50"})
 			wantError(t, rec, http.StatusBadRequest, apierror.TypeInvalidRequest, apierror.CodePIIDetected, "messages", false)
-			e.noEvents(t)
+			wantBlockedAudit(t, e.oneBlocked(t), e, aliasFakeCloud)
 		})
 	})
 	t.Run("redact with a spent budget makes no call", func(t *testing.T) {

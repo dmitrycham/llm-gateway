@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
@@ -53,6 +54,41 @@ type UsageEvent struct {
 	// PIIRedactions are the redaction counts by type; nil (NULL) when redaction did not
 	// apply, empty when it applied and found nothing (ADR-016).
 	PIIRedactions pii.Counts
+}
+
+// OutcomeBlocked marks a request that a policy refused before any provider attempt. It
+// exists only in gateway.audit_events: a blocked request has no usage row.
+const OutcomeBlocked = "blocked"
+
+// AuditEvent is one row of the append-only gateway.audit_events: a provider attempt or a
+// request that a policy blocked. It never holds message text.
+type AuditEvent struct {
+	WorkspaceID uuid.UUID
+	// ApplicationID is invalid (NULL) for internal calls, which have no application.
+	ApplicationID uuid.NullUUID
+	RequestID     string
+	Operation     string
+	// ModelAlias is the catalog alias the client asked for; Provider and Model are where
+	// it was routed.
+	ModelAlias string
+	// Locality is catalog.LocalityLocal or catalog.LocalityCloud.
+	Locality string
+	Provider string
+	Model    string
+	// Attempt is zero (NULL) for a blocked request, which made no attempt.
+	Attempt int16
+	// PIIMode is the application's policy, also where it did not apply.
+	PIIMode pii.Mode
+	Outcome string
+	// ErrorCode is empty for a success and required otherwise (a table CHECK).
+	ErrorCode string
+	// PromptSHA256 is the hash of the messages as sent; nil (NULL) for a blocked request.
+	PromptSHA256 []byte
+}
+
+// execer runs one statement: the pool, or a transaction.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
 // Store runs the gateway queries on a connection pool.
@@ -142,11 +178,59 @@ func (s *Store) CreateKey(ctx context.Context, applicationID uuid.UUID, displayP
 
 // InsertUsageEvent records one provider attempt and returns the row's ID.
 func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) (uuid.UUID, error) {
-	id := newID()
-	var errorCode *string
-	if e.ErrorCode != "" {
-		errorCode = &e.ErrorCode
+	return insertUsageEvent(ctx, s.pool, e)
+}
+
+// RecordAttempt stores the usage row and the audit event of one provider attempt in one
+// transaction, so each attempt has both rows or neither.
+func (s *Store) RecordAttempt(ctx context.Context, u UsageEvent, a AuditEvent) error {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := insertUsageEvent(ctx, tx, u); err != nil {
+			return err
+		}
+		return insertAuditEvent(ctx, tx, a)
+	})
+	if err != nil {
+		return fmt.Errorf("store: record attempt: %w", err)
 	}
+	return nil
+}
+
+// InsertAuditEvent stores an audit event without a usage row: a request that a policy
+// blocked before any provider attempt.
+func (s *Store) InsertAuditEvent(ctx context.Context, a AuditEvent) error {
+	return insertAuditEvent(ctx, s.pool, a)
+}
+
+func insertAuditEvent(ctx context.Context, db execer, a AuditEvent) error {
+	var attempt *int16
+	if a.Attempt != 0 {
+		attempt = &a.Attempt
+	}
+	if _, err := db.Exec(ctx, `
+		INSERT INTO gateway.audit_events
+			(id, workspace_id, application_id, request_id, operation, model_alias, locality,
+			 provider, model, attempt, pii_mode, outcome, error_code, prompt_sha256)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+		newID(), a.WorkspaceID, a.ApplicationID, a.RequestID, a.Operation, a.ModelAlias, a.Locality,
+		a.Provider, a.Model, attempt, string(a.PIIMode), a.Outcome, nullable(a.ErrorCode), a.PromptSHA256,
+	); err != nil {
+		return fmt.Errorf("store: insert audit event: %w", err)
+	}
+	return nil
+}
+
+// nullable maps an empty string to SQL NULL.
+func nullable(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func insertUsageEvent(ctx context.Context, db execer, e UsageEvent) (uuid.UUID, error) {
+	id := newID()
+	errorCode := nullable(e.ErrorCode)
 	// Marshalled here, so a nil map is SQL NULL and an empty one is {}, whatever the
 	// driver does with a nil map.
 	var redactions *string
@@ -158,7 +242,7 @@ func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) (uuid.UUID, 
 		js := string(b)
 		redactions = &js
 	}
-	if _, err := s.pool.Exec(ctx, `
+	if _, err := db.Exec(ctx, `
 		INSERT INTO gateway.llm_usage_events
 			(id, workspace_id, application_id, request_id, operation, provider, model,
 			 attempt, latency_ms, outcome, error_code, pii_redactions)
