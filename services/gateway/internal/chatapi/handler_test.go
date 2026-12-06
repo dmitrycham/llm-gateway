@@ -2,6 +2,7 @@ package chatapi_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,17 +72,29 @@ type reply struct {
 	flushed bool
 }
 
-// usageRecorder records every usage event, the error of its context at call time, and
-// the state of the current response at that moment.
+// usageRecorder is the AttemptRecorder fake. It records every RecordAttempt (the usage
+// row and the audit event of one attempt) and every InsertAuditEvent (a blocked
+// request), the error of the context at call time, and the state of the current
+// response at that moment.
 type usageRecorder struct {
 	mu      sync.Mutex
-	events  []store.UsageEvent
-	ctxErrs []error
-	replies []reply
-	rec     *httptest.ResponseRecorder // the response of the request being served
-	err     error                      // returned for every insert when set
-	order   *orderLog                  // gets "insert" for every insert when set
+	events  []store.UsageEvent // the usage row of each RecordAttempt
+	audits  []store.AuditEvent // the audit event of each RecordAttempt, in step with events
+	blocked []store.AuditEvent // the event of each InsertAuditEvent
+	ctxErrs []error            // of every call, RecordAttempt and InsertAuditEvent alike
+	replies []reply            // the response at each RecordAttempt
+	// blockedReplies is the response at each InsertAuditEvent.
+	blockedReplies []reply
+	rec            *httptest.ResponseRecorder // the response of the request being served
+	err            error                      // returned for every RecordAttempt when set
+	// auditErr is returned for every InsertAuditEvent when set.
+	auditErr error
+	order    *orderLog // gets "insert" for every RecordAttempt and "audit" for every InsertAuditEvent
+	// t fails the test on an audit event that the CHECKs of migration 000004 reject.
+	t *testing.T
 }
+
+var _ chatapi.AttemptRecorder = (*usageRecorder)(nil)
 
 // orderLog records the order of calls across the fakes of one request.
 type orderLog struct {
@@ -103,19 +117,73 @@ func (o *orderLog) list() []string {
 	return append([]string(nil), o.calls...)
 }
 
-func (u *usageRecorder) InsertUsageEvent(ctx context.Context, e store.UsageEvent) (uuid.UUID, error) {
+// auditCheckViolations returns the CHECKs of gateway.audit_events (migration 000004)
+// that a breaks. The store writes Attempt 0 and a nil hash as NULL.
+func auditCheckViolations(a store.AuditEvent) []string {
+	var violations []string
+	if _, err := pii.ParseMode(string(a.PIIMode)); err != nil {
+		violations = append(violations, fmt.Sprintf("pii_mode %q", a.PIIMode))
+	}
+	if !slices.Contains(catalog.Localities, a.Locality) {
+		violations = append(violations, fmt.Sprintf("locality %q", a.Locality))
+	}
+	outcomes := []string{store.OutcomeSuccess, store.OutcomeError, store.OutcomeCancelled, store.OutcomeBlocked}
+	if !slices.Contains(outcomes, a.Outcome) {
+		violations = append(violations, fmt.Sprintf("outcome %q", a.Outcome))
+	}
+	if (a.Outcome == store.OutcomeSuccess) != (a.ErrorCode == "") {
+		violations = append(violations, fmt.Sprintf("outcome %q with error_code %q", a.Outcome, a.ErrorCode))
+	}
+	if a.Outcome == store.OutcomeBlocked {
+		if a.Attempt != 0 || a.PromptSHA256 != nil {
+			violations = append(violations, fmt.Sprintf("blocked with attempt %d and hash %x", a.Attempt, a.PromptSHA256))
+		}
+	} else if a.Attempt < 1 || len(a.PromptSHA256) != sha256.Size {
+		violations = append(violations, fmt.Sprintf("outcome %q with attempt %d and a %d-byte hash",
+			a.Outcome, a.Attempt, len(a.PromptSHA256)))
+	}
+	return violations
+}
+
+// checkAudit fails the test when the database would reject a.
+func (u *usageRecorder) checkAudit(a store.AuditEvent) {
+	for _, v := range auditCheckViolations(a) {
+		u.t.Errorf("audit event %+v breaks a CHECK of gateway.audit_events: %s", a, v)
+	}
+}
+
+func (u *usageRecorder) RecordAttempt(ctx context.Context, e store.UsageEvent, a store.AuditEvent) error {
+	u.checkAudit(a)
 	u.order.add("insert")
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.events = append(u.events, e)
+	u.audits = append(u.audits, a)
 	u.ctxErrs = append(u.ctxErrs, ctx.Err())
 	if u.rec != nil {
 		u.replies = append(u.replies, reply{status: u.rec.Code, bodyLen: u.rec.Body.Len(), flushed: u.rec.Flushed})
 	}
-	if u.err != nil {
-		return uuid.Nil, u.err
+	return u.err
+}
+
+func (u *usageRecorder) InsertAuditEvent(ctx context.Context, a store.AuditEvent) error {
+	u.checkAudit(a)
+	u.order.add("audit")
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.blocked = append(u.blocked, a)
+	u.ctxErrs = append(u.ctxErrs, ctx.Err())
+	if u.rec != nil {
+		u.blockedReplies = append(u.blockedReplies, reply{status: u.rec.Code, bodyLen: u.rec.Body.Len(), flushed: u.rec.Flushed})
 	}
-	return uuid.Must(uuid.NewV7()), nil
+	return u.auditErr
+}
+
+// recordedAudits returns the audit events of RecordAttempt and of InsertAuditEvent.
+func (u *usageRecorder) recordedAudits() (attempts, blocked []store.AuditEvent) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]store.AuditEvent(nil), u.audits...), append([]store.AuditEvent(nil), u.blocked...)
 }
 
 func (u *usageRecorder) serving(rec *httptest.ResponseRecorder) {
@@ -128,6 +196,12 @@ func (u *usageRecorder) repliesAtInsert() []reply {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return append([]reply(nil), u.replies...)
+}
+
+func (u *usageRecorder) repliesAtBlockedInsert() []reply {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]reply(nil), u.blockedReplies...)
 }
 
 func (u *usageRecorder) recorded() ([]store.UsageEvent, []error) {
@@ -262,9 +336,13 @@ type setup struct {
 	logs        io.Writer     // receives the handler's JSON log; nil discards it
 	order       *orderLog     // gets "insert" for every usage insert
 	maxDeadline time.Duration // 0 means 10s
-	usageErr    error
+	usageErr    error         // returned by RecordAttempt
+	auditErr    error         // returned by InsertAuditEvent
 	lookupDelay time.Duration // how long the API key lookup takes
-	piiMode     pii.Mode      // the principal's pii_mode; empty is what an unknown mode gets
+	piiMode     pii.Mode      // the principal's pii_mode; empty means redact unless rawPIIMode
+	// rawPIIMode gives the principal piiMode as it is, also when empty, so a test can
+	// send a mode that LookupKey would never return.
+	rawPIIMode bool
 	// arrival wraps the chain in chatapi.Arrival, as publicHandler does. Without it the
 	// handler falls back to its own entry time.
 	arrival bool
@@ -307,10 +385,17 @@ func newEnv(t *testing.T, s setup) *env {
 	if maxDeadline == 0 {
 		maxDeadline = 10 * time.Second
 	}
-	usage := &usageRecorder{err: s.usageErr, order: s.order}
+	usage := &usageRecorder{
+		err: s.usageErr, auditErr: s.auditErr, order: s.order, t: t,
+	}
+	mode := s.piiMode
+	if mode == "" && !s.rawPIIMode {
+		// LookupKey only returns a valid mode, and redact is the column default.
+		mode = pii.ModeRedact
+	}
 	p := store.Principal{
 		KeyID: uuid.Must(uuid.NewV7()), ApplicationID: uuid.Must(uuid.NewV7()), WorkspaceID: uuid.Must(uuid.NewV7()),
-		PIIMode: s.piiMode,
+		PIIMode: mode,
 	}
 	logger := slog.New(slog.DiscardHandler)
 	if s.logs != nil {
@@ -351,6 +436,7 @@ func chatRequest(ctx context.Context, body string, header map[string]string) *ht
 }
 
 // events returns the recorded usage events; the context of every insert must be live.
+// Each usage row must come with an audit event that describes the same attempt.
 func (e *env) events(t *testing.T) []store.UsageEvent {
 	t.Helper()
 	events, ctxErrs := e.usage.recorded()
@@ -359,7 +445,28 @@ func (e *env) events(t *testing.T) []store.UsageEvent {
 			t.Errorf("usage insert %d ran with a done context: %v", i, err)
 		}
 	}
+	audits, _ := e.usage.recordedAudits()
+	if len(audits) != len(events) {
+		t.Fatalf("RecordAttempt got %d usage events and %d audit events", len(events), len(audits))
+	}
+	for i := range events {
+		wantAuditOfUsage(t, audits[i], events[i])
+	}
 	return events
+}
+
+// wantAuditOfUsage checks that the audit event of an attempt agrees with its usage row on
+// every field the two share.
+func wantAuditOfUsage(t *testing.T, a store.AuditEvent, u store.UsageEvent) {
+	t.Helper()
+	if a.WorkspaceID != u.WorkspaceID || a.ApplicationID != u.ApplicationID || a.RequestID != u.RequestID ||
+		a.Operation != u.Operation || a.Provider != u.Provider || a.Model != u.Model || a.Attempt != u.Attempt ||
+		a.Outcome != u.Outcome || a.ErrorCode != u.ErrorCode {
+		t.Errorf("audit event %+v does not match its usage event %+v", a, u)
+	}
+	if len(a.PromptSHA256) != 32 {
+		t.Errorf("audit PromptSHA256 = %x, want 32 bytes", a.PromptSHA256)
+	}
 }
 
 // oneEvent checks that exactly one usage event was recorded and returns it.
@@ -372,10 +479,40 @@ func (e *env) oneEvent(t *testing.T) store.UsageEvent {
 	return events[0]
 }
 
+// oneRecord checks that exactly one RecordAttempt and no InsertAuditEvent ran, and returns
+// the usage row and the audit event of that attempt.
+func (e *env) oneRecord(t *testing.T) (store.UsageEvent, store.AuditEvent) {
+	t.Helper()
+	u := e.oneEvent(t)
+	audits, blocked := e.usage.recordedAudits()
+	if len(blocked) != 0 {
+		t.Errorf("InsertAuditEvent calls = %+v, want none", blocked)
+	}
+	return u, audits[0]
+}
+
+// oneBlocked checks that exactly one InsertAuditEvent and no RecordAttempt ran, and
+// returns its event.
+func (e *env) oneBlocked(t *testing.T) store.AuditEvent {
+	t.Helper()
+	if events := e.events(t); len(events) != 0 {
+		t.Errorf("usage events = %+v, want none", events)
+	}
+	_, blocked := e.usage.recordedAudits()
+	if len(blocked) != 1 {
+		t.Fatalf("InsertAuditEvent calls = %+v, want exactly one", blocked)
+	}
+	return blocked[0]
+}
+
+// noEvents checks that the request left no usage row and no audit event.
 func (e *env) noEvents(t *testing.T) {
 	t.Helper()
 	if events := e.events(t); len(events) != 0 {
 		t.Errorf("usage events = %+v, want none", events)
+	}
+	if _, blocked := e.usage.recordedAudits(); len(blocked) != 0 {
+		t.Errorf("InsertAuditEvent calls = %+v, want none", blocked)
 	}
 }
 
@@ -1797,7 +1934,7 @@ func TestIdempotencyKeyCheckOrder(t *testing.T) {
 // recording usage for nobody.
 func TestWithoutPrincipal(t *testing.T) {
 	e := newEnv(t, setup{})
-	usage := &usageRecorder{}
+	usage := &usageRecorder{t: t}
 	reg, err := provider.NewRegistry(catalog.Catalog{Models: []catalog.Entry{{
 		Alias: aliasFake, Provider: catalog.ProviderOllama, ProviderModel: fakeModel,
 	}}}, map[string]provider.ChatProvider{catalog.ProviderOllama: e.fake})
@@ -1817,6 +1954,9 @@ func TestWithoutPrincipal(t *testing.T) {
 	}
 	if events, _ := usage.recorded(); len(events) != 0 {
 		t.Errorf("usage events = %+v, want none", events)
+	}
+	if audits, blocked := usage.recordedAudits(); len(audits) != 0 || len(blocked) != 0 {
+		t.Errorf("audit events = %+v, blocked %+v; want none", audits, blocked)
 	}
 	if got := obs.attemptCalls(); len(got) != 0 {
 		t.Errorf("ObserveAttempt calls = %+v, want none", got)
