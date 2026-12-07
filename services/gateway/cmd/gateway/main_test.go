@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -58,12 +60,15 @@ func (a *addrLog) get() []string {
 	return slices.Clone(a.addrs)
 }
 
-// logSink collects run's log output and reports when the "listening" line appears.
+// logSink collects run's log output and reports when the "listening" line appears, and,
+// if shuttingDown is set, when the "shutting down" line does.
 type logSink struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	listening chan struct{}
-	once      sync.Once
+	mu           sync.Mutex
+	buf          bytes.Buffer
+	listening    chan struct{}
+	once         sync.Once
+	shuttingDown chan struct{}
+	downOnce     sync.Once
 }
 
 func (s *logSink) Write(p []byte) (int, error) {
@@ -71,6 +76,9 @@ func (s *logSink) Write(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	if bytes.Contains(p, []byte(`"msg":"listening"`)) {
 		s.once.Do(func() { close(s.listening) })
+	}
+	if s.shuttingDown != nil && bytes.Contains(p, []byte(`"msg":"shutting down"`)) {
+		s.downOnce.Do(func() { close(s.shuttingDown) })
 	}
 	return s.buf.Write(p) //nolint:wrapcheck // bytes.Buffer.Write never fails
 }
@@ -90,10 +98,12 @@ func TestRunStopsOnSignal(t *testing.T) {
 		addrs.add(addr)
 		return &idleListener{done: make(chan struct{})}, nil
 	}
+	// The default 5s pause would not fit in waitLimit.
+	getenv := func(k string) string { return map[string]string{"GATEWAY_SHUTDOWN_DELAY": "0s"}[k] }
 
 	runErr := make(chan error, 1)
 	go func() {
-		runErr <- run(func(string) string { return "" }, slog.New(slog.NewJSONHandler(sink, nil)), listen)
+		runErr <- run(getenv, slog.New(slog.NewJSONHandler(sink, nil)), listen)
 	}()
 
 	select {
@@ -122,9 +132,123 @@ func TestRunStopsOnSignal(t *testing.T) {
 	case <-time.After(waitLimit):
 		t.Fatal("run did not return after SIGTERM")
 	}
-	if out := sink.String(); !strings.Contains(out, `"msg":"stopped"`) {
+	out := sink.String()
+	if !strings.Contains(out, `"msg":"shutting down","delay":"0s"`) {
+		t.Errorf("log output lacks the shutting down line with delay 0s:\n%s", out)
+	}
+	if !strings.Contains(out, `"msg":"stopped"`) {
 		t.Errorf("log output lacks the stopped line:\n%s", out)
 	}
+}
+
+// LGW-45: on SIGTERM run makes readiness fail at once, then waits GATEWAY_SHUTDOWN_DELAY
+// with the public listener still accepting and serving, and only then closes it. It also
+// sends a real SIGTERM, like TestRunStopsOnSignal.
+func TestRunFailsReadinessDuringShutdownDelay(t *testing.T) {
+	// Long enough for one readiness probe and one public request after the "shutting down"
+	// line, even under -race; short enough to fit in waitLimit.
+	const delay = time.Second
+	sink := &logSink{listening: make(chan struct{}), shuttingDown: make(chan struct{})}
+	internalLn, publicLn := newPipeListener(), newPipeListener()
+	listen := func(_ context.Context, addr string) (net.Listener, error) {
+		if addr == config.DefaultPublicAddr {
+			return publicLn, nil
+		}
+		return internalLn, nil
+	}
+	getenv := func(k string) string { return map[string]string{"GATEWAY_SHUTDOWN_DELAY": delay.String()}[k] }
+	internalTr := &http.Transport{DialContext: internalLn.dial}
+	publicTr := &http.Transport{DialContext: publicLn.dial}
+	t.Cleanup(func() {
+		internalTr.CloseIdleConnections()
+		publicTr.CloseIdleConnections()
+	})
+
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- run(getenv, slog.New(slog.NewJSONHandler(sink, nil)), listen)
+	}()
+	select {
+	case <-sink.listening:
+	case err := <-runErr:
+		t.Fatalf("run returned before listening: %v", err)
+	case <-time.After(waitLimit):
+		t.Fatal("timed out waiting for the listening log line")
+	}
+
+	start := time.Now()
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	select {
+	case <-sink.shuttingDown:
+	case <-time.After(waitLimit):
+		t.Fatal("timed out waiting for the shutting down log line")
+	}
+
+	// Readiness fails from the start of the pause.
+	code, body, _ := pipeGet(t, internalTr, http.MethodGet, "/internal/health/ready")
+	if code != http.StatusServiceUnavailable || body != `{"status":"shutting_down"}`+"\n" {
+		t.Errorf("ready during the delay = %d %q, want 503 {\"status\":\"shutting_down\"}", code, body)
+	}
+	// A new public connection is accepted and served: without a key, the gateway itself
+	// answers 401 (it is not refused at the listener). The reply asks the client not to
+	// reuse the connection, as every public reply does once shutdown has started.
+	code, _, closed := pipeGet(t, publicTr, http.MethodPost, "/v1/chat/completions")
+	if code != http.StatusUnauthorized {
+		t.Errorf("public request during the delay: status = %d, want 401 (%v after SIGTERM)", code, time.Since(start))
+	}
+	if !closed {
+		t.Error("public reply during the delay lacks Connection: close")
+	}
+	select {
+	case err := <-runErr:
+		t.Fatalf("run returned %v %v after SIGTERM, before the delay %v ended", err, time.Since(start), delay)
+	case <-publicLn.done:
+		t.Fatalf("the public listener closed %v after SIGTERM, before the delay %v ended", time.Since(start), delay)
+	default:
+	}
+
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("run() = %v, want nil", err)
+		}
+	case <-time.After(delay + waitLimit):
+		t.Fatal("run did not return after SIGTERM and the delay")
+	}
+	if elapsed := time.Since(start); elapsed < delay {
+		t.Errorf("run returned %v after SIGTERM, before the delay %v ended", elapsed, delay)
+	}
+	checkListenerRefuses(t, "public", publicLn)
+	checkListenerRefuses(t, "internal", internalLn)
+	out := sink.String()
+	if !strings.Contains(out, `"msg":"shutting down","delay":"1s"`) {
+		t.Errorf("log output lacks the shutting down line with delay 1s:\n%s", out)
+	}
+	if !strings.Contains(out, `"msg":"stopped"`) {
+		t.Errorf("log output lacks the stopped line:\n%s", out)
+	}
+}
+
+// pipeGet sends a bodiless request for path through tr and returns the status, the body,
+// and whether the reply carried "Connection: close".
+func pipeGet(t *testing.T, tr *http.Transport, method, path string) (code int, body string, closed bool) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, "http://gateway"+path, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("%s %s: read body: %v", method, path, err)
+	}
+	return resp.StatusCode, string(b), resp.Close
 }
 
 func TestRunListenAddrFromEnv(t *testing.T) {

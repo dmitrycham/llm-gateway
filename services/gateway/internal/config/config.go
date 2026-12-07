@@ -27,6 +27,10 @@ const (
 	DefaultMockChunkDelay = 20 * time.Millisecond
 	// DefaultMaxDeadline is enough for a small local model; spec §10 sets no value yet.
 	DefaultMaxDeadline = 60 * time.Second
+	// DefaultShutdownDelay is how long the public listener stays open after readiness
+	// fails: on Kubernetes, the endpoint controller and kube-proxy need a few seconds to
+	// stop routing new connections to a terminating pod (LGW-45).
+	DefaultShutdownDelay = 5 * time.Second
 )
 
 // Config holds the gateway settings.
@@ -57,6 +61,10 @@ type Config struct {
 	// applies when X-Request-Deadline-Ms is absent, and a larger header value is clamped
 	// to it (gateway.yaml).
 	MaxDeadline time.Duration
+	// ShutdownDelay is the pause between readiness failing and the public listener closing
+	// on shutdown (GATEWAY_SHUTDOWN_DELAY, a Go duration; 0 disables it). It adds to the
+	// shutdown time, so it counts toward the grace period.
+	ShutdownDelay time.Duration
 }
 
 // Load reads the settings through getenv (os.Getenv in production). An unset or empty
@@ -73,6 +81,7 @@ func Load(getenv func(string) string) (Config, error) {
 		OllamaBaseURL:  or(getenv("GATEWAY_OLLAMA_BASE_URL"), DefaultOllamaBaseURL),
 		MockChunkDelay: DefaultMockChunkDelay,
 		MaxDeadline:    DefaultMaxDeadline,
+		ShutdownDelay:  DefaultShutdownDelay,
 	}
 	var errs []error
 
@@ -107,6 +116,17 @@ func Load(getenv func(string) string) (Config, error) {
 			errs = append(errs, fmt.Errorf("GATEWAY_MAX_DEADLINE: must be at least 1ms, got %q", v))
 		default:
 			cfg.MaxDeadline = d
+		}
+	}
+	if v := getenv("GATEWAY_SHUTDOWN_DELAY"); v != "" {
+		d, err := time.ParseDuration(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("GATEWAY_SHUTDOWN_DELAY: %w", err))
+		case d < 0:
+			errs = append(errs, fmt.Errorf("GATEWAY_SHUTDOWN_DELAY: must not be negative, got %q", v))
+		default:
+			cfg.ShutdownDelay = d
 		}
 	}
 

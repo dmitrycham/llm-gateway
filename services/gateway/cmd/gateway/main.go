@@ -147,7 +147,8 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	)
 	m := metrics.New()
 	internalSrv := newServer(internalHandler(health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), m, shuttingDown.Load), logger)
-	publicSrv := newServer(publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger), m, logger), logger)
+	publicSrv := newServer(closeWhenShuttingDown(shuttingDown.Load,
+		publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger), m, logger)), logger)
 	servers := []*http.Server{internalSrv, publicSrv}
 	serveErr := make(chan error, len(servers))
 	for i, ln := range []net.Listener{internalLn, publicLn} {
@@ -163,15 +164,19 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	shuttingDown.Store(true)
 	// Restore the default handling, so a second signal kills the process at once.
 	stop()
-	logger.Info("shutting down")
+	logger.Info("shutting down", "delay", cfg.ShutdownDelay.String())
 
 	// A chat request may run up to MaxDeadline, then writes its reply or the rest of its
 	// stream (at most 2s past its deadline) and its usage row (at most 2s). Cutting it off
 	// would drop the row of a call the provider may bill, so drain for that long.
-	// Compose's stop_grace_period must stay above the drain, internalShutdownTimeout and
-	// the trace flush.
+	// The grace period (Compose stop_grace_period, Kubernetes
+	// terminationGracePeriodSeconds) must stay above the sum of the pause (ShutdownDelay),
+	// the drain, internalShutdownTimeout and the trace flush.
 	drain := cfg.MaxDeadline + shutdownTimeout
-	if err := shutdownServers(ctx, gatewayServers{internal: internalSrv, public: publicSrv}, drain); err != nil {
+	// Not cancelled by ctx: ctx is the signal context, already done when shutdown starts.
+	// A second signal kills the process instead (the default handling is restored above).
+	pause := func() { time.Sleep(cfg.ShutdownDelay) }
+	if err := shutdownServers(ctx, gatewayServers{internal: internalSrv, public: publicSrv}, pause, drain); err != nil {
 		return err
 	}
 	for range servers {
@@ -189,13 +194,18 @@ type gatewayServers struct {
 	internal, public *http.Server
 }
 
-// shutdownServers drains the public server for up to drain, then shuts the internal one
-// down. The internal listener goes last so Prometheus keeps scraping /metrics, with the
-// drained requests in flight, until the public drain ends (LGW-42). Counts from the last
-// scrape interval before the end may still be missed. On a failure it closes both servers
-// at once.
-func shutdownServers(ctx context.Context, s gatewayServers, drain time.Duration) error {
+// shutdownServers calls pause and waits for it to return, drains the public server for up
+// to drain, then shuts the internal one down. pause is a function, not a duration, so
+// tests can end it themselves instead of racing a timer. The caller has already made
+// readiness fail. During the pause both listeners keep accepting and serving, so on
+// Kubernetes the pod leaves the Service endpoints before its public listener closes, and
+// clients routed to it meanwhile are not refused (LGW-45). The internal listener goes last so Prometheus keeps scraping /metrics,
+// with the drained requests in flight, until the public drain ends (LGW-42). Counts from
+// the last scrape interval before the end may still be missed. On a failure it closes
+// both servers at once.
+func shutdownServers(ctx context.Context, s gatewayServers, pause func(), drain time.Duration) error {
 	internal, public := s.internal, s.public
+	pause()
 	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drain)
 	defer cancel()
 	if err := public.Shutdown(drainCtx); err != nil {
@@ -233,6 +243,23 @@ func publicHandler(keys auth.KeyLookup, chat http.Handler, m *metrics.Metrics, l
 	h = m.Middleware(metrics.Routes(mux, chatRoute), h)
 	return otelhttp.NewHandler(h, "gateway-public",
 		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }))
+}
+
+// closeWhenShuttingDown adds "Connection: close" to the response of every request received
+// once shuttingDown reports true, so the server closes the connection after that reply
+// (LGW-45). On Kubernetes, connections opened before the pod left the Service endpoints
+// keep reaching it; without this, a client could send its next request on one just as
+// Shutdown closes it, and get a reset. The flag is read when the request arrives, so a
+// request already in flight at SIGTERM keeps its connection alive. Such a connection, like
+// one that stays idle for the whole pause, can still race Shutdown; only a client retry
+// covers that.
+func closeWhenShuttingDown(shuttingDown func() bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if shuttingDown() {
+			w.Header().Set("Connection", "close")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // newServer returns an http.Server for h whose internal errors go to logger. There is no
