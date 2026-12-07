@@ -18,15 +18,24 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
-// The gateway.audit_events tests (LGW-31). Each one uses fresh request IDs, so the rows of
-// earlier runs, which nobody can delete, never get in the way.
+// The gateway.audit_events tests (LGW-31, LGW-48). Each one uses fresh request IDs, so the
+// rows of earlier runs, which nobody can delete, never get in the way.
 
 // SQLSTATEs the tests expect.
 const (
 	sqlstateCheck            = "23514" // check_violation
 	sqlstateForeignKey       = "23503" // foreign_key_violation
+	sqlstateUnique           = "23505" // unique_violation
 	sqlstateRestrict         = "23001" // restrict_violation, raised by the append-only trigger
 	sqlstateInsufficientPriv = "42501" // insufficient_privilege
+)
+
+// The constraints of migration 000005 on audit_events.usage_event_id.
+const (
+	usageCheck = "audit_events_usage_event_check"
+	// usageFK is the PostgreSQL default name of the column's REFERENCES.
+	usageFK    = "audit_events_usage_event_id_fkey"
+	usageIndex = "audit_events_usage_event_id_idx"
 )
 
 // migratorConn connects as migrator, the owner of the gateway schema. The URL has no
@@ -91,9 +100,12 @@ type auditRow struct {
 	outcome       string
 	errorCode     *string
 	promptSHA256  []byte
+	// usageEventID is the usage row of the attempt, NULL for a blocked request.
+	usageEventID uuid.NullUUID
 }
 
-// rowOf is the row an audit event must become.
+// rowOf is the row an audit event must become. Its usageEventID is NULL: the event does not
+// know its usage row, so a test of an attempt sets the ID it read back.
 func rowOf(a store.AuditEvent) auditRow {
 	r := auditRow{
 		workspaceID: a.WorkspaceID, applicationID: a.ApplicationID, requestID: a.RequestID, operation: a.Operation,
@@ -115,7 +127,7 @@ func auditRows(t *testing.T, conn *pgx.Conn, requestID string) []auditRow {
 	t.Helper()
 	rows, err := conn.Query(t.Context(), `
 		SELECT id, created_at, workspace_id, application_id, request_id, operation, model_alias, locality,
-		       provider, model, attempt, pii_mode, outcome, error_code, prompt_sha256
+		       provider, model, attempt, pii_mode, outcome, error_code, prompt_sha256, usage_event_id
 		FROM gateway.audit_events WHERE request_id = $1 ORDER BY id`, requestID)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +142,7 @@ func auditRows(t *testing.T, conn *pgx.Conn, requestID string) []auditRow {
 		)
 		if err := rows.Scan(&id, &created, &r.workspaceID, &r.applicationID, &r.requestID, &r.operation,
 			&r.modelAlias, &r.locality, &r.provider, &r.model, &r.attempt, &r.piiMode, &r.outcome, &r.errorCode,
-			&r.promptSHA256); err != nil {
+			&r.promptSHA256, &r.usageEventID); err != nil {
 			t.Fatal(err)
 		}
 		if id.Version() != 7 {
@@ -172,8 +184,67 @@ func wantSQLState(t *testing.T, err error, code string) string {
 	return pgErr.Message
 }
 
-// RecordAttempt writes exactly one usage row and one audit row, and every audit field
-// comes back as it was written.
+// constraintName is the constraint a PostgreSQL error names; empty for any other error.
+func constraintName(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.ConstraintName
+	}
+	return ""
+}
+
+// wantConstraint checks that err is a PostgreSQL error with the given SQLSTATE that names
+// the given constraint.
+func wantConstraint(t *testing.T, err error, code, constraint string) {
+	t.Helper()
+	wantSQLState(t, err, code)
+	if got := constraintName(err); got != constraint {
+		t.Errorf("constraint = %q, want %q (err %v)", got, constraint, err)
+	}
+}
+
+// insertAuditRaw adds an audit row by hand, with any usage_event_id, through conn: the
+// columns InsertAuditEvent writes, without the store.
+func insertAuditRaw(t *testing.T, conn *pgx.Conn, a store.AuditEvent, usageEventID uuid.NullUUID) error {
+	t.Helper()
+	var (
+		attempt   *int16
+		errorCode *string
+	)
+	if a.Attempt != 0 {
+		attempt = &a.Attempt
+	}
+	if a.ErrorCode != "" {
+		errorCode = &a.ErrorCode
+	}
+	_, err := conn.Exec(t.Context(), `
+		INSERT INTO gateway.audit_events
+			(id, workspace_id, application_id, request_id, operation, model_alias, locality,
+			 provider, model, attempt, pii_mode, outcome, error_code, prompt_sha256, usage_event_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+		uuid.Must(uuid.NewV7()), a.WorkspaceID, a.ApplicationID, a.RequestID, a.Operation, a.ModelAlias,
+		a.Locality, a.Provider, a.Model, attempt, string(a.PIIMode), a.Outcome, errorCode, a.PromptSHA256,
+		usageEventID)
+	return err
+}
+
+// recordedUsageID stores one attempt of request requestID with RecordAttempt and returns
+// the usage_event_id of its audit row.
+func recordedUsageID(t *testing.T, db *store.Store, conn *pgx.Conn, k issued, requestID string) uuid.UUID {
+	t.Helper()
+	u, a := attemptEvents(k, requestID)
+	if err := db.RecordAttempt(t.Context(), u, a); err != nil {
+		t.Fatalf("RecordAttempt = %v", err)
+	}
+	rows := auditRows(t, conn, requestID)
+	if len(rows) != 1 || !rows[0].usageEventID.Valid {
+		t.Fatalf("audit rows = %+v, want exactly one with a usage_event_id", rows)
+	}
+	return rows[0].usageEventID.UUID
+}
+
+// RecordAttempt writes exactly one usage row and one audit row, every audit field comes
+// back as it was written, and the audit row references that usage row (LGW-48).
 func TestRecordAttempt(t *testing.T) {
 	db := openStore(t)
 	conn := rawConn(t)
@@ -213,13 +284,14 @@ func TestRecordAttempt(t *testing.T) {
 				t.Errorf("usage rows = %d, want 1", n)
 			}
 			var (
+				usageID   uuid.UUID
 				outcome   string
 				errorCode *string
 				appID     uuid.NullUUID
 			)
 			if err := conn.QueryRow(ctx,
-				`SELECT outcome, error_code, application_id FROM gateway.llm_usage_events WHERE request_id = $1`, rid,
-			).Scan(&outcome, &errorCode, &appID); err != nil {
+				`SELECT id, outcome, error_code, application_id FROM gateway.llm_usage_events WHERE request_id = $1`, rid,
+			).Scan(&usageID, &outcome, &errorCode, &appID); err != nil {
 				t.Fatal(err)
 			}
 			if outcome != u.Outcome || (errorCode == nil) != (u.ErrorCode == "") || appID != u.ApplicationID {
@@ -230,13 +302,95 @@ func TestRecordAttempt(t *testing.T) {
 			if len(got) != 1 {
 				t.Fatalf("audit rows = %+v, want exactly one", got)
 			}
-			if want := rowOf(a); !reflect.DeepEqual(got[0], want) {
+			want := rowOf(a)
+			want.usageEventID = uuid.NullUUID{UUID: usageID, Valid: true}
+			if !reflect.DeepEqual(got[0], want) {
 				t.Errorf("audit row = %+v,\nwant %+v", got[0], want)
 			}
 			if !a.ApplicationID.Valid && got[0].applicationID.Valid {
 				t.Errorf("application_id = %v, want NULL", got[0].applicationID)
 			}
 		})
+	}
+}
+
+// The client sets X-Request-ID, so two requests can share request_id and attempt. Each
+// audit row still references the usage row written with it: the outcome and error code of
+// every pair match, and no two audit rows share a usage row (LGW-48).
+func TestRecordAttemptSharedRequestID(t *testing.T) {
+	db := openStore(t)
+	conn := rawConn(t)
+	ctx := t.Context()
+	k := issueKey(t, db)
+	rid := uuid.NewString()
+
+	// Every outcome and error code differs, so a row linked to the wrong usage row shows.
+	outcomes := map[string]string{
+		store.OutcomeSuccess:   "",
+		store.OutcomeError:     "provider_error",
+		store.OutcomeCancelled: "cancelled",
+	}
+	for outcome, code := range outcomes {
+		u, a := attemptEvents(k, rid)
+		u.Outcome, u.ErrorCode = outcome, code
+		a.Outcome, a.ErrorCode = outcome, code
+		if err := db.RecordAttempt(ctx, u, a); err != nil {
+			t.Fatalf("RecordAttempt(%s) = %v", outcome, err)
+		}
+	}
+	if n := usageCount(t, conn, rid); n != len(outcomes) {
+		t.Errorf("usage rows = %d, want %d", n, len(outcomes))
+	}
+
+	// LEFT JOIN: an audit row without a usage row comes back too, with NULLs.
+	rows, err := conn.Query(ctx, `
+		SELECT a.usage_event_id, a.attempt, a.outcome, a.error_code,
+		       u.request_id, u.attempt, u.outcome, u.error_code
+		FROM gateway.audit_events a
+		LEFT JOIN gateway.llm_usage_events u ON u.id = a.usage_event_id
+		WHERE a.request_id = $1`, rid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	usageIDs := map[uuid.UUID]bool{}
+	seen := map[string]bool{}
+	for rows.Next() {
+		var (
+			usageID                    uuid.NullUUID
+			auditAttempt               *int16
+			auditOutcome               string
+			auditCode, usageRID        *string
+			usageAttempt               *int16
+			usageOutcome, usageErrCode *string
+		)
+		if err := rows.Scan(&usageID, &auditAttempt, &auditOutcome, &auditCode,
+			&usageRID, &usageAttempt, &usageOutcome, &usageErrCode); err != nil {
+			t.Fatal(err)
+		}
+		if !usageID.Valid || usageOutcome == nil {
+			t.Errorf("audit row %s: usage_event_id %v, want a usage row", auditOutcome, usageID)
+			continue
+		}
+		if usageIDs[usageID.UUID] {
+			t.Errorf("usage row %v is referenced twice", usageID.UUID)
+		}
+		usageIDs[usageID.UUID] = true
+		seen[auditOutcome] = true
+		if *usageOutcome != auditOutcome || !reflect.DeepEqual(usageErrCode, auditCode) {
+			t.Errorf("audit row %s / %v references usage row %s / %v",
+				auditOutcome, auditCode, *usageOutcome, usageErrCode)
+		}
+		if usageRID == nil || *usageRID != rid || !reflect.DeepEqual(usageAttempt, auditAttempt) {
+			t.Errorf("audit row %s references request %v attempt %v, want %s attempt %v",
+				auditOutcome, usageRID, usageAttempt, rid, auditAttempt)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != len(outcomes) || len(usageIDs) != len(outcomes) {
+		t.Errorf("audit rows of %v with %d usage rows, want one for each of %v", seen, len(usageIDs), outcomes)
 	}
 }
 
@@ -247,9 +401,18 @@ func TestRecordAttemptAtomic(t *testing.T) {
 	ctx := t.Context()
 
 	cases := map[string]struct {
-		mutate func(u *store.UsageEvent, a *store.AuditEvent)
-		code   string
+		mutate     func(u *store.UsageEvent, a *store.AuditEvent)
+		code       string
+		constraint string // checked when set
 	}{
+		// Only the usage_event_id CHECK of 000005 fails: a blocked event has no usage row.
+		"audit blocked with a usage row": {
+			mutate: func(_ *store.UsageEvent, a *store.AuditEvent) {
+				a.Outcome, a.ErrorCode, a.Attempt, a.PromptSHA256 = store.OutcomeBlocked, "pii_detected", 0, nil
+			},
+			code:       sqlstateCheck,
+			constraint: usageCheck,
+		},
 		"audit hash of 31 bytes": {
 			mutate: func(_ *store.UsageEvent, a *store.AuditEvent) { a.PromptSHA256 = a.PromptSHA256[:31] },
 			code:   sqlstateCheck,
@@ -278,6 +441,9 @@ func TestRecordAttemptAtomic(t *testing.T) {
 			tc.mutate(&u, &a)
 			err := db.RecordAttempt(ctx, u, a)
 			wantSQLState(t, err, tc.code)
+			if c := constraintName(err); tc.constraint != "" && c != tc.constraint {
+				t.Errorf("constraint = %q, want %q", c, tc.constraint)
+			}
 			if err != nil && !strings.Contains(err.Error(), "store: record attempt") {
 				t.Errorf("err = %v, want it wrapped as store: record attempt", err)
 			}
@@ -318,6 +484,9 @@ func TestInsertAuditEventBlocked(t *testing.T) {
 	if r.errorCode == nil || *r.errorCode != "pii_detected" || r.outcome != store.OutcomeBlocked {
 		t.Errorf("outcome %q, error_code %v; want blocked / pii_detected", r.outcome, r.errorCode)
 	}
+	if r.usageEventID.Valid {
+		t.Errorf("usage_event_id = %v, want NULL", r.usageEventID.UUID)
+	}
 	if want := rowOf(a); !reflect.DeepEqual(r, want) {
 		t.Errorf("audit row = %+v,\nwant %+v", r, want)
 	}
@@ -326,8 +495,42 @@ func TestInsertAuditEventBlocked(t *testing.T) {
 	}
 }
 
-// The table CHECKs reject an audit event that does not hold together (migration 000004).
-func TestInsertAuditEventRejected(t *testing.T) {
+// InsertAuditEvent writes no usage row, so the usage_event_id CHECK of 000005 rejects every
+// outcome but blocked, even an event that is otherwise valid: an attempt goes through
+// RecordAttempt.
+func TestInsertAuditEventNeedsUsageRow(t *testing.T) {
+	db := openStore(t)
+	conn := rawConn(t)
+	ctx := t.Context()
+	k := issueKey(t, db)
+
+	cases := map[string]func(a *store.AuditEvent){
+		"success": func(*store.AuditEvent) {},
+		"error": func(a *store.AuditEvent) {
+			a.Outcome, a.ErrorCode = store.OutcomeError, "provider_error"
+		},
+		"cancelled": func(a *store.AuditEvent) {
+			a.Outcome, a.ErrorCode = store.OutcomeCancelled, "cancelled"
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			rid := uuid.NewString()
+			_, a := attemptEvents(k, rid)
+			mutate(&a)
+			wantConstraint(t, db.InsertAuditEvent(ctx, a), sqlstateCheck, usageCheck)
+			if got := auditRows(t, conn, rid); len(got) != 0 {
+				t.Errorf("audit rows = %+v, want none", got)
+			}
+		})
+	}
+}
+
+// The table CHECKs and foreign keys reject an audit event that does not hold together
+// (migration 000004). An attempt is written with RecordAttempt and a blocked request with
+// InsertAuditEvent, as the gateway does, so the usage_event_id CHECK of 000005 holds and
+// the error must come from another constraint.
+func TestAuditEventRejected(t *testing.T) {
 	db := openStore(t)
 	conn := rawConn(t)
 	ctx := t.Context()
@@ -376,13 +579,177 @@ func TestInsertAuditEventRejected(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			rid := uuid.NewString()
-			_, a := attemptEvents(k, rid)
+			u, a := attemptEvents(k, rid)
 			tc.mutate(&a)
-			wantSQLState(t, db.InsertAuditEvent(ctx, a), tc.code)
+			var err error
+			if a.Outcome == store.OutcomeBlocked {
+				err = db.InsertAuditEvent(ctx, a)
+			} else {
+				err = db.RecordAttempt(ctx, u, a)
+			}
+			wantSQLState(t, err, tc.code)
+			switch c := constraintName(err); c {
+			case "", usageCheck, usageFK, usageIndex:
+				t.Errorf("constraint = %q, want one of migration 000004", c)
+			}
 			if got := auditRows(t, conn, rid); len(got) != 0 {
 				t.Errorf("audit rows = %+v, want none", got)
 			}
+			// RecordAttempt rolled back its usage row too.
+			if n := usageCount(t, conn, rid); n != 0 {
+				t.Errorf("usage rows = %d, want 0", n)
+			}
 		})
+	}
+}
+
+// The usage_event_id constraints of 000005 hold for any client, not only for the store: a
+// row inserted by hand as gateway_service must reference an existing usage row that no
+// other audit row references, and only when it is not blocked.
+func TestAuditEventUsageLink(t *testing.T) {
+	db := openStore(t)
+	conn := rawConn(t)
+	ctx := t.Context()
+	k := issueKey(t, db)
+
+	// freeUsageID stores a usage row that no audit row references.
+	freeUsageID := func(t *testing.T) uuid.NullUUID {
+		t.Helper()
+		u, _ := attemptEvents(k, uuid.NewString())
+		id, err := db.InsertUsageEvent(ctx, u)
+		if err != nil {
+			t.Fatalf("InsertUsageEvent = %v", err)
+		}
+		return uuid.NullUUID{UUID: id, Valid: true}
+	}
+	cases := map[string]struct {
+		// event returns the audit event of request rid and the usage_event_id it gets.
+		event      func(t *testing.T, rid string) (store.AuditEvent, uuid.NullUUID)
+		code       string // empty: the insert succeeds
+		constraint string
+	}{
+		// The control: the hand-written INSERT works with a valid usage_event_id, so the
+		// cases after it fail because of usage_event_id alone.
+		"success with a free usage row": {
+			event: func(t *testing.T, rid string) (store.AuditEvent, uuid.NullUUID) {
+				_, a := attemptEvents(k, rid)
+				return a, freeUsageID(t)
+			},
+		},
+		"unknown usage row": {
+			event: func(_ *testing.T, rid string) (store.AuditEvent, uuid.NullUUID) {
+				_, a := attemptEvents(k, rid)
+				return a, uuid.NullUUID{UUID: uuid.Must(uuid.NewV7()), Valid: true}
+			},
+			code: sqlstateForeignKey, constraint: usageFK,
+		},
+		"usage row of another audit row": {
+			event: func(t *testing.T, rid string) (store.AuditEvent, uuid.NullUUID) {
+				taken := recordedUsageID(t, db, conn, k, uuid.NewString())
+				_, a := attemptEvents(k, rid)
+				return a, uuid.NullUUID{UUID: taken, Valid: true}
+			},
+			code: sqlstateUnique, constraint: usageIndex,
+		},
+		"blocked with a usage row": {
+			event: func(t *testing.T, rid string) (store.AuditEvent, uuid.NullUUID) {
+				_, a := attemptEvents(k, rid)
+				a.Outcome, a.ErrorCode, a.Attempt, a.PromptSHA256 = store.OutcomeBlocked, "pii_detected", 0, nil
+				return a, freeUsageID(t)
+			},
+			code: sqlstateCheck, constraint: usageCheck,
+		},
+		"success without a usage row": {
+			event: func(_ *testing.T, rid string) (store.AuditEvent, uuid.NullUUID) {
+				_, a := attemptEvents(k, rid)
+				return a, uuid.NullUUID{}
+			},
+			code: sqlstateCheck, constraint: usageCheck,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rid := uuid.NewString()
+			a, usageID := tc.event(t, rid)
+			err := insertAuditRaw(t, conn, a, usageID)
+			got := auditRows(t, conn, rid)
+			if tc.code == "" {
+				if err != nil {
+					t.Fatalf("INSERT = %v, want success", err)
+				}
+				if len(got) != 1 || got[0].usageEventID != usageID {
+					t.Errorf("audit rows = %+v, want one with usage_event_id %v", got, usageID.UUID)
+				}
+				return
+			}
+			wantConstraint(t, err, tc.code, tc.constraint)
+			if len(got) != 0 {
+				t.Errorf("audit rows = %+v, want none", got)
+			}
+		})
+	}
+}
+
+// An audit row pins its usage row: the foreign key stops gateway_service from deleting it
+// or changing its id, so a retention job for llm_usage_events cannot remove it. Updates of
+// other columns, as budget settlement makes, still work, and so does deleting a usage row
+// that no audit row references.
+func TestReferencedUsageRowKept(t *testing.T) {
+	db := openStore(t)
+	conn := rawConn(t)
+	ctx := t.Context()
+	k := issueKey(t, db)
+	rid := uuid.NewString()
+	usageID := recordedUsageID(t, db, conn, k, rid)
+	before := auditRows(t, conn, rid)
+
+	u, _ := attemptEvents(k, uuid.NewString())
+	free, err := db.InsertUsageEvent(ctx, u)
+	if err != nil {
+		t.Fatalf("InsertUsageEvent = %v", err)
+	}
+
+	cases := map[string]struct {
+		sql        string
+		args       []any
+		code       string // empty: the statement succeeds
+		constraint string
+	}{
+		"DELETE of the referenced row": {
+			sql:  `DELETE FROM gateway.llm_usage_events WHERE id = $1`,
+			args: []any{usageID}, code: sqlstateForeignKey, constraint: usageFK,
+		},
+		"UPDATE of the referenced row's id": {
+			sql:  `UPDATE gateway.llm_usage_events SET id = $2 WHERE id = $1`,
+			args: []any{usageID, uuid.Must(uuid.NewV7())}, code: sqlstateForeignKey, constraint: usageFK,
+		},
+		"UPDATE of another column of the referenced row": {
+			sql:  `UPDATE gateway.llm_usage_events SET latency_ms = latency_ms + 1 WHERE id = $1`,
+			args: []any{usageID},
+		},
+		"DELETE of an unreferenced row": {
+			sql:  `DELETE FROM gateway.llm_usage_events WHERE id = $1`,
+			args: []any{free},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Rolled back, so a statement that succeeds changes nothing either.
+			err := runRolledBack(t, conn, tc.sql, tc.args...)
+			if tc.code == "" {
+				if err != nil {
+					t.Errorf("err = %v, want success", err)
+				}
+				return
+			}
+			wantConstraint(t, err, tc.code, tc.constraint)
+		})
+	}
+	if n := usageCount(t, conn, rid); n != 1 {
+		t.Errorf("usage rows = %d, want 1", n)
+	}
+	if after := auditRows(t, conn, rid); !reflect.DeepEqual(after, before) {
+		t.Errorf("audit rows after = %+v, want unchanged: %+v", after, before)
 	}
 }
 
@@ -426,20 +793,49 @@ func runRolledBack(t *testing.T, conn *pgx.Conn, sql string, args ...any) error 
 	return err
 }
 
-// insertedAuditRow stores the audit event of one attempt and returns its request ID and
-// row.
+// insertedAuditRow stores one attempt, its usage row and audit row, and returns the request
+// ID and the audit row. RecordAttempt, not InsertAuditEvent: an attempt's audit row needs
+// its usage row (migration 000005).
 func insertedAuditRow(t *testing.T, db *store.Store, conn *pgx.Conn) (string, auditRow) {
 	t.Helper()
 	rid := uuid.NewString()
-	_, a := attemptEvents(issueKey(t, db), rid)
-	if err := db.InsertAuditEvent(t.Context(), a); err != nil {
-		t.Fatalf("InsertAuditEvent = %v", err)
+	u, a := attemptEvents(issueKey(t, db), rid)
+	if err := db.RecordAttempt(t.Context(), u, a); err != nil {
+		t.Fatalf("RecordAttempt = %v", err)
 	}
 	rows := auditRows(t, conn, rid)
 	if len(rows) != 1 {
 		t.Fatalf("audit rows = %+v, want exactly one", rows)
 	}
 	return rid, rows[0]
+}
+
+// The usage_event_id CHECK of 000005 is NOT VALID: audit rows written before it have NULL
+// even when they are not blocked, and they cannot be updated, so validating it would fail
+// on a database with history. test-db migrates an empty table, where a validated CHECK
+// passes as well, so only the catalog shows the difference.
+func TestUsageEventCheckNotValidated(t *testing.T) {
+	conn := rawConn(t)
+	var (
+		contype   string
+		validated bool
+	)
+	err := conn.QueryRow(t.Context(), `
+		SELECT contype::text, convalidated FROM pg_catalog.pg_constraint
+		WHERE conrelid = 'gateway.audit_events'::regclass AND conname = $1`, usageCheck,
+	).Scan(&contype, &validated)
+	if errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("gateway.audit_events has no constraint %s", usageCheck)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contype != "c" {
+		t.Errorf("contype = %q, want c (CHECK)", contype)
+	}
+	if validated {
+		t.Errorf("convalidated = true, want false: %s must stay NOT VALID", usageCheck)
+	}
 }
 
 // gateway_service, the role of the gateway, may only add and read audit rows: UPDATE,

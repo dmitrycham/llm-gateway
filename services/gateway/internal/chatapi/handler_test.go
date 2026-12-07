@@ -90,7 +90,8 @@ type usageRecorder struct {
 	// auditErr is returned for every InsertAuditEvent when set.
 	auditErr error
 	order    *orderLog // gets "insert" for every RecordAttempt and "audit" for every InsertAuditEvent
-	// t fails the test on an audit event that the CHECKs of migration 000004 reject.
+	// t fails the test on an audit event that the CHECKs of migrations 000004 and 000005
+	// reject.
 	t *testing.T
 }
 
@@ -117,10 +118,16 @@ func (o *orderLog) list() []string {
 	return append([]string(nil), o.calls...)
 }
 
-// auditCheckViolations returns the CHECKs of gateway.audit_events (migration 000004)
-// that a breaks. The store writes Attempt 0 and a nil hash as NULL.
-func auditCheckViolations(a store.AuditEvent) []string {
+// auditCheckViolations returns the CHECKs of gateway.audit_events (migrations 000004 and
+// 000005) that a breaks. The store writes Attempt 0 and a nil hash as NULL. withUsageRow
+// is true for RecordAttempt, which links the audit row to its usage row, and false for
+// InsertAuditEvent, which writes usage_event_id NULL.
+func auditCheckViolations(a store.AuditEvent, withUsageRow bool) []string {
 	var violations []string
+	// 000005: only a blocked request has no usage row.
+	if (a.Outcome == store.OutcomeBlocked) == withUsageRow {
+		violations = append(violations, fmt.Sprintf("outcome %q with usage row %t", a.Outcome, withUsageRow))
+	}
 	if _, err := pii.ParseMode(string(a.PIIMode)); err != nil {
 		violations = append(violations, fmt.Sprintf("pii_mode %q", a.PIIMode))
 	}
@@ -145,15 +152,16 @@ func auditCheckViolations(a store.AuditEvent) []string {
 	return violations
 }
 
-// checkAudit fails the test when the database would reject a.
-func (u *usageRecorder) checkAudit(a store.AuditEvent) {
-	for _, v := range auditCheckViolations(a) {
+// checkAudit fails the test when the database would reject a, written with or without a
+// usage row.
+func (u *usageRecorder) checkAudit(a store.AuditEvent, withUsageRow bool) {
+	for _, v := range auditCheckViolations(a, withUsageRow) {
 		u.t.Errorf("audit event %+v breaks a CHECK of gateway.audit_events: %s", a, v)
 	}
 }
 
 func (u *usageRecorder) RecordAttempt(ctx context.Context, e store.UsageEvent, a store.AuditEvent) error {
-	u.checkAudit(a)
+	u.checkAudit(a, true)
 	u.order.add("insert")
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -167,7 +175,7 @@ func (u *usageRecorder) RecordAttempt(ctx context.Context, e store.UsageEvent, a
 }
 
 func (u *usageRecorder) InsertAuditEvent(ctx context.Context, a store.AuditEvent) error {
-	u.checkAudit(a)
+	u.checkAudit(a, false)
 	u.order.add("audit")
 	u.mu.Lock()
 	defer u.mu.Unlock()
