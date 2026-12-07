@@ -514,8 +514,10 @@ func TestAuditRecordFailure(t *testing.T) {
 	})
 }
 
-// The fake recorder checks every audit event against the CHECKs of migration 000004;
-// this pins what it accepts and rejects, so it cannot quietly stop checking.
+// The fake recorder checks every audit event against the CHECKs of migrations 000004 and
+// 000005; this pins what it accepts and rejects, so it cannot quietly stop checking. Each
+// event goes through the method the handler uses for it: InsertAuditEvent (no usage row)
+// for a blocked one, RecordAttempt (with its usage row) for any other.
 func TestFakeAuditCheck(t *testing.T) {
 	valid := store.AuditEvent{
 		ModelAlias: aliasEcho, Locality: catalog.LocalityLocal, Provider: catalog.ProviderMock, Model: mock.ModelEcho,
@@ -550,7 +552,49 @@ func TestFakeAuditCheck(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a := valid
 			tc.mutate(&a)
-			if violations := auditCheckViolations(a); len(violations) != tc.violations {
+			withUsageRow := a.Outcome != store.OutcomeBlocked
+			if violations := auditCheckViolations(a, withUsageRow); len(violations) != tc.violations {
+				t.Errorf("violations = %q, want %d", violations, tc.violations)
+			}
+		})
+	}
+}
+
+// The usage_event_id CHECK of 000005 in the fake: RecordAttempt, which writes a usage
+// row, rejects a blocked event, and InsertAuditEvent, which writes none, rejects every
+// other outcome. Each event is otherwise valid, so the one violation is that rule.
+func TestFakeAuditCheckUsageRow(t *testing.T) {
+	valid := store.AuditEvent{
+		ModelAlias: aliasEcho, Locality: catalog.LocalityLocal, Provider: catalog.ProviderMock, Model: mock.ModelEcho,
+		Attempt: 1, PIIMode: pii.ModeRedact, Outcome: store.OutcomeSuccess, PromptSHA256: make([]byte, 32),
+	}
+	events := map[string]func(a *store.AuditEvent){
+		store.OutcomeSuccess:   func(*store.AuditEvent) {},
+		store.OutcomeError:     func(a *store.AuditEvent) { a.Outcome, a.ErrorCode = store.OutcomeError, "timeout" },
+		store.OutcomeCancelled: func(a *store.AuditEvent) { a.Outcome, a.ErrorCode = store.OutcomeCancelled, "cancelled" },
+		store.OutcomeBlocked: func(a *store.AuditEvent) {
+			a.Outcome, a.ErrorCode, a.Attempt, a.PromptSHA256 = store.OutcomeBlocked, apierror.CodePIIDetected, 0, nil
+		},
+	}
+	cases := map[string]struct {
+		outcome      string
+		withUsageRow bool
+		violations   int
+	}{
+		"RecordAttempt, success":      {outcome: store.OutcomeSuccess, withUsageRow: true},
+		"RecordAttempt, error":        {outcome: store.OutcomeError, withUsageRow: true},
+		"RecordAttempt, cancelled":    {outcome: store.OutcomeCancelled, withUsageRow: true},
+		"RecordAttempt, blocked":      {outcome: store.OutcomeBlocked, withUsageRow: true, violations: 1},
+		"InsertAuditEvent, success":   {outcome: store.OutcomeSuccess, violations: 1},
+		"InsertAuditEvent, error":     {outcome: store.OutcomeError, violations: 1},
+		"InsertAuditEvent, cancelled": {outcome: store.OutcomeCancelled, violations: 1},
+		"InsertAuditEvent, blocked":   {outcome: store.OutcomeBlocked},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := valid
+			events[tc.outcome](&a)
+			if violations := auditCheckViolations(a, tc.withUsageRow); len(violations) != tc.violations {
 				t.Errorf("violations = %q, want %d", violations, tc.violations)
 			}
 		})

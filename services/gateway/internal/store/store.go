@@ -61,7 +61,8 @@ type UsageEvent struct {
 const OutcomeBlocked = "blocked"
 
 // AuditEvent is one row of the append-only gateway.audit_events: a provider attempt or a
-// request that a policy blocked. It never holds message text.
+// request that a policy blocked. It never holds message text. The row of an attempt also
+// references its usage row (usage_event_id), which RecordAttempt sets.
 type AuditEvent struct {
 	WorkspaceID uuid.UUID
 	// ApplicationID is invalid (NULL) for internal calls, which have no application.
@@ -182,13 +183,15 @@ func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) (uuid.UUID, 
 }
 
 // RecordAttempt stores the usage row and the audit event of one provider attempt in one
-// transaction, so each attempt has both rows or neither.
+// transaction, so each attempt has both rows or neither. The audit event references the
+// usage row by its ID: request_id and attempt alone do not identify it.
 func (s *Store) RecordAttempt(ctx context.Context, u UsageEvent, a AuditEvent) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := insertUsageEvent(ctx, tx, u); err != nil {
+		usageID, err := insertUsageEvent(ctx, tx, u)
+		if err != nil {
 			return err
 		}
-		return insertAuditEvent(ctx, tx, a)
+		return insertAuditEvent(ctx, tx, a, uuid.NullUUID{UUID: usageID, Valid: true})
 	})
 	if err != nil {
 		return fmt.Errorf("store: record attempt: %w", err)
@@ -197,12 +200,15 @@ func (s *Store) RecordAttempt(ctx context.Context, u UsageEvent, a AuditEvent) e
 }
 
 // InsertAuditEvent stores an audit event without a usage row: a request that a policy
-// blocked before any provider attempt.
+// blocked before any provider attempt. The table rejects any other outcome without a
+// usage row (migration 000005): an attempt goes through RecordAttempt.
 func (s *Store) InsertAuditEvent(ctx context.Context, a AuditEvent) error {
-	return insertAuditEvent(ctx, s.pool, a)
+	return insertAuditEvent(ctx, s.pool, a, uuid.NullUUID{})
 }
 
-func insertAuditEvent(ctx context.Context, db execer, a AuditEvent) error {
+// insertAuditEvent stores a; usageEventID is the attempt's usage row, invalid (NULL) for a
+// blocked request.
+func insertAuditEvent(ctx context.Context, db execer, a AuditEvent, usageEventID uuid.NullUUID) error {
 	var attempt *int16
 	if a.Attempt != 0 {
 		attempt = &a.Attempt
@@ -210,10 +216,11 @@ func insertAuditEvent(ctx context.Context, db execer, a AuditEvent) error {
 	if _, err := db.Exec(ctx, `
 		INSERT INTO gateway.audit_events
 			(id, workspace_id, application_id, request_id, operation, model_alias, locality,
-			 provider, model, attempt, pii_mode, outcome, error_code, prompt_sha256)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+			 provider, model, attempt, pii_mode, outcome, error_code, prompt_sha256, usage_event_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
 		newID(), a.WorkspaceID, a.ApplicationID, a.RequestID, a.Operation, a.ModelAlias, a.Locality,
 		a.Provider, a.Model, attempt, string(a.PIIMode), a.Outcome, nullable(a.ErrorCode), a.PromptSHA256,
+		usageEventID,
 	); err != nil {
 		return fmt.Errorf("store: insert audit event: %w", err)
 	}
