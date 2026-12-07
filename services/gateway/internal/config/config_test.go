@@ -24,6 +24,7 @@ func TestDefaults(t *testing.T) {
 		OllamaBaseURL:  DefaultOllamaBaseURL,
 		MockChunkDelay: DefaultMockChunkDelay,
 		MaxDeadline:    DefaultMaxDeadline,
+		ShutdownDelay:  DefaultShutdownDelay,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -41,6 +42,7 @@ func TestOverrides(t *testing.T) {
 		"GATEWAY_OLLAMA_BASE_URL":  "http://127.0.0.1:11434",
 		"GATEWAY_MOCK_CHUNK_DELAY": "0",
 		"GATEWAY_MAX_DEADLINE":     "30s",
+		"GATEWAY_SHUTDOWN_DELAY":   "2s",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +57,7 @@ func TestOverrides(t *testing.T) {
 		OllamaBaseURL:  "http://127.0.0.1:11434",
 		MockChunkDelay: 0,
 		MaxDeadline:    30 * time.Second,
+		ShutdownDelay:  2 * time.Second,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -67,12 +70,16 @@ func TestInvalidValues(t *testing.T) {
 		"GATEWAY_OLLAMA_BASE_URL":  "host.docker.internal:11434",
 		"GATEWAY_MOCK_CHUNK_DELAY": "-1s",
 		"GATEWAY_DATABASE_URL":     "postgres://u:secretpw@h:bad-port/db",
+		"GATEWAY_SHUTDOWN_DELAY":   "-1s",
 	}))
 	if err == nil {
 		t.Fatal("Load accepted invalid values")
 	}
 	// Every bad variable is reported at once.
-	for _, name := range []string{"LLM_PROVIDER", "GATEWAY_OLLAMA_BASE_URL", "GATEWAY_MOCK_CHUNK_DELAY", "GATEWAY_DATABASE_URL"} {
+	for _, name := range []string{
+		"LLM_PROVIDER", "GATEWAY_OLLAMA_BASE_URL", "GATEWAY_MOCK_CHUNK_DELAY", "GATEWAY_DATABASE_URL",
+		"GATEWAY_SHUTDOWN_DELAY",
+	} {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error lacks %s: %v", name, err)
 		}
@@ -162,5 +169,57 @@ func TestMaxDeadline(t *testing.T) {
 		if !strings.Contains(err.Error(), "GATEWAY_MAX_DEADLINE") {
 			t.Errorf("GATEWAY_MAX_DEADLINE=%q: error does not name the variable: %v", v, err)
 		}
+	}
+}
+
+// LGW-45: GATEWAY_SHUTDOWN_DELAY is a Go duration, 5s when unset; 0 disables the pause.
+func TestShutdownDelay(t *testing.T) {
+	if DefaultShutdownDelay != 5*time.Second {
+		t.Errorf("DefaultShutdownDelay = %v, want 5s", DefaultShutdownDelay)
+	}
+	valid := map[string]struct {
+		value string
+		want  time.Duration
+	}{
+		"unset":          {"", DefaultShutdownDelay},
+		"zero seconds":   {"0s", 0},
+		"bare zero":      {"0", 0},
+		"seconds":        {"2s", 2 * time.Second},
+		"milliseconds":   {"1500ms", 1500 * time.Millisecond},
+		"minutes":        {"1m", time.Minute},
+		"one nanosecond": {"1ns", time.Nanosecond},
+	}
+	for name, tc := range valid {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Load(env(map[string]string{"GATEWAY_SHUTDOWN_DELAY": tc.value}))
+			if err != nil || cfg.ShutdownDelay != tc.want {
+				t.Errorf("GATEWAY_SHUTDOWN_DELAY=%q: Load() = %v, %v; want %v", tc.value, cfg.ShutdownDelay, err, tc.want)
+			}
+		})
+	}
+
+	invalid := map[string]struct {
+		value string
+		want  string // in the error, besides the variable name
+	}{
+		"negative":            {"-1s", `must not be negative, got "-1s"`},
+		"negative nanosecond": {"-1ns", `must not be negative, got "-1ns"`},
+		"not a duration":      {"abc", "invalid duration"},
+		"no unit":             {"5", "missing unit"},
+		"unknown unit":        {"1d", "unknown unit"},
+	}
+	for name, tc := range invalid {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(env(map[string]string{"GATEWAY_SHUTDOWN_DELAY": tc.value}))
+			if err == nil {
+				t.Fatalf("GATEWAY_SHUTDOWN_DELAY=%q accepted", tc.value)
+			}
+			if !strings.Contains(err.Error(), "GATEWAY_SHUTDOWN_DELAY: ") {
+				t.Errorf("GATEWAY_SHUTDOWN_DELAY=%q: error does not name the variable: %v", tc.value, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("GATEWAY_SHUTDOWN_DELAY=%q: error = %v, want it to contain %q", tc.value, err, tc.want)
+			}
+		})
 	}
 }

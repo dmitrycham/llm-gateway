@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -165,18 +166,63 @@ func (e *drainEnv) getInternal(t *testing.T, path string) (int, string) {
 	return resp.StatusCode, string(body)
 }
 
-// beginShutdown does what run does on a signal: it sets the flag, then calls
-// shutdownServers with the signal context, which is already done. It returns once the
-// public listener has closed, so the drain has begun.
-func (e *drainEnv) beginShutdown(t *testing.T, drain time.Duration) <-chan error {
+// noPause is the pause of the tests that start the drain at once.
+func noPause() {}
+
+// heldPause is a pause the test controls: entered is closed once shutdownServers calls
+// it, and it returns only when the test calls end (safe to call twice; also called on
+// cleanup, so a failed test does not leave shutdownServers blocked).
+type heldPause struct {
+	entered, ended chan struct{}
+	enterOnce      sync.Once
+	end            func()
+}
+
+func newHeldPause(t *testing.T) *heldPause {
+	t.Helper()
+	p := &heldPause{entered: make(chan struct{}), ended: make(chan struct{})}
+	var endOnce sync.Once
+	p.end = func() { endOnce.Do(func() { close(p.ended) }) }
+	t.Cleanup(p.end)
+	return p
+}
+
+// pause is the func passed to shutdownServers.
+func (p *heldPause) pause() {
+	p.enterOnce.Do(func() { close(p.entered) })
+	<-p.ended
+}
+
+// waitEntered waits until shutdownServers has called the pause.
+func (p *heldPause) waitEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-p.entered:
+	case <-time.After(waitLimit):
+		t.Fatal("shutdownServers did not call the pause")
+	}
+}
+
+// startShutdown does what run does on a signal: it sets the flag, then calls
+// shutdownServers with the signal context, which is already done, and returns at once.
+// shutdownServers returns its result on the channel.
+func (e *drainEnv) startShutdown(t *testing.T, pause func(), drain time.Duration) <-chan error {
 	t.Helper()
 	signalCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 	e.shuttingDown.Store(true)
 	done := make(chan error, 1)
 	go func() {
-		done <- shutdownServers(signalCtx, gatewayServers{internal: e.internal, public: e.public}, drain)
+		done <- shutdownServers(signalCtx, gatewayServers{internal: e.internal, public: e.public}, pause, drain)
 	}()
+	return done
+}
+
+// beginShutdown starts the shutdown with no pause and returns once the public listener
+// has closed, so the drain has begun.
+func (e *drainEnv) beginShutdown(t *testing.T, drain time.Duration) <-chan error {
+	t.Helper()
+	done := e.startShutdown(t, noPause, drain)
 	select {
 	case <-e.publicLn.done:
 	case <-time.After(waitLimit):
@@ -201,12 +247,19 @@ func waitServed(t *testing.T, name string, served <-chan error) {
 // checkRefuses checks that the internal listener accepts no new connection.
 func (e *drainEnv) checkRefuses(t *testing.T) {
 	t.Helper()
-	conn, err := e.internalLn.dial(t.Context(), "tcp", "gateway")
+	checkListenerRefuses(t, "internal", e.internalLn)
+}
+
+// checkListenerRefuses checks that ln accepts no new connection. Call it only after Serve
+// on ln has returned: a dial racing the listener close could still be accepted.
+func checkListenerRefuses(t *testing.T, name string, ln *pipeListener) {
+	t.Helper()
+	conn, err := ln.dial(t.Context(), "tcp", "gateway")
 	if err == nil {
 		_ = conn.Close()
-		t.Error("the internal listener still accepts connections after shutdown")
+		t.Errorf("the %s listener still accepts connections after shutdown", name)
 	} else if !errors.Is(err, net.ErrClosed) {
-		t.Errorf("internal dial = %v, want net.ErrClosed", err)
+		t.Errorf("%s dial = %v, want net.ErrClosed", name, err)
 	}
 }
 
@@ -385,7 +438,7 @@ func TestShutdownServersInternalTimeout(t *testing.T) {
 	cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- shutdownServers(signalCtx, gatewayServers{internal: internal, public: public}, waitLimit)
+		done <- shutdownServers(signalCtx, gatewayServers{internal: internal, public: public}, noPause, waitLimit)
 	}()
 	select {
 	case err := <-done:
@@ -408,4 +461,330 @@ func TestShutdownServersInternalTimeout(t *testing.T) {
 	case <-time.After(waitLimit):
 		t.Error("the hung internal request did not return")
 	}
+}
+
+// LGW-45: during the pause readiness already fails, but both listeners still accept and
+// serve, so a client routed to the pod before it leaves the Service endpoints is not
+// refused. shutdownServers waits for the pause to return; only then does the public
+// listener close. The test holds the pause itself, so no timing is involved.
+func TestShutdownServersPauseKeepsServing(t *testing.T) {
+	e := newDrainEnv(t)
+	e.release() // the public handler answers at once
+	p := newHeldPause(t)
+	done := e.startShutdown(t, p.pause, waitLimit)
+	p.waitEntered(t)
+
+	code, body := e.getInternal(t, "/internal/health/ready")
+	if code != http.StatusServiceUnavailable || body != `{"status":"shutting_down"}`+"\n" {
+		t.Errorf("ready during the pause = %d %q, want 503 {\"status\":\"shutting_down\"}", code, body)
+	}
+	// The public client has no connection yet, so this request dials a new one.
+	select {
+	case got := <-e.startPublicRequest(t):
+		if got != http.StatusOK {
+			t.Errorf("public request made during the pause: status = %d, want 200", got)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("the public request made during the pause did not complete")
+	}
+	// Still in the pause: nothing may have closed or returned yet.
+	select {
+	case err := <-done:
+		t.Fatalf("shutdownServers returned %v before the pause returned", err)
+	case <-e.publicLn.done:
+		t.Fatal("the public listener closed before the pause returned")
+	case <-e.internalLn.done:
+		t.Fatal("the internal listener closed during the pause")
+	default:
+	}
+
+	p.end()
+	select {
+	case <-e.publicLn.done:
+	case <-time.After(waitLimit):
+		t.Fatal("shutdownServers did not close the public listener after the pause")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("shutdownServers() = %v, want nil", err)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("shutdownServers did not return after the pause")
+	}
+	waitServed(t, "public", e.publicServed)
+	waitServed(t, "internal", e.internalServed)
+	checkListenerRefuses(t, "public", e.publicLn)
+	e.checkRefuses(t)
+}
+
+// A request already in flight when the shutdown starts is not cut off by the pause: it
+// is drained after the pause like without one, and gets its reply.
+func TestShutdownServersPauseThenDrain(t *testing.T) {
+	e := newDrainEnv(t)
+	publicStatus := e.startPublicRequest(t)
+	p := newHeldPause(t)
+	done := e.startShutdown(t, p.pause, waitLimit)
+	p.waitEntered(t)
+	select {
+	case <-e.publicLn.done:
+		t.Fatal("the public listener closed before the pause returned")
+	default:
+	}
+
+	p.end()
+	select {
+	case <-e.publicLn.done:
+	case <-time.After(waitLimit):
+		t.Fatal("shutdownServers did not close the public listener after the pause")
+	}
+	// Draining: the held request keeps shutdownServers and the internal server going.
+	select {
+	case err := <-done:
+		t.Fatalf("shutdownServers returned %v before the public request finished", err)
+	case err := <-e.internalServed:
+		t.Fatalf("internal Serve returned %v before the public request finished", err)
+	case got := <-publicStatus:
+		t.Fatalf("the held public request returned %d before it was released", got)
+	default:
+	}
+
+	e.release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("shutdownServers() = %v, want nil", err)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("shutdownServers did not return after the public request finished")
+	}
+	select {
+	case got := <-publicStatus:
+		if got != http.StatusOK {
+			t.Errorf("drained public request status = %d, want 200", got)
+		}
+	case <-time.After(waitLimit):
+		t.Error("the drained public request did not complete")
+	}
+	waitServed(t, "public", e.publicServed)
+	waitServed(t, "internal", e.internalServed)
+	e.checkRefuses(t)
+}
+
+// The drain deadline starts when the pause returns, not when shutdownServers is called:
+// a request that outlives the drain makes shutdownServers give up no earlier than drain
+// after the pause returned. The pause lasts longer than the drain (it waits on a timer,
+// like run's time.Sleep), so a deadline taken before the pause would already have passed
+// when the pause returns, and shutdownServers would give up at once. Only lower bounds
+// on time are checked.
+func TestShutdownServersDrainStartsAfterPause(t *testing.T) {
+	const pauseFor, drain = 200 * time.Millisecond, 100 * time.Millisecond
+	e := newDrainEnv(t)
+	publicStatus := e.startPublicRequest(t)
+	pauseEnded := make(chan time.Time, 1)
+	pause := func() {
+		<-time.After(pauseFor)
+		pauseEnded <- time.Now()
+	}
+	done := e.startShutdown(t, pause, drain)
+
+	select {
+	case err := <-done:
+		returned := time.Now()
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "shutdown public") {
+			t.Errorf("shutdownServers() = %v, want a \"shutdown public\" error wrapping context.DeadlineExceeded", err)
+		}
+		select {
+		case ended := <-pauseEnded:
+			if d := returned.Sub(ended); d < drain {
+				t.Errorf("shutdownServers gave up %v after the pause returned, want at least the drain %v", d, drain)
+			}
+		default:
+			t.Error("shutdownServers returned without the pause returning first")
+		}
+	case <-time.After(pauseFor + drain + waitLimit):
+		t.Fatal("shutdownServers did not return after the drain deadline")
+	}
+	waitServed(t, "public", e.publicServed)
+	waitServed(t, "internal", e.internalServed)
+	select {
+	case got := <-publicStatus:
+		if got != -1 {
+			t.Errorf("cut-off public request status = %d, want a transport error", got)
+		}
+	case <-time.After(waitLimit):
+		t.Error("the cut-off public request did not return")
+	}
+}
+
+// closeEnv serves closeWhenShuttingDown in front of a handler on an in-memory listener.
+// GET /plain answers "ok". GET /stream starts an SSE reply, flushes the first event, then
+// waits until the test calls endStream before it writes the second one, so the test sees
+// the headers while the body is still open.
+type closeEnv struct {
+	ln           *pipeListener
+	shuttingDown *atomic.Bool
+	more         chan struct{}
+	endStream    func() // lets /stream finish; safe to call twice
+}
+
+func newCloseEnv(t *testing.T) *closeEnv {
+	t.Helper()
+	e := &closeEnv{ln: newPipeListener(), shuttingDown: &atomic.Bool{}, more: make(chan struct{})}
+	var moreOnce sync.Once
+	e.endStream = func() { moreOnce.Do(func() { close(e.more) }) }
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /plain", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})
+	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: one\n\n")
+		_ = http.NewResponseController(w).Flush()
+		<-e.more
+		_, _ = io.WriteString(w, "data: two\n\n")
+	})
+	srv := newServer(closeWhenShuttingDown(e.shuttingDown.Load, mux), slog.New(slog.DiscardHandler))
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(e.ln) }()
+	t.Cleanup(func() {
+		e.endStream()
+		_ = srv.Close()
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve() = %v, want http.ErrServerClosed", err)
+		}
+	})
+	return e
+}
+
+// rawConn is one client connection to the server, read and written by hand, so the test
+// sees exactly when the server closes it.
+type rawConn struct {
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+func (e *closeEnv) dial(t *testing.T) *rawConn {
+	t.Helper()
+	conn, err := e.ln.dial(t.Context(), "tcp", "gateway")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	// A bound on every read and write, so a broken server fails the test instead of hanging it.
+	if err := conn.SetDeadline(time.Now().Add(waitLimit)); err != nil {
+		t.Fatal(err)
+	}
+	return &rawConn{conn: conn, br: bufio.NewReader(conn)}
+}
+
+// send writes GET path and reads the response headers; the body is left to the caller.
+func (c *rawConn) send(t *testing.T, path string) *http.Response {
+	t.Helper()
+	if _, err := io.WriteString(c.conn, "GET "+path+" HTTP/1.1\r\nHost: gateway\r\n\r\n"); err != nil {
+		t.Fatalf("write GET %s: %v", path, err)
+	}
+	resp, err := http.ReadResponse(c.br, nil)
+	if err != nil {
+		t.Fatalf("read response to GET %s: %v", path, err)
+	}
+	return resp
+}
+
+// readBody reads the whole body of resp.
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	_ = resp.Body.Close()
+	return string(body)
+}
+
+// checkClosedByServer checks that the server closed the connection after the reply.
+func (c *rawConn) checkClosedByServer(t *testing.T) {
+	t.Helper()
+	if b, err := c.br.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Errorf("read after the reply = %q, %v; want io.EOF (the server closes the connection)", b, err)
+	}
+}
+
+// LGW-45: once shutdown has started, every public reply carries "Connection: close" and
+// the server closes the connection after it, so a client does not reuse a connection that
+// Shutdown is about to close. Before that, keep-alive works as usual. Streaming replies
+// (SSE) carry the header from their first flush, before the body ends.
+func TestCloseWhenShuttingDown(t *testing.T) {
+	cases := map[string]struct {
+		shuttingDown bool
+		path         string
+		wantBody     string
+	}{
+		"serving, plain":        {false, "/plain", "ok"},
+		"serving, stream":       {false, "/stream", "data: one\n\ndata: two\n\n"},
+		"shutting down, plain":  {true, "/plain", "ok"},
+		"shutting down, stream": {true, "/stream", "data: one\n\ndata: two\n\n"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newCloseEnv(t)
+			e.shuttingDown.Store(tc.shuttingDown)
+			c := e.dial(t)
+
+			resp := c.send(t, tc.path)
+			// http.ReadResponse turns a "Connection: close" header into resp.Close.
+			if resp.Close != tc.shuttingDown {
+				t.Errorf("Connection: close = %v, want %v", resp.Close, tc.shuttingDown)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status = %d, want 200", resp.StatusCode)
+			}
+			// For /stream the headers arrived before the handler wrote its second event.
+			e.endStream()
+			if got := readBody(t, resp); got != tc.wantBody {
+				t.Errorf("body = %q, want %q", got, tc.wantBody)
+			}
+
+			if tc.shuttingDown {
+				c.checkClosedByServer(t)
+				return
+			}
+			// Keep-alive: a second request on the same connection is served.
+			again := c.send(t, "/plain")
+			if again.StatusCode != http.StatusOK || again.Close {
+				t.Errorf("second request on the connection = %d, close %v; want 200 without close",
+					again.StatusCode, again.Close)
+			}
+			if got := readBody(t, again); got != "ok" {
+				t.Errorf("second body = %q, want \"ok\"", got)
+			}
+		})
+	}
+}
+
+// A connection kept alive from before the shutdown (opened while the pod was still in
+// the Service endpoints) gets "Connection: close" on its first reply after the flag is
+// set, and the server closes it then.
+func TestCloseWhenShuttingDownKeptAliveConnection(t *testing.T) {
+	e := newCloseEnv(t)
+	c := e.dial(t)
+
+	first := c.send(t, "/plain")
+	if first.Close {
+		t.Error("reply before the shutdown has Connection: close")
+	}
+	if got := readBody(t, first); got != "ok" {
+		t.Fatalf("first body = %q, want \"ok\"", got)
+	}
+
+	e.shuttingDown.Store(true)
+	second := c.send(t, "/plain")
+	if !second.Close {
+		t.Error("reply after the shutdown started lacks Connection: close")
+	}
+	if got := readBody(t, second); got != "ok" {
+		t.Errorf("second body = %q, want \"ok\"", got)
+	}
+	c.checkClosedByServer(t)
 }

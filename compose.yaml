@@ -101,14 +101,18 @@ services:
       # ollama (default) or mock: picks the embedded model catalog. CI uses mock.
       LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
       GATEWAY_OLLAMA_BASE_URL: http://host.docker.internal:11434
+      # No pause between readiness failing and the public listener closing (default 5s):
+      # nothing in Compose routes traffic by readiness.
+      GATEWAY_SHUTDOWN_DELAY: 0s
     # Ollama runs on the host (no Metal GPU in Docker on a Mac). Docker Desktop and
     # OrbStack resolve host.docker.internal themselves; Linux (CI) needs this entry.
     extra_hosts:
       - host.docker.internal:host-gateway
-    # Above the gateway's shutdown: public drain (GATEWAY_MAX_DEADLINE 60s + 5s), then the
-    # internal listener with /metrics (2s), then the trace flush (5s): 72s. In-flight chat
-    # calls record their usage, and /metrics stays up during the drain, before Docker sends
-    # SIGKILL.
+    # Above the gateway's shutdown: pause (GATEWAY_SHUTDOWN_DELAY 0s), then public drain
+    # (GATEWAY_MAX_DEADLINE 60s + 5s), then the internal listener with /metrics (2s), then
+    # the trace flush (5s): 72s. In-flight chat calls record their usage, and /metrics stays
+    # up during the drain, before Docker sends SIGKILL. Raising the pause or the deadline
+    # means raising this too.
     stop_grace_period: 75s
     ports:
       - 127.0.0.1:${GATEWAY_HOST_PORT:-8080}:8080

@@ -122,7 +122,13 @@ make smoke                    # scripts/smoke-test.sh
   `X-Request-Deadline-Ms` sets a time budget; without it, or above the maximum, the
   gateway uses `GATEWAY_MAX_DEADLINE` (a Go duration, default `60s`). Compose does not
   pass it, so the default applies there; raising it also means raising the gateway's
-  `stop_grace_period`, or shutdown cuts off in-flight calls. `Idempotency-Key` is
+  `stop_grace_period`, or shutdown cuts off in-flight calls. On shutdown, readiness fails
+  first and the public listener stays open for `GATEWAY_SHUTDOWN_DELAY` (default `5s`,
+  Compose `0s`), so Kubernetes can stop routing to the pod; every reply to a request
+  received from then on carries `Connection: close`. The pause counts toward the grace
+  period: with the defaults, the shutdown takes up to 77s on Kubernetes (pause 5s, drain
+  65s, internal listener 2s, trace flush 5s), so set `terminationGracePeriodSeconds` to at
+  least 80, and more if you raise either setting. `Idempotency-Key` is
   rejected with `400 unsupported_parameter` until idempotent replay is built (ADR-009).
 - Personal data (ADR-016): for catalog entries with `"locality": "cloud"`, the
   application's `pii_mode` applies to message text. `redact` replaces email addresses,
