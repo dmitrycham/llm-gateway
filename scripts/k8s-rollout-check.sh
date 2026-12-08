@@ -6,17 +6,27 @@
 # in flight for a while.
 #
 # Env: GATEWAY_API_KEY (required; `gateway issue-key`, see docs/runbooks/ops-local.md),
-# BASE_URL (http://k3s.orb.local), WORKERS (8), PROMPT_WORDS (100), NAMESPACE (llm-gateway),
-# DEPLOYMENT (llm-gateway-gateway), ROLLOUT_TIMEOUT (300s). kubectl must point at the cluster.
+# BASE_URL (https://k3s.orb.local), CA_CERT (~/.config/llm-gateway/k3s-ca.crt: the cluster's
+# local CA, exported by the runbook; ADR-018), WORKERS (8), PROMPT_WORDS (100), NAMESPACE
+# (llm-gateway), DEPLOYMENT (llm-gateway-gateway), ROLLOUT_TIMEOUT (300s). kubectl must point at
+# the cluster.
 set -euo pipefail
 
 : "${GATEWAY_API_KEY:?set GATEWAY_API_KEY to a key issued in the cluster}"
-BASE_URL="${BASE_URL:-http://k3s.orb.local}"
+BASE_URL="${BASE_URL:-https://k3s.orb.local}"
+CA_CERT="${CA_CERT:-$HOME/.config/llm-gateway/k3s-ca.crt}"
 WORKERS="${WORKERS:-8}"
 PROMPT_WORDS="${PROMPT_WORDS:-100}"
 NAMESPACE="${NAMESPACE:-llm-gateway}"
 DEPLOYMENT="${DEPLOYMENT:-llm-gateway-gateway}"
 ROLLOUT_TIMEOUT="${ROLLOUT_TIMEOUT:-300s}"
+
+# Checked here: without it every request would fail on the certificate and the run would only
+# report a wall of curl errors.
+if [[ "$BASE_URL" == https://* && ! -r "$CA_CERT" ]]; then
+  echo "CA_CERT $CA_CERT is not readable: export the cluster CA (docs/runbooks/ops-local.md)" >&2
+  exit 1
+fi
 
 work="$(mktemp -d)"
 trap 'touch "$work/stop"; wait; rm -rf "$work"' EXIT
@@ -27,6 +37,9 @@ printf '{"model":"default-chat","stream":true,"messages":[{"role":"user","conten
 # The key goes to curl through a config file, not argv, which other users can read.
 # mktemp -d makes the directory 0700, so only this user can read the file.
 printf 'header = "Authorization: Bearer %s"\n' "$GATEWAY_API_KEY" >"$work/curl.conf"
+if [[ "$BASE_URL" == https://* ]]; then
+  printf 'cacert = "%s"\n' "$CA_CERT" >>"$work/curl.conf"
+fi
 
 # One line per request in $work/<worker>.log: "ok" or "fail <reason>".
 worker() {

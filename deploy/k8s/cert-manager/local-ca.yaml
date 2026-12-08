@@ -1,0 +1,44 @@
+# The local certificate authority for the Ingress certificate (ADR-018). Applied by the runbook
+# after cert-manager is installed (docs/runbooks/ops-local.md), not by the app chart: issuers are
+# cluster-scoped and shared by every release.
+#
+# A self-signed issuer signs one CA certificate; the CA issuer then signs the Ingress certificate
+# that the chart asks for (annotation cert-manager.io/cluster-issuer). The CA key exists only as
+# the Secret llm-gateway-local-ca in the cert-manager namespace, the cluster resource namespace
+# where a ClusterIssuer looks up its Secret. Clients trust the exported ca.crt; rebuilding the
+# machine makes a new CA, so the export is repeated. Phase 3 replaces this with an ACME issuer.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: llm-gateway-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: llm-gateway-local-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: llm-gateway local CA
+  secretName: llm-gateway-local-ca
+  # One year, renewed by cert-manager 30 days before it ends. A renewal makes a new CA
+  # certificate, which clients must export and trust again.
+  duration: 8760h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: llm-gateway-selfsigned
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: llm-gateway-local-ca
+spec:
+  ca:
+    secretName: llm-gateway-local-ca

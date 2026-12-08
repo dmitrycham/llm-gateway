@@ -10,24 +10,56 @@ otherwise; repository paths are relative to the repository root.
 | Ubuntu | 24.04 (noble) | step 1 |
 | k3s | v1.36.7+k3s1 (Kubernetes 1.36, containerd 2.3) | step 2 |
 | CloudNativePG chart / operator | 0.29.2 / 1.30.2 | step 4 |
+| cert-manager | v1.21.3 | step 5 |
+| sops / age | 3.13.3 / 1.4.0 (sops >= 3.12 for post-quantum age keys) | step 0 (Homebrew) |
 | PostgreSQL / pgvector | 18.7 / 0.8.7 | `deploy/k8s/postgres/image-catalog.yaml` |
 | Helm | v4.3.3 | CI (`HELM_VERSION`); any v4 works locally |
 
 k3s 1.36 rather than the k3s stable channel (1.37): CloudNativePG 1.30 supports Kubernetes
 1.34–1.36 and only tests 1.37. The pgvector image volume needs Kubernetes >= 1.35 and
-containerd >= 2.1; this k3s has both.
+containerd >= 2.1; this k3s has both. cert-manager 1.21 is the release that supports
+Kubernetes 1.36 (1.20 stops at 1.35).
 
-Not here yet (later LGW-21 tasks): TLS and SOPS, a PostgreSQL replica and backups, S3
+Not here yet (later LGW-21 tasks): a PostgreSQL replica and backups, S3
 storage, Kafka, in-cluster observability, k6 limits. Until backups exist, deleting the
 machine or the cluster loses the data.
 
 ## 0. On the Mac
 
-OrbStack, `kubectl` and an SSH key (`~/.ssh/id_ed25519.pub`) are assumed. Install Helm:
+OrbStack, `kubectl` and an SSH key (`~/.ssh/id_ed25519.pub`) are assumed. Install Helm, and
+sops and age for the Secrets (ADR-018):
 
 ```sh
 brew install helm
 ```
+
+```sh
+brew install sops age
+```
+
+**The age key.** The Secrets in `deploy/k8s/secrets` are encrypted for the age public key in
+`.sops.yaml`; its identity (the private key) decrypts them and lives only on the Mac, at the
+path sops reads by default. The key outlives the machine: a rebuild reuses it. Restoring it
+from the backup means putting the file back at that path with mode 600. A new key is made
+with these two commands; age 1.4 makes a hybrid post-quantum key (`age1pq1…`).
+
+```sh
+mkdir -p -m 700 "$HOME/Library/Application Support/sops/age"
+```
+
+```sh
+(umask 077 && age-keygen -o "$HOME/Library/Application Support/sops/age/keys.txt")
+```
+
+The public key for `.sops.yaml` (safe to share; it can only encrypt):
+
+```sh
+age-keygen -y "$HOME/Library/Application Support/sops/age/keys.txt"
+```
+
+Back the identity up now, for example as a secure note in a password manager: without it the
+files in git cannot be decrypted (step 8, "Lost age key"). Never commit it or paste it into a
+chat or ticket.
 
 ## 1. Create the machine
 
@@ -239,16 +271,27 @@ helm repo add cnpg https://cloudnative-pg.github.io/charts
 helm upgrade --install cnpg cnpg/cloudnative-pg --version 0.29.2 --namespace cnpg-system --create-namespace --wait
 ```
 
-Namespace and the five role Secrets. Each password is random, goes to `kubectl` through a
-file descriptor (not argv) and is never printed. Hex, so it needs no escaping in a URL. The
-Cluster reads them for the roles, and the pods for `PGPASSWORD`.
+Namespace and the five role Secrets. They are SOPS files in `deploy/k8s/secrets`, one per
+role (ADR-018). The Cluster reads them for the roles, and the pods for `PGPASSWORD`.
 
 ```sh
 kubectl create namespace llm-gateway
 ```
 
+Only when `deploy/k8s/secrets` has no files yet (or after a lost key, step 8): `init` writes
+one file per role. It takes the password of the live Secret if the cluster has one, otherwise
+a random hex one (no escaping needed in a URL). Plain text goes through pipes only; the files
+hold ciphertext. Commit them.
+
 ```sh
-for role in migrator app_service ai_service ai_worker gateway_service; do kubectl -n llm-gateway create secret generic "llm-gateway-db-${role//_/-}" --type=kubernetes.io/basic-auth --from-literal=username="$role" --from-file=password=<(openssl rand -hex 24 | tr -d '\n'); done
+scripts/k8s-db-secrets.sh init
+```
+
+Decrypt and apply them. Each file goes from `sops decrypt` straight into
+`kubectl apply --server-side` (no `last-applied-configuration` copy of the password):
+
+```sh
+make k8s-secrets
 ```
 
 Image catalog and cluster:
@@ -291,7 +334,53 @@ kubectl -n llm-gateway exec llm-gateway-db-1 -c postgres -- psql -d llm_gateway 
 kubectl -n llm-gateway exec llm-gateway-db-1 -c postgres -- psql -d llm_gateway -c '\du'
 ```
 
-## 5. Deploy the application
+## 5. TLS (cert-manager and the local CA)
+
+cert-manager signs the Ingress certificate with a CA made in the cluster (ADR-018,
+`deploy/k8s/cert-manager/local-ca.yaml`). The chart asks for the certificate through its
+Ingress annotation, so this step comes before the deploy.
+
+```sh
+helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager --version v1.21.3 --namespace cert-manager --create-namespace --set crds.enabled=true --wait
+```
+
+```sh
+kubectl apply -f deploy/k8s/cert-manager/local-ca.yaml
+```
+
+```sh
+kubectl -n cert-manager wait certificate/llm-gateway-local-ca --for=condition=Ready --timeout=2m
+```
+
+```sh
+kubectl wait clusterissuer/llm-gateway-local-ca --for=condition=Ready --timeout=2m
+```
+
+Export the CA certificate to the Mac; clients trust this file (`curl --cacert`). It is public,
+the CA key stays in the cluster. Repeat after a machine rebuild and after the CA's yearly
+renewal: both make a new CA.
+
+```sh
+mkdir -p -m 700 ~/.config/llm-gateway
+```
+
+```sh
+kubectl -n cert-manager get secret llm-gateway-local-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ~/.config/llm-gateway/k3s-ca.crt
+```
+
+Redirect HTTP to HTTPS. k3s merges the HelmChartConfig into its bundled Traefik chart and
+upgrades Traefik. The values follow Traefik chart >= 39; k3s v1.36.7 bundles 40.1.8. After a
+k3s upgrade, check the chart version against the comment in the file.
+
+```sh
+kubectl apply -f deploy/k8s/traefik/helmchartconfig.yaml
+```
+
+```sh
+kubectl -n kube-system get helmchart traefik -o jsonpath='{.spec.chart}{"\n"}'
+```
+
+## 6. Deploy the application
 
 Build the four images on the Mac (arm64, like the machine) and import them into k3s. The
 target prints the tag to deploy: the commit, plus `-dirty-<UTC time>` when the tree has
@@ -314,14 +403,25 @@ helm upgrade --install llm-gateway deploy/k8s/llm-gateway -n llm-gateway --set-s
 kubectl -n llm-gateway get pods
 ```
 
-**Smoke**, through Traefik at `http://k3s.orb.local`:
+The Ingress certificate (`llm-gateway-tls`) is issued once the chart has created the Ingress:
 
 ```sh
-curl -fsS http://k3s.orb.local/health/live
+kubectl -n llm-gateway wait certificate/llm-gateway-tls --for=condition=Ready --timeout=2m
+```
+
+**Smoke**, through Traefik at `https://k3s.orb.local`, trusting only the exported CA (no `-k`).
+First the redirect: it must print a `301` or `308` to `https://k3s.orb.local/health/live`.
+
+```sh
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' http://k3s.orb.local/health/live
 ```
 
 ```sh
-curl -s -o /dev/null -w '%{http_code}\n' -X POST http://k3s.orb.local/v1/chat/completions
+curl -fsS --cacert ~/.config/llm-gateway/k3s-ca.crt https://k3s.orb.local/health/live
+```
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' --cacert ~/.config/llm-gateway/k3s-ca.crt -X POST https://k3s.orb.local/v1/chat/completions
 ```
 
 The second must print `401`. Issue a key (printed once, kept only in this shell):
@@ -331,16 +431,16 @@ export GATEWAY_API_KEY="$(kubectl -n llm-gateway exec deploy/llm-gateway-gateway
 ```
 
 ```sh
-curl -sS -N http://k3s.orb.local/v1/chat/completions -H @<(printf 'Authorization: Bearer %s' "$GATEWAY_API_KEY") -H 'Content-Type: application/json' -d '{"model":"default-chat","stream":true,"messages":[{"role":"user","content":"Name three primes."}]}'
+curl -sS -N --cacert ~/.config/llm-gateway/k3s-ca.crt https://k3s.orb.local/v1/chat/completions -H @<(printf 'Authorization: Bearer %s' "$GATEWAY_API_KEY") -H 'Content-Type: application/json' -d '{"model":"default-chat","stream":true,"messages":[{"role":"user","content":"Name three primes."}]}'
 ```
 
 The key goes to curl as a header file, not in argv. The stream ends with `data: [DONE]`.
 
-## 6. Rolling restart under load
+## 7. Rolling restart under load
 
 Streams completions from 8 workers while every gateway pod is replaced, and fails on any
 failed request (`scripts/k8s-rollout-check.sh` lists its settings). Uses `GATEWAY_API_KEY`
-from step 5.
+from step 6, and HTTPS with the CA exported in step 5.
 
 ```sh
 scripts/k8s-rollout-check.sh
@@ -352,7 +452,7 @@ streams. `terminationGracePeriodSeconds` is computed by the chart from the same 
 (80s with the defaults, `_helpers.tpl`), and the rollout adds a new pod before it stops an old
 one (`maxUnavailable: 0`).
 
-## 7. Operations
+## 8. Operations
 
 Logs:
 
@@ -370,7 +470,7 @@ kubectl -n llm-gateway logs job/llm-gateway-migrations
 orb -m k3s sudo journalctl -u k3s --since '10 min ago' --no-pager
 ```
 
-Upgrade: build with `make k8s-images` and run the `helm upgrade` of step 5 with the new tag.
+Upgrade: build with `make k8s-images` and run the `helm upgrade` of step 6 with the new tag.
 Migrations run before the new pods start.
 
 Rollback:
@@ -387,7 +487,49 @@ A rollback does not run the migrations Job and does not undo migrations: the pre
 version runs on the newer schema. So every migration must keep the previous release working
 (expand first, contract in a later release).
 
-## 8. Teardown
+**Rotate a role's password.** `rotate` writes a new random password into the role's file
+(`sops set`, the value through stdin). `make k8s-secrets` applies it, and CloudNativePG changes
+the role at once (`cnpg.io/reload` label). Open connections stay up, but new ones fail until
+the pods that use the role restart and read the new password. In k3s only `gateway_service`
+(the gateway) and `migrator` (the migrations Job) are in use so far.
+
+```sh
+scripts/k8s-db-secrets.sh rotate gateway_service
+```
+
+```sh
+make k8s-secrets
+```
+
+```sh
+kubectl -n llm-gateway rollout restart deployment/llm-gateway-gateway
+```
+
+Commit the changed file. `migrator` is refused: it is the database owner from `initdb`, not a
+managed role, and the CloudNativePG docs do not say a Secret change rotates it. By hand: new
+password into the file, then into PostgreSQL (`ALTER ROLE` built in a pipe; hex needs no
+quoting), then the Secret. The next `helm upgrade` runs migrations with it.
+
+```sh
+printf '"%s"' "$(openssl rand -hex 24)" | sops set --value-stdin deploy/k8s/secrets/llm-gateway-db-migrator.sops.yaml '["stringData"]["password"]'
+```
+
+```sh
+sops decrypt --extract '["stringData"]["password"]' deploy/k8s/secrets/llm-gateway-db-migrator.sops.yaml | awk '{printf "ALTER ROLE migrator PASSWORD %c%s%c;\n", 39, $0, 39}' | kubectl -n llm-gateway exec -i llm-gateway-db-1 -c postgres -- psql -v ON_ERROR_STOP=1 -d llm_gateway -f -
+```
+
+```sh
+make k8s-secrets
+```
+
+**Lost age key.** The files in git cannot be decrypted without it, but the cluster still
+holds the plain Secrets. Make a new key (step 0), put its public key into `.sops.yaml`, delete
+the old files, and run `scripts/k8s-db-secrets.sh init`: it encrypts the live passwords for
+the new key. Commit. If the cluster is gone as well, `init` makes new passwords; the database
+is new anyway. If the key **leaked** rather than got lost, do the same and then rotate every
+password: the old files stay readable with the old key in git history.
+
+## 9. Teardown
 
 The application only; the database and its Secrets stay:
 
@@ -421,4 +563,6 @@ orb delete k3s
   never finishes. A k3s upgrade on one node restarts in place without a drain.
 - One PostgreSQL instance and no backups yet: losing the volume loses the data.
 - OrbStack machines share OrbStack's Linux kernel; the kernel itself is not administered here.
-- HTTP only; the API key travels in clear text between the Mac and the machine.
+- TLS ends at Traefik; traffic from Traefik to the pods is plain HTTP inside the cluster.
+- `make k8s-secrets` is manual: a changed file does nothing until it runs, and nothing
+  reports drift between git and the cluster (ADR-018).

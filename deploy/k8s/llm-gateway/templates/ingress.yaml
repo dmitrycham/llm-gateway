@@ -1,14 +1,29 @@
 {{- if .Values.ingress.enabled -}}
 {{- $name := include "llm-gateway.fullname" . -}}
-# HTTP only for now; TLS and the SSE-through-Ingress check come in later tasks.
+{{- $tls := .Values.ingress.tls -}}
+{{- if and $tls.enabled (not .Values.ingress.host) -}}
+{{- fail "ingress.tls.enabled needs ingress.host: the certificate is issued for that name" -}}
+{{- end -}}
+# The SSE-through-Ingress (buffering) check comes in a later task.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ $name }}
   labels:
     {{- include "llm-gateway.labels" (dict "ctx" $ "component" "ingress") | nindent 4 }}
+  {{- if and $tls.enabled $tls.clusterIssuer }}
+  annotations:
+    # cert-manager's ingress-shim creates the Certificate for spec.tls (ADR-018).
+    cert-manager.io/cluster-issuer: {{ $tls.clusterIssuer | quote }}
+  {{- end }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
+  {{- if $tls.enabled }}
+  tls:
+    - hosts:
+        - {{ .Values.ingress.host | quote }}
+      secretName: {{ $tls.secretName | default (printf "%s-tls" $name) }}
+  {{- end }}
   rules:
     - {{- with .Values.ingress.host }}
       host: {{ . | quote }}

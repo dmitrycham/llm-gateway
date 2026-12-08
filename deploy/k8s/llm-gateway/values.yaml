@@ -8,8 +8,8 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# The CloudNativePG cluster from deploy/k8s/postgres/cluster.yaml. Its Secrets are created by
-# the runbook, not by this chart.
+# The CloudNativePG cluster from deploy/k8s/postgres/cluster.yaml. Its Secrets come from
+# deploy/k8s/secrets (SOPS, `make k8s-secrets`), not from this chart.
 database:
   # The read-write service follows the primary after a failover.
   host: llm-gateway-db-rw
@@ -79,9 +79,18 @@ migrations:
     limits:
       memory: 128Mi
 
-# Traefik ships with k3s. HTTP only for now; TLS comes with SOPS in a later task.
+# Traefik ships with k3s. TLS ends at Traefik; the redirect from HTTP to HTTPS is cluster-wide
+# (deploy/k8s/traefik/helmchartconfig.yaml), not part of this chart (ADR-018).
 ingress:
   enabled: true
   className: traefik
-  # OrbStack resolves <machine>.orb.local from the Mac. Empty: match any host.
+  # OrbStack resolves <machine>.orb.local from the Mac. Empty: match any host (TLS off only:
+  # a certificate needs a name).
   host: k3s.orb.local
+  tls:
+    enabled: true
+    # cert-manager ClusterIssuer that signs the certificate (deploy/k8s/cert-manager/local-ca.yaml;
+    # Phase 3 names an ACME issuer here). Empty: no annotation, secretName must already exist.
+    clusterIssuer: llm-gateway-local-ca
+    # Empty: <release fullname>-tls.
+    secretName: ""

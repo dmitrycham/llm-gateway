@@ -27,7 +27,7 @@ K8S_VERSION := 1.36.7
 
 .PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke \
 	test-db dev-key e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test \
-	k8s-images lint-helm test-helm
+	k8s-images k8s-secrets lint-helm test-helm check-sops
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -116,6 +116,12 @@ k8s-images: ## Build the images and import them into k3s on the VM (K8S_SSH=ops@
 	bash -o pipefail -c 'docker save $(foreach i,$(K8S_IMAGES),llm-gateway-$(i):$(K8S_TAG)) | \
 		ssh $(K8S_SSH) sudo -n /usr/local/bin/k3s ctr images import -'
 	@echo "imported; deploy with --set-string image.tag=$(K8S_TAG)"
+
+k8s-secrets: ## Decrypt deploy/k8s/secrets and apply them to k3s (needs sops, the age key, kubectl)
+	scripts/k8s-db-secrets.sh apply
+
+check-sops: ## Fail if a Secret under deploy/k8s is not SOPS-encrypted (needs ruby)
+	scripts/check-sops.rb
 
 # The cluster's Kubernetes version (runbook, step 2), so kubeVersion in Chart.yaml is checked
 # against it rather than Helm's built-in default.
