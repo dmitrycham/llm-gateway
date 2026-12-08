@@ -41,7 +41,9 @@ brew install sops age
 `.sops.yaml`; its identity (the private key) decrypts them and lives only on the Mac, at the
 path sops reads by default. The key outlives the machine: a rebuild reuses it. Restoring it
 from the backup means putting the file back at that path with mode 600. A new key is made
-with these two commands; age 1.4 makes a hybrid post-quantum key (`age1pq1…`).
+with these two commands; age 1.4 makes a hybrid post-quantum key (`age1pq1…`, ADR-018). An
+older age makes a classic key without a warning, and `brew install` does not upgrade an age
+that is already installed, so check the prefix below.
 
 ```sh
 mkdir -p -m 700 "$HOME/Library/Application Support/sops/age"
@@ -51,7 +53,9 @@ mkdir -p -m 700 "$HOME/Library/Application Support/sops/age"
 (umask 077 && age-keygen -o "$HOME/Library/Application Support/sops/age/keys.txt")
 ```
 
-The public key for `.sops.yaml` (safe to share; it can only encrypt):
+The public key for `.sops.yaml` (safe to share; it can only encrypt). It must start with
+`age1pq1`; a plain `age1` key means an age before 1.4: run `brew upgrade age`, delete the file
+and make the key again.
 
 ```sh
 age-keygen -y "$HOME/Library/Application Support/sops/age/keys.txt"

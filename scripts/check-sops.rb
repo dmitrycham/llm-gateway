@@ -28,6 +28,18 @@ end
 
 class DuplicateKey < StandardError; end
 
+# Every mapping with kind Secret at any depth: `kubectl get secrets -o yaml` (or -o json)
+# writes a kind List with the Secrets under items, and other wrappers nest them too.
+def secrets_in(node)
+  case node
+  when Hash
+    own = node["kind"] == "Secret" ? [node] : []
+    own + node.values.flat_map { |v| secrets_in(v) }
+  when Array then node.flat_map { |v| secrets_in(v) }
+  else []
+  end
+end
+
 # Raises DuplicateKey for a mapping that repeats a scalar key, anywhere in the node tree.
 def check_duplicate_keys(node, path = "")
   if node.is_a?(Psych::Nodes::Mapping)
@@ -123,9 +135,9 @@ Dir.glob(File.join(K8S, "**", "*.{yaml,yml,json}")).sort.each do |path|
     next
   end
   docs.each do |doc|
-    next unless doc.is_a?(Hash) && doc["kind"] == "Secret"
-
-    errors << "#{rel(path)}: Secret #{doc.dig('metadata', 'name')} outside #{rel(SECRETS)}"
+    secrets_in(doc).each do |secret|
+      errors << "#{rel(path)}: Secret #{secret.dig('metadata', 'name')} outside #{rel(SECRETS)}"
+    end
   end
 end
 
