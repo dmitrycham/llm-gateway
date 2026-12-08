@@ -302,8 +302,9 @@ make k8s-images
 ```
 
 Install or upgrade. The migrations Job runs first (Helm hook); `--wait` returns when every pod
-is ready. Replace `<tag>` with the printed tag; `--set-string` keeps an all-digit commit
-hash a string.
+is ready. Replace `<tag>`, brackets included, with the tag the last line of
+`make k8s-images` printed (zsh reads a literal `<tag>` as a file redirect); `--set-string`
+keeps an all-digit commit hash a string.
 
 ```sh
 helm upgrade --install llm-gateway deploy/k8s/llm-gateway -n llm-gateway --set-string image.tag=<tag> --wait --timeout 10m
