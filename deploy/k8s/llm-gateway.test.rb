@@ -493,14 +493,14 @@ end
 end
 
 test("ingress with an empty host matches any host") do
-  ing = render("ingress.host" => "").find("Ingress", "llm-gateway")
+  ing = render({ "ingress.host" => "" }).find("Ingress", "llm-gateway")
   rule = ing.dig("spec", "rules", 0)
   assert(!rule.key?("host"), "rule has a host key: #{rule['host'].inspect}")
   assert_eq(ingress_backends(ing).length, 2, "paths")
 end
 
 test("no ingress when ingress.enabled=false") do
-  m = render("ingress.enabled" => false)
+  m = render({ "ingress.enabled" => false })
   assert(m.all("Ingress").empty?, "Ingress rendered: #{m.names.grep(/Ingress/)}")
 end
 
