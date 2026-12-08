@@ -6,26 +6,30 @@
 #   init          writes the file of every role that has none. The password is taken from the
 #                 live Secret when the cluster has one (so a running cluster keeps working),
 #                 otherwise it is random (openssl rand -hex 24: hex needs no escaping in a URL).
+#                 Refuses a random one while the database cluster exists (see guard_cluster).
 #   rotate <role> gives one role a new random password in its file. Then `apply` and restart
 #                 the pods that use it (they read the password at start).
+#   diff          shows what `apply` would change (kubectl diff masks Secret values; a changed
+#                 password shows as *** before/after). Run it before the first apply.
 #   apply         decrypts every file and applies it with kubectl.
 #
 # A password never reaches disk or argv in plain text: it lives in a shell variable and goes
 # through pipes (printf is a builtin). No here-documents: bash 3.2 (macOS) writes them to a
 # temporary file. Needs sops >= 3.12 (age post-quantum keys) and, for decrypting, the age
 # identity (SOPS_AGE_KEY_FILE or sops's default path); `init` and `apply` need kubectl pointing
-# at the cluster. Env: NAMESPACE (llm-gateway).
+# at the cluster. Env: NAMESPACE (llm-gateway), CLUSTER (llm-gateway-db).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 NAMESPACE="${NAMESPACE:-llm-gateway}"
+CLUSTER="${CLUSTER:-llm-gateway-db}"
 SECRETS_DIR="deploy/k8s/secrets"
 # The same five roles as deploy/k8s/postgres/cluster.yaml: migrator owns the database (initdb),
 # the other four are managed roles.
 ROLES=(migrator app_service ai_service ai_worker gateway_service)
 
 usage() {
-  echo "usage: $0 init | rotate <role> | apply" >&2
+  echo "usage: $0 init | rotate <role> | diff | apply" >&2
   echo "roles: ${ROLES[*]}" >&2
   exit 2
 }
@@ -70,8 +74,39 @@ render() {
   printf 'stringData:\n  username: %s\n  password: "%s"\n' "$1" "$2"
 }
 
+# show_context: which cluster kubectl talks to, so a wrong context is visible before anything
+# is read or written.
+show_context() {
+  local ctx
+  ctx="$(kubectl config current-context)" || { echo "kubectl has no current context" >&2; exit 1; }
+  echo "kube context: $ctx, namespace: $NAMESPACE"
+}
+
+# guard_cluster: init must not invent passwords for a live database. A reachable but wrong
+# context (another cluster, no such namespace) answers "no Secret" just like a fresh setup, and
+# the random passwords would later overwrite the real Secrets on apply. So the namespace must
+# exist (the runbook creates it, after the CNPG operator, before init), and while the CNPG
+# Cluster exists, a missing Secret is an error rather than a reason to make a new password.
+# Prints "yes" when the Cluster exists.
+guard_cluster() {
+  kubectl get namespace "$NAMESPACE" -o name >/dev/null || {
+    echo "namespace $NAMESPACE not found in this context: create it (runbook step 4) or fix KUBECONFIG" >&2
+    return 1
+  }
+  local found
+  found="$(kubectl -n "$NAMESPACE" get clusters.postgresql.cnpg.io "$CLUSTER" --ignore-not-found -o name)" || {
+    echo "cannot look up the CNPG Cluster $CLUSTER (is the CNPG operator installed?)" >&2
+    return 1
+  }
+  [[ -n "$found" ]] && echo yes
+  return 0
+}
+
 cmd_init() {
-  local role file pw source tmp
+  local role file pw source tmp cluster_exists
+  show_context
+  # Explicit exit: a failure inside $(...) does not trigger set -e here.
+  cluster_exists="$(guard_cluster)" || exit 1
   mkdir -p "$SECRETS_DIR"
   for role in "${ROLES[@]}"; do
     file="$(secret_file "$role")"
@@ -84,6 +119,10 @@ cmd_init() {
       exit 1
     }
     source="live Secret"
+    if [[ -z "$pw" && "$cluster_exists" == yes ]]; then
+      echo "$role: the database cluster $CLUSTER exists but has no Secret $(secret_name "$role"): a new password would not match the role. Restore the Secret, or check the context." >&2
+      exit 1
+    fi
     if [[ -z "$pw" ]]; then
       pw="$(new_password)"
       source="new random password"
@@ -111,13 +150,9 @@ cmd_rotate() {
   local role="${1:-}" file pw
   [[ -n "$role" ]] || usage
   known_role "$role" || { echo "unknown role: $role" >&2; usage; }
-  # CloudNativePG reconciles the passwords of managed roles from their Secrets; its docs do not
-  # say it does so for the initdb owner, so a new migrator password could leave the role on the
-  # old one. See the runbook for the manual way.
-  if [[ "$role" == migrator ]]; then
-    echo "migrator is the database owner from initdb, not a managed role: rotate it by hand (docs/runbooks/ops-local.md)" >&2
-    exit 1
-  fi
+  # Every role, migrator included: CloudNativePG reloads the password of a labelled Secret for
+  # managed roles and for the initdb owner alike (CNPG 1.30 docs, declarative role management
+  # and the External Secrets example).
   file="$(secret_file "$role")"
   [[ -e "$file" ]] || { echo "$file does not exist: run init first" >&2; exit 1; }
   pw="$(new_password)"
@@ -127,8 +162,31 @@ cmd_rotate() {
   echo "$role: new password in $file. Next: make k8s-secrets, then restart the pods of $role."
 }
 
+cmd_diff() {
+  local f n=0 rc plain changed=0
+  show_context
+  for f in "$SECRETS_DIR"/*.sops.yaml; do
+    [[ -e "$f" ]] || continue
+    # Decrypted into a variable (memory only) so a sops failure is told apart from kubectl
+    # diff's exit 1, which means "differences found".
+    plain="$(sops decrypt "$f")" || { echo "$f: sops decrypt failed" >&2; exit 1; }
+    rc=0
+    printf '%s\n' "$plain" | kubectl diff --server-side --field-manager=sops-secrets -f - || rc=$?
+    plain=""
+    case "$rc" in
+      0) echo "$f: no change" ;;
+      1) echo "$f: changes above"; changed=1 ;;
+      *) echo "$f: kubectl diff failed" >&2; exit 1 ;;
+    esac
+    n=$((n + 1))
+  done
+  [[ "$n" -gt 0 ]] || { echo "no $SECRETS_DIR/*.sops.yaml: run init first" >&2; exit 1; }
+  return "$changed"
+}
+
 cmd_apply() {
   local f n=0
+  show_context
   for f in "$SECRETS_DIR"/*.sops.yaml; do
     [[ -e "$f" ]] || continue
     # Server-side apply: client-side apply would copy the whole object, decrypted password
@@ -142,6 +200,7 @@ cmd_apply() {
 case "${1:-}" in
   init) cmd_init ;;
   rotate) cmd_rotate "${2:-}" ;;
+  diff) cmd_diff ;;
   apply) cmd_apply ;;
   *) usage ;;
 esac

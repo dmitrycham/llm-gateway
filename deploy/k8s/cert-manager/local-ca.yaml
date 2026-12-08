@@ -23,11 +23,16 @@ spec:
   isCA: true
   commonName: llm-gateway local CA
   secretName: llm-gateway-local-ca
-  # One year, renewed by cert-manager 30 days before it ends. A renewal makes a new CA
-  # certificate, which clients must export and trust again.
+  # One year, renewed by cert-manager 30 days before it ends. Clients export the renewed CA
+  # certificate again before the old one expires.
   duration: 8760h
   renewBefore: 720h
   privateKey:
+    # Keep the CA key across renewals. cert-manager >= 1.18 defaults to Always, and a new CA
+    # key would not reissue the Ingress certificate: it would stay signed by the old key and
+    # fail verification against the re-exported CA for up to two months. With the same key, the
+    # Ingress certificate verifies against the old and the renewed CA certificate alike.
+    rotationPolicy: Never
     algorithm: ECDSA
     size: 256
   issuerRef:

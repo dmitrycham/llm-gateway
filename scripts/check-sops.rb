@@ -5,7 +5,11 @@
 # - every file in deploy/k8s/secrets must be <name>.sops.yaml, carry sops metadata with an age
 #   recipient and a MAC, and hold only SOPS-encrypted values under data and stringData;
 # - a Secret anywhere else under deploy/k8s fails, encrypted or not: Secrets live in one place.
-# Helm templates are skipped (Go templates, not YAML; the chart creates no Secret).
+#   YAML and JSON files are read (`kubectl ... -o json` writes the latter). Helm templates are Go
+#   templates, not YAML: any `kind: Secret` line in a templates/ directory fails (the chart
+#   creates no Secret; one added later must be decided on, not slip through).
+# - a duplicate key fails: the YAML loader keeps the last value, so `password: plain` followed
+#   by `password: ENC[...]` would otherwise pass with the plain line still in the file.
 # Usage: scripts/check-sops.rb [ROOT] (default: the repository root). Ruby 2.6 and later.
 
 require "date"
@@ -21,10 +25,29 @@ def rel(path)
   path.sub("#{ROOT}/", "")
 end
 
+class DuplicateKey < StandardError; end
+
+# Raises DuplicateKey for a mapping that repeats a scalar key, anywhere in the node tree.
+def check_duplicate_keys(node, path = "")
+  if node.is_a?(Psych::Nodes::Mapping)
+    seen = {}
+    node.children.each_slice(2) do |key, value|
+      name = key.is_a?(Psych::Nodes::Scalar) ? key.value : key.class.name
+      raise DuplicateKey, "duplicate key #{path}#{name}" if seen[name]
+
+      seen[name] = true
+      check_duplicate_keys(value, "#{path}#{name}.")
+    end
+  else
+    (node.children || []).each { |child| check_duplicate_keys(child, path) }
+  end
+end
+
 # Ruby 2.6 (Psych 3) has no safe multi-document load: split the stream, re-emit each document
 # on its own (a node only emits inside a stream) and safe_load it.
 def load_docs(path)
   Psych.parse_stream(File.read(path)).children.map do |doc|
+    check_duplicate_keys(doc)
     stream = Psych::Nodes::Stream.new
     stream.children << doc
     Psych.safe_load(stream.to_yaml, permitted_classes: [Date, Time], aliases: false)
@@ -74,19 +97,27 @@ if Dir.exist?(SECRETS)
     end
     begin
       errors.concat(check_sops_file(path, load_docs(path)))
-    rescue Psych::Exception => e
+    rescue Psych::Exception, DuplicateKey => e
       errors << "#{rel(path)}: #{e.message}"
     end
   end
 end
 
-Dir.glob(File.join(K8S, "**", "*.{yaml,yml}")).sort.each do |path|
+SECRET_KIND_LINE = /^\s*kind:\s*["']?Secret["']?\s*(#.*)?$/.freeze
+
+Dir.glob(File.join(K8S, "**", "*.{yaml,yml,json}")).sort.each do |path|
   next if path.start_with?("#{SECRETS}/")
-  next if path.split(File::SEPARATOR).include?("templates")
+
+  if path.split(File::SEPARATOR).include?("templates")
+    if File.foreach(path).any? { |line| SECRET_KIND_LINE.match?(line) }
+      errors << "#{rel(path)}: a Secret in a Helm template; Secrets live in #{rel(SECRETS)}"
+    end
+    next
+  end
 
   begin
     docs = load_docs(path)
-  rescue Psych::Exception => e
+  rescue Psych::Exception, DuplicateKey => e
     errors << "#{rel(path)}: #{e.message}"
     next
   end

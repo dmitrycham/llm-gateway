@@ -35,8 +35,9 @@ encrypted with SOPS for an age key. `.sops.yaml` encrypts only `data` and `strin
 kind, name, namespace and labels stay readable in review. The age identity stays on the
 operator's Mac. `scripts/k8s-db-secrets.sh` creates the files (`init`), gives one role a new
 password (`rotate`), and applies them (`apply`, `make k8s-secrets`):
-`sops decrypt <file> | kubectl apply --server-side -f -`. Plain text never reaches disk or
-argv. `make check-sops`, run in CI, fails on an unencrypted value in that directory and on a
+`sops decrypt <file> | kubectl apply --server-side -f -`; `diff` shows the changes first,
+with values masked. Plain text never reaches disk or argv. `init` refuses to invent a password
+while the database exists, so a wrong kube context cannot replace live passwords. `make check-sops`, run in CI, fails on an unencrypted value in that directory and on a
 Secret anywhere else under `deploy/k8s`. The role Secrets carry `cnpg.io/reload: "true"`, so
 CloudNativePG applies a changed password at once.
 
@@ -57,13 +58,12 @@ Negative:
 - The age identity is a single point of loss. Without it the files cannot be decrypted. The
   runbook covers the backup, and recovery from the live Secrets with a new key.
 - The CA is made in the cluster, so a rebuilt machine has a new CA, and the CA certificate is
-  renewed after a year. Each time, clients must export and trust it again.
+  renewed after a year. Each time, clients must export and trust it again. The CA keeps its
+  key across renewals (`rotationPolicy: Never`), so the Ingress certificate stays valid
+  against both.
 - `apply` is a manual step: a changed file does nothing until someone runs it, and the pods
   that use the password must be restarted. There is no drift detection between git and the
   cluster.
-- The `migrator` role is the database owner from `initdb`, not a managed role. The
-  CloudNativePG docs do not say a Secret change rotates its password, so `rotate` refuses it
-  and the runbook rotates it by hand.
 - The encrypted files are in a public repository. Their safety rests on the age key, and the
   hybrid post-quantum recipient guards against decryption later.
 

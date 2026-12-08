@@ -280,11 +280,22 @@ kubectl create namespace llm-gateway
 
 Only when `deploy/k8s/secrets` has no files yet (or after a lost key, step 8): `init` writes
 one file per role. It takes the password of the live Secret if the cluster has one, otherwise
-a random hex one (no escaping needed in a URL). Plain text goes through pipes only; the files
-hold ciphertext. Commit them.
+a random hex one (no escaping needed in a URL). It refuses to make one while the database
+`Cluster` exists, and it fails if the namespace is missing: both mean kubectl points at the
+wrong place or a Secret was lost. Plain text goes through pipes only; the files hold
+ciphertext. Commit them.
 
 ```sh
 scripts/k8s-db-secrets.sh init
+```
+
+Both commands print the kube context first: check that it is the k3s machine. On a cluster
+that already has the Secrets, look before the first apply. `diff` shows what would change,
+with Secret values masked: a changed password shows as `***` before/after, and there must be
+none (only the new label and field managers).
+
+```sh
+scripts/k8s-db-secrets.sh diff
 ```
 
 Decrypt and apply them. Each file goes from `sops decrypt` straight into
@@ -368,17 +379,8 @@ mkdir -p -m 700 ~/.config/llm-gateway
 kubectl -n cert-manager get secret llm-gateway-local-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ~/.config/llm-gateway/k3s-ca.crt
 ```
 
-Redirect HTTP to HTTPS. k3s merges the HelmChartConfig into its bundled Traefik chart and
-upgrades Traefik. The values follow Traefik chart >= 39; k3s v1.36.7 bundles 40.1.8. After a
-k3s upgrade, check the chart version against the comment in the file.
-
-```sh
-kubectl apply -f deploy/k8s/traefik/helmchartconfig.yaml
-```
-
-```sh
-kubectl -n kube-system get helmchart traefik -o jsonpath='{.spec.chart}{"\n"}'
-```
+The redirect from HTTP to HTTPS comes in step 6, once the Ingress has its certificate: before
+that, HTTPS serves Traefik's default certificate, and a redirect would break every client.
 
 ## 6. Deploy the application
 
@@ -407,6 +409,18 @@ The Ingress certificate (`llm-gateway-tls`) is issued once the chart has created
 
 ```sh
 kubectl -n llm-gateway wait certificate/llm-gateway-tls --for=condition=Ready --timeout=2m
+```
+
+Now redirect HTTP to HTTPS. k3s merges the HelmChartConfig into its bundled Traefik chart and
+upgrades Traefik. The values follow Traefik chart >= 39; k3s v1.36.7 bundles 40.1.8. After a
+k3s upgrade, check the chart version against the comment in the file.
+
+```sh
+kubectl apply -f deploy/k8s/traefik/helmchartconfig.yaml
+```
+
+```sh
+kubectl -n kube-system get helmchart traefik -o jsonpath='{.spec.chart}{"\n"}'
 ```
 
 **Smoke**, through Traefik at `https://k3s.orb.local`, trusting only the exported CA (no `-k`).
@@ -489,9 +503,10 @@ version runs on the newer schema. So every migration must keep the previous rele
 
 **Rotate a role's password.** `rotate` writes a new random password into the role's file
 (`sops set`, the value through stdin). `make k8s-secrets` applies it, and CloudNativePG changes
-the role at once (`cnpg.io/reload` label). Open connections stay up, but new ones fail until
-the pods that use the role restart and read the new password. In k3s only `gateway_service`
-(the gateway) and `migrator` (the migrations Job) are in use so far.
+the role at once (`cnpg.io/reload` label; for managed roles and the `initdb` owner alike).
+Open connections stay up, but new ones fail until the pods that use the role restart and read
+the new password. In k3s only `gateway_service` (the gateway) and `migrator` (the migrations
+Job, which reads it at the next `helm upgrade`) are in use so far.
 
 ```sh
 scripts/k8s-db-secrets.sh rotate gateway_service
@@ -505,22 +520,7 @@ make k8s-secrets
 kubectl -n llm-gateway rollout restart deployment/llm-gateway-gateway
 ```
 
-Commit the changed file. `migrator` is refused: it is the database owner from `initdb`, not a
-managed role, and the CloudNativePG docs do not say a Secret change rotates it. By hand: new
-password into the file, then into PostgreSQL (`ALTER ROLE` built in a pipe; hex needs no
-quoting), then the Secret. The next `helm upgrade` runs migrations with it.
-
-```sh
-printf '"%s"' "$(openssl rand -hex 24)" | sops set --value-stdin deploy/k8s/secrets/llm-gateway-db-migrator.sops.yaml '["stringData"]["password"]'
-```
-
-```sh
-sops decrypt --extract '["stringData"]["password"]' deploy/k8s/secrets/llm-gateway-db-migrator.sops.yaml | awk '{printf "ALTER ROLE migrator PASSWORD %c%s%c;\n", 39, $0, 39}' | kubectl -n llm-gateway exec -i llm-gateway-db-1 -c postgres -- psql -v ON_ERROR_STOP=1 -d llm_gateway -f -
-```
-
-```sh
-make k8s-secrets
-```
+Commit the changed file.
 
 **Lost age key.** The files in git cannot be decrypted without it, but the cluster still
 holds the plain Secrets. Make a new key (step 0), put its public key into `.sops.yaml`, delete
