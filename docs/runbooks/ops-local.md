@@ -91,6 +91,14 @@ orb -m k3s sudo install -m 0440 -o root -g root /tmp/ops-k3s-import /etc/sudoers
 printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nAllowUsers ops\n' | orb -m k3s sudo tee /etc/ssh/sshd_config.d/10-hardening.conf
 ```
 
+Ubuntu 24.04 starts sshd on the first connection (`ssh.socket`), and only the started service
+creates `/run/sshd`. Without it, `sshd -t` fails with "Missing privilege separation
+directory" before it reads the config. `/run` is a tmpfs, so this lasts until the next boot.
+
+```sh
+orb -m k3s sudo install -d -m 0755 /run/sshd
+```
+
 ```sh
 orb -m k3s sudo sshd -t
 ```
@@ -151,7 +159,9 @@ orb -m k3s sudo systemctl restart systemd-journald
 ## 2. Install k3s
 
 Download the install script, read it, then run it with the pinned version. `--tls-san` adds
-`k3s.orb.local` to the API server certificate, so `kubectl` on the Mac can verify it.
+`k3s.orb.local` to the API server certificate; step 3 connects through an SSH tunnel to
+`127.0.0.1`, which the certificate names already, so the flag only matters for clients that
+reach the API by name.
 
 ```sh
 orb -m k3s curl -sfL -o /tmp/k3s-install.sh https://get.k3s.io
@@ -182,15 +192,29 @@ orb -m k3s sudo k3s kubectl get nodes -o wide
 
 ## 3. kubectl on the Mac
 
+`kubectl` and `helm` reach the API server through an SSH tunnel from the Mac's loopback. Not
+directly: macOS Local Network privacy blocks non-Apple binaries (Homebrew `kubectl`, `helm`)
+from the OrbStack network, and the error is a misleading `connect: no route to host`; under
+tmux the permission prompt never appears. Loopback is not covered by that check, and `ssh`
+and `curl` are Apple binaries, so the tunnel and the HTTP steps need nothing else. Port 16443
+on the Mac, so it cannot clash with another local cluster on 6443.
+
 The kubeconfig holds the cluster admin credentials: it is created mode 600 (umask 077), and
-stays out of the repo.
+stays out of the repo. k3s writes it for `127.0.0.1:6443`; only the port changes.
 
 ```sh
 mkdir -p -m 700 ~/.kube
 ```
 
 ```sh
-(umask 077 && orb -m k3s sudo cat /etc/rancher/k3s/k3s.yaml | sed 's/127.0.0.1/k3s.orb.local/' > ~/.kube/llm-gateway-k3s.yaml)
+(umask 077 && orb -m k3s sudo cat /etc/rancher/k3s/k3s.yaml | sed 's/127.0.0.1:6443/127.0.0.1:16443/' > ~/.kube/llm-gateway-k3s.yaml)
+```
+
+The tunnel runs in the background. After a Mac sleep or a machine restart `kubectl` fails
+with `connection refused`: run it again.
+
+```sh
+ssh -f -N -o ExitOnForwardFailure=yes -L 16443:127.0.0.1:6443 ops@k3s.orb.local
 ```
 
 Every later step expects this in the shell:
@@ -374,6 +398,12 @@ The database, with its volume (**deletes the data**):
 
 ```sh
 kubectl delete -f deploy/k8s/postgres/cluster.yaml
+```
+
+The tunnel of step 3:
+
+```sh
+pkill -f 'L 16443:127.0.0.1:6443'
 ```
 
 Everything, including k3s:
