@@ -11,10 +11,16 @@ GO_API     := services/go-api
 AICLIENT   := $(GO_API)/internal/aiclient/aiclient.gen.go
 # Base commit for the breaking-change check; CI passes the PR merge base explicitly.
 BASE       ?= origin/main
-# Local k3s VM (docs/runbooks/ops-local.md). The tag is the commit, "-dirty" with local changes,
-# so a deploy never reuses a tag for different code.
+# Local k3s VM (docs/runbooks/ops-local.md).
 K8S_SSH    ?= ops@k3s.orb.local
-K8S_TAG    ?= $(shell git describe --always --dirty --abbrev=12 --exclude '*')
+# The tag is the commit. With uncommitted or untracked changes it gets "-dirty-<UTC time>": a
+# tag reused for different code would leave `helm upgrade` with an unchanged pod spec, so pods
+# would keep the old image while the migrations Job ran the new SQL. Set once per make run (:=).
+ifndef K8S_TAG
+K8S_TAG := $(shell sha=$$(git rev-parse --short=12 HEAD); \
+	if [ -n "$$(git status --porcelain)" ]; then echo "$$sha-dirty-$$(date -u +%Y%m%d%H%M%S)"; \
+	else echo "$$sha"; fi)
+endif
 K8S_IMAGES := gateway go-api ai-service migrations
 CHART      := deploy/k8s/llm-gateway
 K8S_VERSION := 1.36.7
@@ -106,8 +112,9 @@ k8s-images: ## Build the images and import them into k3s on the VM (K8S_SSH=ops@
 		docker build -t llm-gateway-$$s:$(K8S_TAG) services/$$s || exit 1; \
 	done
 	docker build -f deploy/migrations/Dockerfile -t llm-gateway-migrations:$(K8S_TAG) .
-	docker save $(foreach i,$(K8S_IMAGES),llm-gateway-$(i):$(K8S_TAG)) | \
-		ssh $(K8S_SSH) sudo -n /usr/local/bin/k3s ctr images import -
+	@# bash for pipefail (make runs /bin/sh): a failed docker save must fail the target.
+	bash -o pipefail -c 'docker save $(foreach i,$(K8S_IMAGES),llm-gateway-$(i):$(K8S_TAG)) | \
+		ssh $(K8S_SSH) sudo -n /usr/local/bin/k3s ctr images import -'
 	@echo "imported; deploy with --set-string image.tag=$(K8S_TAG)"
 
 # The cluster's Kubernetes version (runbook, step 2), so kubeVersion in Chart.yaml is checked

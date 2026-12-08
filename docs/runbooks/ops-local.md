@@ -54,7 +54,9 @@ orb -m k3s sudo apt-get -y install openssh-server ufw curl
 ```
 
 **Admin user `ops`, SSH key only.** `ops` has no password, so it cannot use `sudo` in general;
-it may run exactly one command as root, the image import of `make k8s-images`.
+it may run one command as root, the image import of `make k8s-images`. That is still
+root-equivalent: an import can replace any image in k3s, including those of privileged system
+pods. `ops` holds the cluster-admin kubeconfig anyway, so treat its SSH key as a root key.
 
 ```sh
 orb -m k3s sudo adduser --disabled-password --gecos '' ops
@@ -68,12 +70,19 @@ orb -m k3s sudo install -d -m 700 -o ops -g ops /home/ops/.ssh
 orb -m k3s sudo install -m 600 -o ops -g ops /dev/stdin /home/ops/.ssh/authorized_keys < ~/.ssh/id_ed25519.pub
 ```
 
+The sudoers rule is checked before it goes into `/etc/sudoers.d`: a broken file there breaks
+`sudo` for everyone.
+
 ```sh
-echo 'ops ALL=(root) NOPASSWD: /usr/local/bin/k3s ctr images import -' | orb -m k3s sudo tee /etc/sudoers.d/ops-k3s-import
+echo 'ops ALL=(root) NOPASSWD: /usr/local/bin/k3s ctr images import -' | orb -m k3s tee /tmp/ops-k3s-import
 ```
 
 ```sh
-orb -m k3s sudo visudo -cf /etc/sudoers.d/ops-k3s-import
+orb -m k3s sudo visudo -cf /tmp/ops-k3s-import
+```
+
+```sh
+orb -m k3s sudo install -m 0440 -o root -g root /tmp/ops-k3s-import /etc/sudoers.d/ops-k3s-import
 ```
 
 **sshd**: keys only, no root, only `ops`.
@@ -173,14 +182,15 @@ orb -m k3s sudo k3s kubectl get nodes -o wide
 
 ## 3. kubectl on the Mac
 
-The kubeconfig holds the cluster admin credentials: keep it mode 600 and out of the repo.
+The kubeconfig holds the cluster admin credentials: it is created mode 600 (umask 077), and
+stays out of the repo.
 
 ```sh
-orb -m k3s sudo cat /etc/rancher/k3s/k3s.yaml | sed 's/127.0.0.1/k3s.orb.local/' > ~/.kube/llm-gateway-k3s.yaml
+mkdir -p -m 700 ~/.kube
 ```
 
 ```sh
-chmod 600 ~/.kube/llm-gateway-k3s.yaml
+(umask 077 && orb -m k3s sudo cat /etc/rancher/k3s/k3s.yaml | sed 's/127.0.0.1/k3s.orb.local/' > ~/.kube/llm-gateway-k3s.yaml)
 ```
 
 Every later step expects this in the shell:
@@ -231,7 +241,23 @@ kubectl apply -f deploy/k8s/postgres/cluster.yaml
 kubectl -n llm-gateway wait cluster/llm-gateway-db --for=condition=Ready --timeout=10m
 ```
 
-Check the extensions (`vector`, `citext`), the roles and the CONNECT grant:
+The `Database` resource in the same file creates the extensions once the instance runs:
+
+```sh
+kubectl -n llm-gateway wait database/llm-gateway-db-llm-gateway --for=jsonpath='{.status.applied}'=true --timeout=5m
+```
+
+The service roles are created after the cluster is Ready, and the first migrations grant to
+them, so check them before the first deploy. The first line must list `ai_service`,
+`ai_worker`, `app_service` and `gateway_service`; the second must be empty. A role under
+`cannotReconcile` usually means its Secret is missing or misnamed
+(`llm-gateway-db-<role with - for _>`).
+
+```sh
+kubectl -n llm-gateway get cluster llm-gateway-db -o jsonpath='{.status.managedRolesStatus.byStatus.reconciled}{"\n"}{.status.managedRolesStatus.cannotReconcile}{"\n"}'
+```
+
+Check the extensions (`vector`, `citext`), the roles and their `db_connect` membership:
 
 ```sh
 kubectl -n llm-gateway exec llm-gateway-db-1 -c postgres -- psql -d llm_gateway -c '\dx'
@@ -241,14 +267,11 @@ kubectl -n llm-gateway exec llm-gateway-db-1 -c postgres -- psql -d llm_gateway 
 kubectl -n llm-gateway exec llm-gateway-db-1 -c postgres -- psql -d llm_gateway -c '\du'
 ```
 
-```sh
-kubectl -n llm-gateway get cluster llm-gateway-db -o jsonpath='{.status.managedRolesStatus}'
-```
-
 ## 5. Deploy the application
 
 Build the four images on the Mac (arm64, like the machine) and import them into k3s. The
-target prints the tag to deploy; it ends in `-dirty` if the tree has uncommitted changes.
+target prints the tag to deploy: the commit, plus `-dirty-<UTC time>` when the tree has
+uncommitted or untracked changes, so every build of changed code gets a new tag.
 
 ```sh
 make k8s-images
@@ -283,10 +306,10 @@ export GATEWAY_API_KEY="$(kubectl -n llm-gateway exec deploy/llm-gateway-gateway
 ```
 
 ```sh
-curl -sS -N http://k3s.orb.local/v1/chat/completions -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'Content-Type: application/json' -d '{"model":"default-chat","stream":true,"messages":[{"role":"user","content":"Name three primes."}]}'
+curl -sS -N http://k3s.orb.local/v1/chat/completions -H @<(printf 'Authorization: Bearer %s' "$GATEWAY_API_KEY") -H 'Content-Type: application/json' -d '{"model":"default-chat","stream":true,"messages":[{"role":"user","content":"Name three primes."}]}'
 ```
 
-The stream ends with `data: [DONE]`.
+The key goes to curl as a header file, not in argv. The stream ends with `data: [DONE]`.
 
 ## 6. Rolling restart under load
 
@@ -362,6 +385,9 @@ orb delete k3s
 ## Limits
 
 - One node: a machine or Mac failure takes everything down (ADR-012).
+- Do not `kubectl drain` the node: the gateway's PodDisruptionBudget (`minAvailable: 1`) keeps
+  the last gateway pod, and its replacement cannot schedule on a cordoned node, so the drain
+  never finishes. A k3s upgrade on one node restarts in place without a drain.
 - One PostgreSQL instance and no backups yet: losing the volume loses the data.
 - OrbStack machines share OrbStack's Linux kernel; the kernel itself is not administered here.
 - HTTP only; the API key travels in clear text between the Mac and the machine.

@@ -460,6 +460,48 @@ test("cluster: migrator owns the database and the chart points at this cluster")
             "values database.secrets.gatewayService")
 end
 
+test("cluster: bootstrap SQL closes the database to PUBLIC and opens it to db_connect only") do
+  cluster = load_postgres("cluster.yaml").find { |d| d["kind"] == "Cluster" }
+  initdb = cluster.dig("spec", "bootstrap", "initdb")
+  db = initdb["database"]
+  sql = (initdb["postInitApplicationSQL"] || []).map { |s| s.strip.sub(/;\z/, "").squeeze(" ") }
+  index = lambda do |pattern|
+    sql.index { |s| s.match?(pattern) } || raise(Failure, "no statement matching #{pattern.inspect} in #{sql}")
+  end
+  index.call(/\AREVOKE ALL ON DATABASE #{db} FROM PUBLIC\z/i)
+  create = index.call(/\ACREATE ROLE db_connect( |\z)/i)
+  assert(sql[create].match?(/\bNOLOGIN\b/i), "db_connect can log in: #{sql[create]}")
+  grant = index.call(/\AGRANT CONNECT ON DATABASE #{db} TO db_connect\z/i)
+  assert(create < grant, "GRANT CONNECT (#{grant}) runs before CREATE ROLE db_connect (#{create}): #{sql}")
+  # The extensions come from the Database resource, which mounts pgvector's image volume.
+  ext = sql.grep(/CREATE EXTENSION/i)
+  assert(ext.empty?, "CREATE EXTENSION in postInitApplicationSQL: #{ext}")
+end
+
+test("database resource: same database, owner and namespace as the cluster, kept on delete") do
+  docs = load_postgres("cluster.yaml")
+  cluster = docs.find { |d| d["kind"] == "Cluster" }
+  initdb = cluster.dig("spec", "bootstrap", "initdb")
+  dbs = docs.select { |d| d["kind"] == "Database" }
+  assert_eq(dbs.length, 1, "Database objects")
+  db = dbs.first
+  assert_eq(db["apiVersion"], "postgresql.cnpg.io/v1", "apiVersion")
+  assert_eq(db.dig("metadata", "name"), "llm-gateway-db-llm-gateway", "name")
+  assert(!db.dig("metadata", "namespace").to_s.empty?, "Database has no namespace")
+  assert_eq(db.dig("metadata", "namespace"), cluster.dig("metadata", "namespace"), "namespace")
+  spec = db["spec"]
+  assert_eq(spec.dig("cluster", "name"), cluster.dig("metadata", "name"), "spec.cluster.name")
+  assert_eq(spec["name"], initdb["database"], "spec.name")
+  assert_eq(spec["owner"], initdb["owner"], "spec.owner")
+  assert_eq(spec["databaseReclaimPolicy"], "retain", "databaseReclaimPolicy")
+  exts = spec["extensions"] || []
+  assert_eq(exts.map { |e| e["name"] }.sort, %w[citext vector], "extensions")
+  # Added: neither extension is marked for removal.
+  exts.each do |e|
+    assert([nil, "present"].include?(e["ensure"]), "extension #{e['name']} has ensure #{e['ensure'].inspect}")
+  end
+end
+
 # Added: the catalog the Cluster references has its major version and extensions, by digest.
 test("image catalog serves the cluster's major version and extensions") do
   cluster = load_postgres("cluster.yaml").find { |d| d["kind"] == "Cluster" }

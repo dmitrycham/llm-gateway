@@ -4,8 +4,9 @@
 # backups come in their own task.
 #
 # This replaces infra/compose/postgres/initdb/10-roles.sh: the same roles, database owner and
-# extensions, created by the operator. Every Secret named here is created by the runbook
-# (docs/runbooks/ops-local.md) as kubernetes.io/basic-auth, with the role name as username.
+# extensions, created by the operator (the extensions by the Database resource at the end).
+# Every Secret named here is created by the runbook (docs/runbooks/ops-local.md) as
+# kubernetes.io/basic-auth, with the role name as username.
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -39,9 +40,6 @@ spec:
       # instance manager after bootstrap, so CONNECT is granted to a group role they join
       # rather than to them by name.
       postInitApplicationSQL:
-        # vector: ai.chunk_embeddings (spec §8.2); citext: app.users.email (spec §8.1).
-        - CREATE EXTENSION IF NOT EXISTS vector
-        - CREATE EXTENSION IF NOT EXISTS citext
         - REVOKE ALL ON DATABASE llm_gateway FROM PUBLIC
         - CREATE ROLE db_connect NOLOGIN
         - GRANT CONNECT ON DATABASE llm_gateway TO db_connect
@@ -82,3 +80,23 @@ spec:
       memory: 512Mi
     limits:
       memory: 1Gi
+---
+# Creates the extensions once the instance runs. Not in postInitApplicationSQL: the CNPG docs
+# install image-volume extensions (pgvector) through this resource, and do not promise that the
+# bootstrap job mounts them. The runbook waits for status.applied before the first deploy.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: llm-gateway-db-llm-gateway
+  namespace: llm-gateway
+spec:
+  cluster:
+    name: llm-gateway-db
+  name: llm_gateway
+  owner: migrator
+  # Deleting this resource must never drop the database.
+  databaseReclaimPolicy: retain
+  extensions:
+    # vector: ai.chunk_embeddings (spec §8.2); citext: app.users.email (spec §8.1).
+    - name: vector
+    - name: citext

@@ -50,9 +50,10 @@ WAL archiving use the Barman Cloud Plugin.
   that both extensions are present is a step in the Phase 2 runbook.
 - **Roles.** `bootstrap.initdb` creates the database owned by `migrator`, and the
   service roles are CNPG managed roles with passwords from `basic-auth` Secrets. The
-  extensions and the `CONNECT` grant come from `postInitApplicationSQL`; `CONNECT` goes
-  to a group role the service roles join, because managed roles are created after
-  bootstrap. This replaces the Compose init script.
+  `CONNECT` grant comes from `postInitApplicationSQL` and goes to a group role the
+  service roles join, because managed roles are created after bootstrap. The extensions
+  come from a CNPG `Database` resource, the documented way to install image-volume
+  extensions. This replaces the Compose init script.
 - **Migrations** run as a Kubernetes Job in the deploy pipeline with the `migrator`
   role, as in Compose. `postgres-exporter` metrics go to Prometheus (ADR-011).
 - **PgBouncer** (CNPG `Pooler`) is added only if the k6 load test shows that
