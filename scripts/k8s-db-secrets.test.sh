@@ -10,10 +10,16 @@
 # the script under /bin/bash 3.2, as it runs there.
 #
 # - openssl: prints $STUB_PW (STUB_OPENSSL=bad: a value that is not 48 hex digits).
+# - kubectl config current-context prints fake-context (STUB_CONTEXT=fail: exit 1).
+# - kubectl get namespace prints namespace/<ns> (STUB_NS=missing: NotFound, exit 1).
+# - kubectl get clusters.postgresql.cnpg.io: STUB_CNPG=absent (default) prints nothing, exists
+#   prints the Cluster's name, fail exits 1.
 # - kubectl get secret: STUB_KUBECTL=none prints nothing (no Secret), live prints the base64 of
 #   fake-live-<secret name> for every role, live-some only for migrator and gateway-service,
-#   quote a password with a double quote, fail exits 1. kubectl apply saves its stdin to
-#   $STUB_DIR/apply.<n>.
+#   quote a password with a double quote, fail exits 1.
+# - kubectl apply saves its stdin to $STUB_DIR/apply.<n>; kubectl diff saves it to
+#   $STUB_DIR/diff.<n> and exits with the n-th word of STUB_DIFF (0 when there is none),
+#   printing a fake diff on exit 1.
 # - sops encrypt saves its stdin to $STUB_DIR/encrypt.<basename of --filename-override> and
 #   prints a fake ciphertext (STUB_SOPS=fail-encrypt: exit 1). sops set saves its stdin to
 #   $STUB_DIR/set.stdin. sops decrypt <file> prints a fake Secret named after the file,
@@ -28,7 +34,8 @@ trap 'rm -rf "$work"' EXIT
 REAL_BASE64="$(command -v base64)"
 export REAL_BASE64
 # Nothing may come from the caller's environment.
-unset NAMESPACE SOPS_AGE_KEY_FILE SOPS_AGE_KEY STUB_KUBECTL STUB_SOPS STUB_OPENSSL STUB_DIR
+unset NAMESPACE CLUSTER SOPS_AGE_KEY_FILE SOPS_AGE_KEY STUB_KUBECTL STUB_SOPS STUB_OPENSSL STUB_DIR \
+  STUB_CONTEXT STUB_NS STUB_CNPG STUB_DIFF
 # The fake password openssl "generates", and the decrypted one sops "returns" on apply.
 STUB_PW="0123456789abcdef0123456789abcdef0123456789abcdef"
 DECRYPTED_PW="fake-decrypted-password-0000"
@@ -62,7 +69,33 @@ cat >"$work/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "kubectl $*" >>"$STUB_DIR/calls"
+# next_n <prefix>: the first free $STUB_DIR/<prefix>.<n>.
+next_n() {
+  local n=1
+  while [[ -e "$STUB_DIR/$1.$n" ]]; do n=$((n + 1)); done
+  echo "$n"
+}
 case "$*" in
+  "config current-context")
+    case "${STUB_CONTEXT:-ok}" in
+      ok) echo fake-context ;;
+      fail) echo 'error: current-context is not set (fake)' >&2; exit 1 ;;
+    esac
+    exit 0 ;;
+  "get namespace "*" -o name")
+    case "${STUB_NS:-ok}" in
+      ok) echo "namespace/$3" ;;
+      missing) echo "Error from server (NotFound): namespaces \"$3\" not found (fake)" >&2; exit 1 ;;
+    esac
+    exit 0 ;;
+  *" get clusters.postgresql.cnpg.io "*)
+    # -n <namespace> get clusters.postgresql.cnpg.io <name> --ignore-not-found -o name
+    case "${STUB_CNPG:-absent}" in
+      absent) ;;
+      exists) echo "cluster.postgresql.cnpg.io/$5" ;;
+      fail) echo 'error: the server has no resource type clusters (fake)' >&2; exit 1 ;;
+    esac
+    exit 0 ;;
   *" get secret "*)
     # -n <namespace> get secret <name> ...
     name="${5:-}"
@@ -81,10 +114,15 @@ case "$*" in
     printf '%s' "$pw" | "$REAL_BASE64" | tr -d '\n'
     exit 0 ;;
   "apply --server-side --field-manager=sops-secrets -f -")
-    n=1
-    while [[ -e "$STUB_DIR/apply.$n" ]]; do n=$((n + 1)); done
-    cat >"$STUB_DIR/apply.$n"
+    cat >"$STUB_DIR/apply.$(next_n apply)"
     exit 0 ;;
+  "diff --server-side --field-manager=sops-secrets -f -")
+    n="$(next_n diff)"
+    cat >"$STUB_DIR/diff.$n"
+    read -r -a codes <<<"${STUB_DIFF:-}"
+    code="${codes[$((n - 1))]:-0}"
+    [[ "$code" != 1 ]] || echo "fake diff output $n: password *** (before) *** (after)"
+    exit "$code" ;;
 esac
 echo "stub kubectl: unexpected call: $*" >&2
 exit 3
@@ -196,15 +234,31 @@ encrypted_as() {
   called "sops encrypt --filename-override $(secret_file "$1")"
 }
 
-# applied_exactly <role>: one kubectl apply got exactly what sops decrypt printed for the role.
-applied_exactly() {
+# piped_exactly <apply|diff> <role>: one kubectl apply (or diff) got exactly what sops decrypt
+# printed for the role on stdin.
+piped_exactly() {
   local f
   printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\nstringData:\n  password: "%s"\n' \
-    "$(secret_name "$1")" "$DECRYPTED_PW" >"$dir/want.apply"
-  for f in "$dir"/apply.*; do
-    [[ -e "$f" ]] && cmp -s "$dir/want.apply" "$f" && return 0
+    "$(secret_name "$2")" "$DECRYPTED_PW" >"$dir/want.$1"
+  for f in "$dir/$1".*; do
+    [[ "$f" != "$dir/want.$1" && -e "$f" ]] && cmp -s "$dir/want.$1" "$f" && return 0
   done
   return 1
+}
+
+# The first kubectl calls of init, in this order, before any Secret is read.
+INIT_LOOKUPS="kubectl config current-context
+kubectl get namespace llm-gateway -o name
+kubectl -n llm-gateway get clusters.postgresql.cnpg.io llm-gateway-db --ignore-not-found -o name"
+calls_start_with() { [[ "$(head -n "$(printf '%s\n' "$1" | wc -l)" "$dir/calls")" == "$1" ]]; }
+# only_files <role...>: the secrets directory holds exactly these roles' files (no .tmp).
+only_files() {
+  local f got="" want="" r
+  for f in "$dir/$S"/* "$dir/$S"/.[!.]*; do
+    [[ -e "$f" ]] && got="$got $(basename "$f")"
+  done
+  for r in "$@"; do want="$want $(basename "$(secret_file "$r")")"; done
+  [[ "$got" == "$want" ]] || { echo "files:$got, want:$want" >&2; return 1; }
 }
 
 # written <role>: the role's file holds what sops encrypt printed.
@@ -241,21 +295,29 @@ files_are_the_five() {
   [[ "$got" == " llm-gateway-db-ai-service.sops.yaml llm-gateway-db-ai-worker.sops.yaml llm-gateway-db-app-service.sops.yaml llm-gateway-db-gateway-service.sops.yaml llm-gateway-db-migrator.sops.yaml" ]]
 }
 check "files other than the five" files_are_the_five
+check "context, namespace and Cluster not looked up first" calls_start_with "$INIT_LOOKUPS"
+check "output lacks the context line" has "kube context: fake-context, namespace: llm-gateway"
 check "password in argv" no_pw_in_argv
-finish "init without live Secrets writes five files with new passwords"
+finish "init without live Secrets or Cluster writes five files with new passwords"
 
 # Added: NAMESPACE reaches both kubectl and the Secret.
 new_case init-namespace
-run STUB_KUBECTL=none NAMESPACE=fake-ns -- init
+run STUB_KUBECTL=none NAMESPACE=fake-ns CLUSTER=fake-cluster -- init
 check "want exit 0" rc_is 0
 check "gateway_service: not encrypted in fake-ns" encrypted_as gateway_service fake-ns "$STUB_PW"
 check "kubectl not asked in fake-ns" called "kubectl -n fake-ns get secret llm-gateway-db-gateway-service "
+check "namespace fake-ns not looked up" called "kubectl get namespace fake-ns -o name"
+check "Cluster fake-cluster not looked up in fake-ns" \
+  called "kubectl -n fake-ns get clusters.postgresql.cnpg.io fake-cluster --ignore-not-found -o name"
 check "kubectl asked in the default namespace" not_called "kubectl -n llm-gateway "
-finish "init with NAMESPACE"
+check "default namespace looked up" not_called "get namespace llm-gateway "
+check "default Cluster looked up" not_called "clusters.postgresql.cnpg.io llm-gateway-db "
+check "output lacks the context line" has "kube context: fake-context, namespace: fake-ns"
+finish "init with NAMESPACE and CLUSTER"
 
-# 2. init with live Secrets: their passwords are kept.
+# 2. init with live Secrets: their passwords are kept (the Cluster exists, as it would).
 new_case init-live
-run STUB_KUBECTL=live -- init
+run STUB_KUBECTL=live STUB_CNPG=exists -- init
 check "want exit 0" rc_is 0
 for role in "${ROLES[@]}"; do
   check "$role: not encrypted with the live password" encrypted_as "$role" llm-gateway "$(live_pw "$role")"
@@ -265,7 +327,7 @@ for role in "${ROLES[@]}"; do
 done
 check "openssl called with live Secrets" not_called "openssl "
 check "password in argv" no_pw_in_argv
-finish "init with live Secrets keeps their passwords"
+finish "init with live Secrets and the Cluster keeps their passwords"
 
 # Added: some roles live, some not; each gets its own source.
 new_case init-live-some
@@ -278,7 +340,65 @@ check "ai_worker: not a new password" encrypted_as ai_worker llm-gateway "$STUB_
 check "output lacks app_service new password" has "app_service: $(secret_file app_service) written (new random password)"
 check "output lacks migrator live Secret" has "migrator: $(secret_file migrator) written (live Secret)"
 check "password in argv" no_pw_in_argv
-finish "init with some live Secrets"
+finish "init with some live Secrets and no Cluster"
+
+# The Cluster exists but a role has no Secret: a new password would not match the role. Roles
+# go in ROLES order, so migrator (live) is written first, then init stops at app_service.
+new_case init-cluster-missing-secret
+run STUB_KUBECTL=live-some STUB_CNPG=exists -- init
+check "want exit 1" rc_is 1
+check "output lacks the missing-Secret error" \
+  has "app_service: the database cluster llm-gateway-db exists but has no Secret llm-gateway-db-app-service"
+check "migrator: not written from its live Secret" encrypted_as migrator llm-gateway "$(live_pw migrator)"
+check "migrator: file not written" written migrator
+check "files other than migrator's" only_files migrator
+check "app_service: sops called" not_called "--filename-override $(secret_file app_service)"
+check "openssl called" not_called "openssl "
+check "roles after app_service looked up" not_called "get secret llm-gateway-db-ai-service "
+check "password in argv" no_pw_in_argv
+finish "init stops at the first role without a Secret while the Cluster exists"
+
+new_case init-cluster-no-secrets
+run STUB_KUBECTL=none STUB_CNPG=exists CLUSTER=fake-cluster -- init
+check "want exit 1" rc_is 1
+check "output lacks the missing-Secret error" \
+  has "migrator: the database cluster fake-cluster exists but has no Secret llm-gateway-db-migrator"
+check "a file was written" no_files
+check "sops called" not_called "sops "
+check "openssl called" not_called "openssl "
+finish "init with the Cluster and no Secrets writes nothing"
+
+# Added: roles whose file exists need no live Secret.
+new_case init-cluster-existing-files
+mkdir -p "$dir/$S"
+for role in app_service ai_service ai_worker; do
+  echo "fake: existing" >"$dir/$(secret_file "$role")"
+done
+run STUB_KUBECTL=live-some STUB_CNPG=exists -- init
+check "want exit 0" rc_is 0
+check "migrator: not the live password" encrypted_as migrator llm-gateway "$(live_pw migrator)"
+check "gateway_service: not the live password" encrypted_as gateway_service llm-gateway "$(live_pw gateway_service)"
+check "output has the missing-Secret error" lacks "has no Secret"
+check "openssl called" not_called "openssl "
+finish "init with the Cluster: existing files cover roles without a Secret"
+
+# The context, namespace and Cluster lookups stop init before anything is read or written.
+for c in "context STUB_CONTEXT=fail|kubectl has no current context" \
+  "namespace STUB_NS=missing|namespace llm-gateway not found in this context" \
+  "cluster STUB_CNPG=fail|cannot look up the CNPG Cluster llm-gateway-db"; do
+  what="${c%% *}" rest="${c#* }"
+  new_case "init-$what-fails"
+  run STUB_KUBECTL=live "${rest%%|*}" -- init
+  check "want exit 1" rc_is 1
+  check "output lacks '${rest#*|}'" has "${rest#*|}"
+  check "a file was written" no_files
+  check "sops called" not_called "sops "
+  check "openssl called" not_called "openssl "
+  check "a Secret was read" not_called "get secret "
+  [[ "$what" != context ]] || check "kubectl called after the context" [ "$(wc -l <"$dir/calls" | tr -d ' ')" -eq 1 ]
+  [[ "$what" != namespace ]] || check "Cluster looked up" not_called "clusters.postgresql.cnpg.io"
+  finish "init stops when the $what lookup fails"
+done
 
 # 3. init keeps existing files and does not ask sops or the cluster about them.
 new_case init-existing
@@ -337,31 +457,24 @@ check "a file was written" no_files
 check "sops called" not_called "sops "
 finish "init fails on a bad random password"
 
-# 8. rotate: the new password goes to sops set on stdin, as a JSON string.
-new_case rotate
-mkdir -p "$dir/$S"
-echo "fake: existing" >"$dir/$(secret_file gateway_service)"
-run -- rotate gateway_service
-check "want exit 0" rc_is 0
-check "sops set not called as wanted" \
-  called "sops set --value-stdin $(secret_file gateway_service) [\"stringData\"][\"password\"]"
-printf '"%s"' "$STUB_PW" >"$dir/want.stdin"
-check "sops set stdin is not exactly the JSON string" cmp -s "$dir/want.stdin" "$dir/set.stdin"
-check "output lacks the next steps" has "gateway_service: new password in $(secret_file gateway_service)"
-check "kubectl called" not_called "kubectl "
-check "password in argv" no_pw_in_argv
-finish "rotate gateway_service"
-
-# 9. rotate migrator: refused, by hand only.
-new_case rotate-migrator
-mkdir -p "$dir/$S"
-echo "fake: existing" >"$dir/$(secret_file migrator)"
-run -- rotate migrator
-check "want exit 1 (not the usage exit)" rc_is 1
-check "output lacks 'rotate it by hand'" has "rotate it by hand"
-check "sops called" not_called "sops "
-check "openssl called" not_called "openssl "
-finish "rotate migrator is refused"
+# 8-9. rotate, the initdb owner migrator included: the new password goes to sops set on
+#      stdin, as a JSON string.
+for role in gateway_service migrator; do
+  new_case "rotate-$role"
+  mkdir -p "$dir/$S"
+  echo "fake: existing" >"$dir/$(secret_file "$role")"
+  run -- rotate "$role"
+  check "want exit 0" rc_is 0
+  check "sops set not called as wanted" \
+    called "sops set --value-stdin $(secret_file "$role") [\"stringData\"][\"password\"]"
+  check "sops called more than once" [ "$(grep -c '^sops ' "$dir/calls")" -eq 1 ]
+  printf '"%s"' "$STUB_PW" >"$dir/want.stdin"
+  check "sops set stdin is not exactly the JSON string" cmp -s "$dir/want.stdin" "$dir/set.stdin"
+  check "output lacks the next steps" has "$role: new password in $(secret_file "$role")"
+  check "kubectl called" not_called "kubectl "
+  check "password in argv" no_pw_in_argv
+  finish "rotate $role"
+done
 
 # 10. rotate with an unknown role or none: usage.
 for c in "unknown fake_role" "none"; do
@@ -384,7 +497,89 @@ check "sops called" not_called "sops "
 check "openssl called" not_called "openssl "
 finish "rotate without the file"
 
-# 12. apply: each file decrypted and piped into a server-side kubectl apply.
+# diff_case <name>: a case with files for app_service and gateway_service (in that glob order)
+# and a leftover .tmp that must be ignored.
+diff_case() {
+  new_case "$1"
+  mkdir -p "$dir/$S"
+  for role in app_service gateway_service; do
+    echo "fake: encrypted" >"$dir/$(secret_file "$role")"
+  done
+  echo "fake: leftover" >"$dir/$(secret_file ai_worker).tmp"
+}
+F1="$(secret_file app_service)"
+F2="$(secret_file gateway_service)"
+
+# 12. diff: each file decrypted, then piped into a server-side kubectl diff.
+diff_case diff-no-change
+run STUB_DIFF="0 0" -- diff
+check "want exit 0" rc_is 0
+check "output lacks the context line" has "kube context: fake-context, namespace: llm-gateway"
+check "context not shown first" calls_start_with "kubectl config current-context"
+for role in app_service gateway_service; do
+  check "$role: not decrypted" called "sops decrypt $(secret_file "$role")"
+  check "$role: decrypted YAML not on kubectl diff stdin" piped_exactly diff "$role"
+  check "$role: output lacks 'no change'" has "$(secret_file "$role"): no change"
+done
+check "kubectl diff calls" [ "$(grep -c '^kubectl diff --server-side --field-manager=sops-secrets -f -$' "$dir/calls")" -eq 2 ]
+check "leftover .tmp decrypted" not_called ".tmp"
+check "applied" not_called "kubectl apply"
+check "password in argv" no_pw_in_argv
+finish "diff without changes"
+
+diff_case diff-changes
+run STUB_DIFF="1 0" -- diff
+check "want exit 1" rc_is 1
+check "output lacks kubectl's diff" has "fake diff output 1"
+check "output lacks 'changes above' for the first file" has "$F1: changes above"
+check "second file not diffed after a change" has "$F2: no change"
+check "decrypted YAML not on kubectl diff stdin" piped_exactly diff gateway_service
+check "password in argv" no_pw_in_argv
+finish "diff with changes exits 1 after every file"
+
+# Added: a change in the last file too.
+diff_case diff-changes-last
+run STUB_DIFF="0 1" -- diff
+check "want exit 1" rc_is 1
+check "output lacks 'no change' for the first file" has "$F1: no change"
+check "output lacks 'changes above' for the last file" has "$F2: changes above"
+finish "diff with a change in the last file"
+
+diff_case diff-kubectl-fails
+run STUB_DIFF="2 0" -- diff
+check "want exit 1" rc_is 1
+check "output lacks 'kubectl diff failed'" has "$F1: kubectl diff failed"
+check "went on after the failure" not_called "sops decrypt $F2"
+check "output says no change" lacks "no change"
+finish "diff stops when kubectl diff fails"
+
+diff_case diff-decrypt-fails
+run STUB_SOPS=fail-decrypt -- diff
+check "want exit 1" rc_is 1
+check "output lacks 'sops decrypt failed'" has "$F1: sops decrypt failed"
+check "kubectl diff called" not_called "kubectl diff"
+check "went on after the failure" not_called "sops decrypt $F2"
+finish "diff stops when sops decrypt fails"
+
+new_case diff-none
+run -- diff
+check "want exit 1" rc_is 1
+check "output lacks 'run init first'" has "run init first"
+check "kubectl diff called" not_called "kubectl diff"
+finish "diff without files"
+
+# The context check runs before diff and apply touch a file.
+for cmd in diff apply; do
+  diff_case "$cmd-context-fails"
+  run STUB_CONTEXT=fail -- "$cmd"
+  check "want exit 1" rc_is 1
+  check "output lacks 'kubectl has no current context'" has "kubectl has no current context"
+  check "sops called" not_called "sops "
+  check "kubectl called after the context" [ "$(wc -l <"$dir/calls" | tr -d ' ')" -eq 1 ]
+  finish "$cmd stops without a kube context"
+done
+
+# 13. apply: each file decrypted and piped into a server-side kubectl apply.
 new_case apply
 mkdir -p "$dir/$S"
 for role in app_service gateway_service; do
@@ -394,14 +589,17 @@ done
 echo "fake: leftover" >"$dir/$(secret_file ai_worker).tmp"
 run -- apply
 check "want exit 0" rc_is 0
+check "output lacks the context line" has "kube context: fake-context, namespace: llm-gateway"
+check "context not shown first" calls_start_with "kubectl config current-context"
 for role in app_service gateway_service; do
   check "$role: not decrypted" called "sops decrypt $(secret_file "$role")"
 done
 check "leftover .tmp decrypted" not_called ".tmp"
-check "kubectl apply calls" [ "$(grep -c '^kubectl ' "$dir/calls")" -eq 2 ]
-check "kubectl apply not server-side" called "kubectl apply --server-side --field-manager=sops-secrets -f -"
+check "kubectl apply calls" \
+  [ "$(grep -c '^kubectl apply --server-side --field-manager=sops-secrets -f -$' "$dir/calls")" -eq 2 ]
+check "other kubectl calls" [ "$(grep -c '^kubectl ' "$dir/calls")" -eq 3 ]
 for role in app_service gateway_service; do
-  check "$role: decrypted YAML not on kubectl stdin" applied_exactly "$role"
+  check "$role: decrypted YAML not on kubectl stdin" piped_exactly apply "$role"
 done
 check "password in argv" no_pw_in_argv
 finish "apply pipes each decrypted file into kubectl apply"
@@ -410,7 +608,7 @@ new_case apply-none
 run -- apply
 check "want a failing exit" rc_fail
 check "output lacks 'run init first'" has "run init first"
-check "kubectl called" not_called "kubectl "
+check "kubectl apply called" not_called "kubectl apply"
 finish "apply without files"
 
 new_case apply-decrypt-fails
@@ -421,12 +619,13 @@ check "want a failing exit" rc_fail
 check "output lacks the sops error" has "fake decrypt failure"
 finish "apply fails when sops decrypt fails"
 
-# 13. No command or an unknown one: usage.
+# 14. No command or an unknown one: usage, which lists every command.
 for c in "" "fake-command"; do
   new_case "usage-${c:-none}"
   if [[ -z "$c" ]]; then run --; else run -- "$c"; fi
   check "want exit 2" rc_is 2
   check "output lacks the usage" has "usage: "
+  check "usage lacks the commands" has "init | rotate <role> | diff | apply"
   check "a tool was called" [ ! -s "$dir/calls" ]
   finish "usage: ${c:-no command}"
 done

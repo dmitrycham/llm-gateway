@@ -741,6 +741,9 @@ test("local CA: self-signed issuer signs the CA certificate, the CA issuer uses 
   assert_eq(cert.dig("metadata", "namespace"), "cert-manager", "Certificate namespace")
   assert_eq(cert.dig("spec", "isCA"), true, "Certificate isCA")
   assert_eq(cert.dig("spec", "secretName"), "llm-gateway-local-ca", "Certificate secretName")
+  # A renewal keeps the CA key, so the Ingress certificate verifies against the old and the
+  # renewed CA certificate alike.
+  assert_eq(cert.dig("spec", "privateKey", "rotationPolicy"), "Never", "Certificate privateKey.rotationPolicy")
   ref = cert.dig("spec", "issuerRef")
   assert_eq(ref, { "name" => "llm-gateway-selfsigned", "kind" => "ClusterIssuer", "group" => "cert-manager.io" },
             "Certificate issuerRef")

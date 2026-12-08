@@ -6,8 +6,9 @@
 #   recipient and a MAC, and hold only SOPS-encrypted values under data and stringData;
 # - a Secret anywhere else under deploy/k8s fails, encrypted or not: Secrets live in one place.
 #   YAML and JSON files are read (`kubectl ... -o json` writes the latter). Helm templates are Go
-#   templates, not YAML: any `kind: Secret` line in a templates/ directory fails (the chart
-#   creates no Secret; one added later must be decided on, not slip through).
+#   templates, not YAML: a plain `kind: Secret` line in a .yaml/.yml/.json file in a templates/
+#   directory fails (the chart creates no Secret; one added later must be decided on). A guard
+#   against mistakes, not a parser: a quoted key, a templated kind or a .tpl file gets past it.
 # - a duplicate key fails: the YAML loader keeps the last value, so `password: plain` followed
 #   by `password: ENC[...]` would otherwise pass with the plain line still in the file.
 # Usage: scripts/check-sops.rb [ROOT] (default: the repository root). Ruby 2.6 and later.

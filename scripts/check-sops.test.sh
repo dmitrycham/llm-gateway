@@ -327,17 +327,121 @@ extra=no_backtrace
 expect_fail "invalid YAML is reported per file, not as a crash" \
   "check-sops: $S/fake.sops.yaml: " "check-sops: deploy/k8s/other/broken.yaml: "
 
-# 13. Helm templates are skipped: a Secret (or Go template syntax) under templates/ passes.
-new_case helm-templates
+# 13. Helm templates are not parsed (Go templates), but a `kind: Secret` line in one fails.
+TPL="deploy/k8s/llm-gateway/templates"
+# A non-Secret Go template, which is no valid YAML, passes.
+go_template() {
+  printf '{{- if .Values.fake }}\napiVersion: v1\nkind: ConfigMap\nmetadata:\n'
+  printf '  name: {{ include "fake.fullname" . }}\ndata:\n  key: {{ .Values.fake | quote }}\n{{- end }}\n'
+}
+
+new_case helm-template-ok
 good_secret fake | put "$S/fake.sops.yaml"
+go_template | put "$TPL/configmap.yaml"
+# Added: a kind that only starts with Secret is not a Secret.
+printf 'apiVersion: secrets-store.csi.x-k8s.io/v1\nkind: SecretProviderClass\nmetadata:\n  name: {{ .Release.Name }}\n' |
+  put "$TPL/provider.yaml"
+expect_ok "non-Secret Go templates pass"
+
+for c in "go|{{- if .Values.fake }}\napiVersion: v1\nkind: Secret\nmetadata:\n  name: {{ .Release.Name }}\nstringData:\n  password: {{ .Values.fake | quote }}\n{{- end }}\n" \
+  "plain|apiVersion: v1\nkind: Secret\nmetadata:\n  name: fake\nstringData:\n  password: fake-plaintext\n" \
+  "double-quoted|apiVersion: v1\nkind: \"Secret\"\nmetadata:\n  name: fake\n" \
+  "single-quoted-commented|apiVersion: v1\nkind: 'Secret'  # fake comment\nmetadata:\n  name: fake\n" \
+  "indented-list-item|apiVersion: v1\nkind: List\nitems:\n  - apiVersion: v1\n    kind: Secret\n    metadata:\n      name: fake\n"; do
+  name="${c%%|*}"
+  new_case "helm-template-$name"
+  good_secret fake | put "$S/fake.sops.yaml"
+  go_template | put "$TPL/configmap.yaml"
+  # shellcheck disable=SC2059 # the fixture is the format: it holds only \n escapes.
+  printf "${c#*|}" | put "$TPL/secret.yml"
+  only_secret_named() { check "output names the good template" lacks "configmap.yaml"; }
+  extra=only_secret_named
+  expect_fail "a Secret in a helm template fails: $name" "$TPL/secret.yml: a Secret in a Helm template"
+done
+
+# The real chart passes on its own (its templates hold no Secret).
+new_case real-chart
+cp -R "$repo/deploy/k8s/llm-gateway" "$root/deploy/k8s/llm-gateway"
+expect_ok "the real chart passes"
+
+# 14. A duplicate key: the loader keeps the last value, so a plain value followed by an
+#     encrypted one would pass the other checks.
+new_case dup-secrets
 {
-  printf '{{- if .Values.fake }}\n'
-  secret_head '{{ include "fake.fullname" . }}'
-  printf 'stringData:\n  password: {{ .Values.fake | quote }}\n{{- end }}\n'
-} | put "deploy/k8s/llm-gateway/templates/secret.yaml"
-printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: fake\nstringData:\n  password: fake-plaintext\n' |
-  put "deploy/k8s/llm-gateway/templates/plain-secret.yaml"
-expect_ok "Secrets in helm templates are skipped"
+  secret_head fake
+  printf 'stringData:\n  password: fake-plaintext\n  password: %s\n' "$ENC_PASS"
+  sops_meta
+} | put "$S/fake.sops.yaml"
+expect_fail "duplicate key in a secrets file" "$S/fake.sops.yaml: duplicate key stringData.password"
+
+new_case dup-elsewhere
+good_secret fake | put "$S/fake.sops.yaml"
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: fake\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: fake-a\n  name: fake-b\n' |
+  put "deploy/k8s/other/configmaps.yaml"
+expect_fail "duplicate key in the second document of a manifest" \
+  "deploy/k8s/other/configmaps.yaml: duplicate key metadata.name"
+
+# Added: a duplicate top-level key, and one inside a list item of the sops metadata.
+new_case dup-top-level
+{
+  good_secret fake
+  printf 'stringData:\n  password: %s\n' "$ENC_PASS"
+} | put "$S/fake.sops.yaml"
+expect_fail "duplicate top-level key" "$S/fake.sops.yaml: duplicate key stringData"
+
+new_case dup-in-list
+good_secret fake | sed "s/^    - recipient: .*/&\\
+      recipient: $AGE_RECIPIENT/" | put "$S/fake.sops.yaml"
+if [[ "$(grep -c 'recipient:' "$root/$S/fake.sops.yaml")" -ne 2 ]]; then
+  echo "FAIL  fixture: dup-in-list has no duplicate recipient"
+  failures=$((failures + 1))
+fi
+expect_fail "duplicate key in a list item" "$S/fake.sops.yaml: duplicate key" "recipient"
+
+# Added: the same key in two different mappings is no duplicate.
+new_case same-key-different-maps
+{
+  secret_head fake
+  printf 'stringData:\n  name: %s\n' "$ENC_USER"
+  sops_meta
+} | put "$S/fake.sops.yaml"
+expect_ok "the same key in different mappings"
+
+# 15. JSON manifests under deploy/k8s are read too (kubectl -o json writes them).
+new_case json-secret
+good_secret fake | put "$S/fake.sops.yaml"
+printf '{\n    "apiVersion": "v1",\n    "kind": "Secret",\n    "metadata": {\n        "name": "fake-json"\n    },\n    "data": {\n        "password": "ZmFrZQ=="\n    }\n}\n' |
+  put "deploy/k8s/other/secret.json"
+expect_fail "a JSON Secret outside the secrets directory" \
+  "deploy/k8s/other/secret.json: Secret fake-json outside $S"
+
+new_case json-other
+good_secret fake | put "$S/fake.sops.yaml"
+printf '{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "fake"}, "data": {"key": "fake"}}\n' |
+  put "deploy/k8s/other/configmap.json"
+# Added: tab-indented JSON is valid JSON, and must not trip the YAML parser.
+printf '{\n\t"apiVersion": "v1",\n\t"kind": "ConfigMap",\n\t"metadata": {\n\t\t"name": "fake-tabs"\n\t}\n}\n' |
+  put "deploy/k8s/other/tabs.json"
+expect_ok "JSON non-Secret manifests pass"
+
+new_case json-invalid
+good_secret fake | put "$S/fake.sops.yaml"
+printf '{"apiVersion": "v1", "kind": "Secret",\n' | put "deploy/k8s/other/broken.json"
+extra=no_backtrace
+expect_fail "invalid JSON is reported, not a crash" "check-sops: deploy/k8s/other/broken.json: "
+
+# Added: duplicate keys in JSON.
+new_case json-dup
+good_secret fake | put "$S/fake.sops.yaml"
+printf '{"apiVersion": "v1", "kind": "ConfigMap", "kind": "Secret", "metadata": {"name": "fake"}}\n' |
+  put "deploy/k8s/other/dup.json"
+expect_fail "duplicate key in JSON" "deploy/k8s/other/dup.json: duplicate key kind"
+
+# Added: a JSON file in the secrets directory is not a SOPS file.
+new_case json-in-secrets
+good_secret fake | put "$S/fake.sops.yaml"
+printf '{"kind": "ConfigMap"}\n' | put "$S/fake.json"
+expect_fail "a JSON file in the secrets directory" "$S/fake.json: only <name>.sops.yaml files belong"
 
 # Added: no secrets directory and no manifests at all is not an error.
 new_case empty-tree
