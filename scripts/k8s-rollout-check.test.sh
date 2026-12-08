@@ -33,8 +33,9 @@ trap cleanup EXIT
 REAL_SLEEP="$(command -v sleep)"
 REAL_MKTEMP="$(command -v mktemp)"
 export REAL_SLEEP REAL_MKTEMP
-# Every case sets its own key; none may come from the caller's environment.
-unset GATEWAY_API_KEY
+# Nothing may come from the caller's environment: every case sets its own key, the checks expect
+# the script's defaults for the rest, and the stub modes are set per case.
+unset GATEWAY_API_KEY BASE_URL NAMESPACE DEPLOYMENT ROLLOUT_TIMEOUT STUB_CURL STUB_KUBECTL
 key="test-key-$$"
 
 mkdir -p "$work/bin"
