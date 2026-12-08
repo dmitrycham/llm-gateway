@@ -501,6 +501,21 @@ A rollback does not run the migrations Job and does not undo migrations: the pre
 version runs on the newer schema. So every migration must keep the previous release working
 (expand first, contract in a later release).
 
+**Changing the certificate's usages.** ingress-shim sets the Certificate's `usages` from the
+Ingress annotation `cert-manager.io/usages` only when it creates the Certificate, and
+cert-manager does not reissue a certificate just because a usage is missing. After changing
+that annotation on a running release (as LGW-50 did, adding `server auth` for Apple's
+verifier), delete both; ingress-shim recreates the Certificate and a new certificate is issued
+within seconds (Traefik serves its default certificate meanwhile):
+
+```sh
+kubectl -n llm-gateway delete certificate llm-gateway-tls
+```
+
+```sh
+kubectl -n llm-gateway delete secret llm-gateway-tls
+```
+
 **Rotate a role's password.** `rotate` writes a new random password into the role's file
 (`sops set`, the value through stdin). `make k8s-secrets` applies it, and CloudNativePG changes
 the role at once (`cnpg.io/reload` label; for managed roles and the `initdb` owner alike).
