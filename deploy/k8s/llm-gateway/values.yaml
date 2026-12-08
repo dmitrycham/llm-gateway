@@ -1,0 +1,87 @@
+# Defaults are for the local k3s VM (docs/runbooks/ops-local.md).
+
+image:
+  # Prepended to llm-gateway-<service>. Empty: images imported into k3s by `make k8s-images`
+  # (docker.io/library/... in containerd). For a registry, e.g. "ghcr.io/<owner>/".
+  prefix: ""
+  # Required: the git commit the images were built from (`make k8s-images` prints it).
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# The CloudNativePG cluster from deploy/k8s/postgres/cluster.yaml. Its Secrets are created by
+# the runbook, not by this chart.
+database:
+  # The read-write service follows the primary after a failover.
+  host: llm-gateway-db-rw
+  port: 5432
+  name: llm_gateway
+  # verify-full checks the server certificate against the CNPG CA below (_helpers.tpl).
+  sslmode: verify-full
+  # Created by CNPG with the cluster: <cluster>-ca. The chart mounts only its ca.crt key.
+  caSecret: llm-gateway-db-ca
+  secrets:
+    migrator: llm-gateway-db-migrator
+    gatewayService: llm-gateway-db-gateway-service
+
+# OTLP/HTTP endpoint for traces; empty means no export (observability moves into the cluster
+# in a later task).
+otel:
+  endpoint: ""
+
+gateway:
+  replicas: 2
+  # ollama or mock: picks the embedded model catalog. Ollama on the Mac is not reachable from
+  # k3s yet, so the default is mock.
+  llmProvider: mock
+  ollamaBaseUrl: ""
+  mockChunkDelay: 20ms
+  # Whole seconds, so the chart can add them up into the grace period
+  # (llm-gateway.gatewayGracePeriodSeconds in _helpers.tpl).
+  maxDeadlineSeconds: 60
+  shutdownDelaySeconds: 5
+  # Starting points until the k6 test measures real use. No CPU limits anywhere: throttling
+  # would stretch streamed replies and probes; the memory limits catch leaks.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+goApi:
+  replicas: 1
+  logLevel: info
+  # GO_API_SHUTDOWN_TIMEOUT: the drain and the trace flush each get this long.
+  shutdownTimeoutSeconds: 15
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+aiService:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+migrations:
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+# Traefik ships with k3s. HTTP only for now; TLS comes with SOPS in a later task.
+ingress:
+  enabled: true
+  className: traefik
+  # OrbStack resolves <machine>.orb.local from the Mac. Empty: match any host.
+  host: k3s.orb.local

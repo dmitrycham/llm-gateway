@@ -1,0 +1,102 @@
+# The application database under CloudNativePG (ADR-014). It is applied by the runbook, not by
+# the app chart: `helm uninstall` must never touch the database, and the chart's migrations hook
+# needs this cluster to exist first. One instance for now; the replica and the Barman Cloud
+# backups come in their own task.
+#
+# This replaces infra/compose/postgres/initdb/10-roles.sh: the same roles, database owner and
+# extensions, created by the operator (the extensions by the Database resource at the end).
+# Every Secret named here is created by the runbook (docs/runbooks/ops-local.md) as
+# kubernetes.io/basic-auth, with the role name as username.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: llm-gateway-db
+  namespace: llm-gateway
+spec:
+  instances: 1
+
+  imageCatalogRef:
+    apiGroup: postgresql.cnpg.io
+    kind: ClusterImageCatalog
+    name: postgresql-minimal-trixie
+    major: 18
+
+  # Nothing in the application needs the postgres superuser over the network.
+  enableSuperuserAccess: false
+
+  postgresql:
+    extensions:
+      # Resolved from the catalog (image-catalog.yaml); mounted as an image volume.
+      - name: pgvector
+
+  bootstrap:
+    initdb:
+      database: llm_gateway
+      # migrator owns the database, so it may CREATE SCHEMA; migrations then own every object.
+      owner: migrator
+      secret:
+        name: llm-gateway-db-migrator
+      # Runs once, as the superuser, in llm_gateway. The managed roles below are created by the
+      # instance manager after bootstrap, so CONNECT is granted to a group role they join
+      # rather than to them by name.
+      postInitApplicationSQL:
+        - REVOKE ALL ON DATABASE llm_gateway FROM PUBLIC
+        - CREATE ROLE db_connect NOLOGIN
+        - GRANT CONNECT ON DATABASE llm_gateway TO db_connect
+
+  # Service roles own nothing: they get row access through migration grants only.
+  managed:
+    roles:
+      - name: app_service
+        login: true
+        inRoles: [db_connect]
+        passwordSecret:
+          name: llm-gateway-db-app-service
+      - name: ai_service
+        login: true
+        inRoles: [db_connect]
+        passwordSecret:
+          name: llm-gateway-db-ai-service
+      - name: ai_worker
+        login: true
+        inRoles: [db_connect]
+        passwordSecret:
+          name: llm-gateway-db-ai-worker
+      # The gateway schema holds budgets, usage and generation results (ADR-003, ADR-009).
+      - name: gateway_service
+        login: true
+        inRoles: [db_connect]
+        passwordSecret:
+          name: llm-gateway-db-gateway-service
+
+  storage:
+    # k3s's local-path provisioner: the data lives on the VM's disk.
+    storageClass: local-path
+    size: 5Gi
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+---
+# Creates the extensions once the instance runs. Not in postInitApplicationSQL: the CNPG docs
+# install image-volume extensions (pgvector) through this resource, and do not promise that the
+# bootstrap job mounts them. The runbook waits for status.applied before the first deploy.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: llm-gateway-db-llm-gateway
+  namespace: llm-gateway
+spec:
+  cluster:
+    name: llm-gateway-db
+  name: llm_gateway
+  owner: migrator
+  # Deleting this resource must never drop the database.
+  databaseReclaimPolicy: retain
+  extensions:
+    # vector: ai.chunk_embeddings (spec §8.2); citext: app.users.email (spec §8.1).
+    - name: vector
+    - name: citext

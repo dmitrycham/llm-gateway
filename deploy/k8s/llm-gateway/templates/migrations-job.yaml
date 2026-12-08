@@ -1,0 +1,68 @@
+{{- $name := include "llm-gateway.fullname" . -}}
+{{- $component := dict "ctx" $ "component" "migrations" -}}
+{{- $db := .Values.database -}}
+# Applies app, then ai (spec §8.4), then gateway migrations as migrator before every install
+# and upgrade (ADR-014); the release waits for it, so new pods never start on an old schema.
+# A failed Job is kept for `kubectl logs`; the next run replaces it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-migrations
+  labels:
+    {{- include "llm-gateway.labels" $component | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "llm-gateway.labels" $component | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "llm-gateway.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "llm-gateway.image" (dict "ctx" $ "name" "migrations") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            # lib/pq reads these, so the password stays out of the URL (as in compose.yaml).
+            - name: PGDATABASE
+              value: {{ $db.name | quote }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $db.secrets.migrator }}
+                  key: password
+            - name: DB_HOST
+              value: {{ printf "%s:%v" $db.host $db.port | quote }}
+            - name: DB_TLS_PARAMS
+              value: {{ include "llm-gateway.dbTlsParams" . | quote }}
+          # The same loop as the Compose migrate service (compose.yaml): keep the two in step.
+          # One version table per schema in public: schema_migrations_<schema>.
+          command: [/bin/sh, -euc]
+          args:
+            - |
+              for schema in app ai gateway; do
+                echo "migrate: $schema"
+                migrate -path "/migrations/$schema" -database \
+                  "postgres://migrator@${DB_HOST}?${DB_TLS_PARAMS}&search_path=public&x-migrations-table=schema_migrations_$schema" \
+                  up
+              done
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+          securityContext:
+            {{- include "llm-gateway.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - {{ include "llm-gateway.dbCaVolumeMount" . | nindent 14 | trim }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        - {{ include "llm-gateway.dbCaVolume" . | nindent 10 | trim }}

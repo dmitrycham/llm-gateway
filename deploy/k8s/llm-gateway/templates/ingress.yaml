@@ -1,0 +1,33 @@
+{{- if .Values.ingress.enabled -}}
+{{- $name := include "llm-gateway.fullname" . -}}
+# HTTP only for now; TLS and the SSE-through-Ingress check come in later tasks.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "llm-gateway.labels" (dict "ctx" $ "component" "ingress") | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - {{- with .Values.ingress.host }}
+      host: {{ . | quote }}
+      {{- end }}
+      http:
+        paths:
+          # The OpenAI-compatible API (ADR-013).
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $name }}-gateway
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $name }}-go-api
+                port:
+                  name: http
+{{- end }}

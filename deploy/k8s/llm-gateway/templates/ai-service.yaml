@@ -1,0 +1,87 @@
+{{- $name := include "llm-gateway.fullname" . -}}
+{{- $component := dict "ctx" $ "component" "ai-service" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-ai-service
+  labels:
+    {{- include "llm-gateway.labels" $component | nindent 4 }}
+spec:
+  replicas: {{ .Values.aiService.replicas }}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      {{- include "llm-gateway.selectorLabels" $component | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        {{- include "llm-gateway.labels" $component | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      # preStop (5s) plus uvicorn's own shutdown; the default 30s covers today's short requests.
+      terminationGracePeriodSeconds: 35
+      securityContext:
+        {{- include "llm-gateway.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: ai-service
+          image: {{ include "llm-gateway.image" (dict "ctx" $ "name" "ai-service") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: {{ $name }}-ai-service
+          # uvicorn stops accepting at once on SIGTERM: keep serving until the endpoint is gone.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          # Ready only when Postgres answers and the gateway is ready (ai_service/api/health.py).
+          readinessProbe:
+            httpGet:
+              path: /internal/health/ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /internal/health/live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.aiService.resources | nindent 12 }}
+          securityContext:
+            {{- include "llm-gateway.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            # The root filesystem is read-only; Python libraries may still want a temp dir.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-ai-service
+  labels:
+    {{- include "llm-gateway.labels" $component | nindent 4 }}
+spec:
+  selector:
+    {{- include "llm-gateway.selectorLabels" $component | nindent 4 }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

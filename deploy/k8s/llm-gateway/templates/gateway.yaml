@@ -1,0 +1,107 @@
+{{- $name := include "llm-gateway.fullname" . -}}
+{{- $component := dict "ctx" $ "component" "gateway" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-gateway
+  labels:
+    {{- include "llm-gateway.labels" $component | nindent 4 }}
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      {{- include "llm-gateway.selectorLabels" $component | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A new pod is ready before an old one stops, so a rollout never lowers capacity.
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        {{- include "llm-gateway.labels" $component | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      # The gateway pauses and drains itself on SIGTERM (no preStop): see _helpers.tpl.
+      terminationGracePeriodSeconds: {{ include "llm-gateway.gatewayGracePeriodSeconds" . }}
+      securityContext:
+        {{- include "llm-gateway.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: gateway
+          image: {{ include "llm-gateway.image" (dict "ctx" $ "name" "gateway") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: internal
+              containerPort: 8081
+          envFrom:
+            - configMapRef:
+                name: {{ $name }}-gateway
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.secrets.gatewayService }}
+                  key: password
+          # Fails at once on SIGTERM (503 shutting_down), and when Postgres is unreachable.
+          readinessProbe:
+            httpGet:
+              path: /internal/health/ready
+              port: internal
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /internal/health/live
+              port: internal
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          securityContext:
+            {{- include "llm-gateway.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - {{ include "llm-gateway.dbCaVolumeMount" . | nindent 14 | trim }}
+      volumes:
+        - {{ include "llm-gateway.dbCaVolume" . | nindent 10 | trim }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-gateway
+  labels:
+    {{- include "llm-gateway.labels" $component | nindent 4 }}
+spec:
+  selector:
+    {{- include "llm-gateway.selectorLabels" $component | nindent 4 }}
+  ports:
+    # OpenAI-compatible API, behind the Ingress.
+    - name: http
+      port: 8080
+      targetPort: http
+    # Probes and /metrics; in-cluster only (ai-service readiness, Prometheus later).
+    - name: internal
+      port: 8081
+      targetPort: internal
+{{- /* With one replica a PDB would block every node drain. */}}
+{{- if gt (int .Values.gateway.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}-gateway
+  labels:
+    {{- include "llm-gateway.labels" $component | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "llm-gateway.selectorLabels" $component | nindent 6 }}
+{{- end }}
