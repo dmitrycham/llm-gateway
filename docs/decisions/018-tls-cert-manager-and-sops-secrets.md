@@ -22,7 +22,9 @@ public name, where an ACME issuer (Let's Encrypt) is the normal choice. API keys
 `ClusterIssuer` signs one CA certificate, and a CA `ClusterIssuer` (`llm-gateway-local-ca`)
 signs the Ingress certificate (`deploy/k8s/cert-manager/local-ca.yaml`). The chart's Ingress
 has a `tls` block for its host and the annotation `cert-manager.io/cluster-issuer`, so
-cert-manager's ingress-shim creates and renews the certificate. Both are values:
+cert-manager's ingress-shim creates and renews the certificate. It also asks for the
+`server auth` extended key usage (`cert-manager.io/usages`): ingress-shim leaves it out by
+default, and Apple's verifier rejects a server certificate without it. Both are values:
 `ingress.tls.enabled`, `ingress.tls.clusterIssuer`, `ingress.tls.secretName`. Phase 3 only
 names another issuer. TLS ends at Traefik; traffic to the pods stays plain HTTP inside the
 cluster. Traefik redirects HTTP to HTTPS on its `web` entry point, set cluster-wide with a k3s

@@ -15,6 +15,10 @@ metadata:
   annotations:
     # cert-manager's ingress-shim creates the Certificate for spec.tls (ADR-018).
     cert-manager.io/cluster-issuer: {{ $tls.clusterIssuer | quote }}
+    # ingress-shim requests only "digital signature, key encipherment" by default, with no
+    # extended key usage. Apple's verifier (macOS curl, Safari, Chrome on macOS) rejects a TLS
+    # server certificate without serverAuth, even when the CA is trusted.
+    cert-manager.io/usages: "digital signature,key encipherment,server auth"
   {{- end }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
