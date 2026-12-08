@@ -503,8 +503,26 @@ test("ingress with an empty host matches any host") do
 end
 
 # TLS (ADR-018): cert-manager's ingress-shim issues the certificate named in spec.tls, signed by
-# the ClusterIssuer in the annotation.
+# the ClusterIssuer in the annotation, with the key usages in the usages annotation.
 ISSUER_ANNOTATION = "cert-manager.io/cluster-issuer"
+USAGES_ANNOTATION = "cert-manager.io/usages"
+USAGES = "digital signature,key encipherment,server auth"
+
+# The usages annotation as a list. Apple's verifier (macOS curl, Safari) rejects a server
+# certificate without the serverAuth extended key usage, which ingress-shim leaves out by default.
+def usages(ing)
+  value = ing.dig("metadata", "annotations", USAGES_ANNOTATION)
+  assert(value.is_a?(String), "#{USAGES_ANNOTATION} is not a string: #{value.inspect}")
+  value.split(",").map(&:strip)
+end
+
+def assert_no_cert_manager_annotations(ing)
+  ann = ing.dig("metadata", "annotations") || {}
+  [ISSUER_ANNOTATION, USAGES_ANNOTATION].each do |key|
+    assert(!ann.key?(key), "#{key} rendered: #{ann[key].inspect}")
+  end
+  assert(!ing["metadata"].key?("annotations"), "annotations rendered: #{ann.inspect}")
+end
 
 [
   ["defaults", {}, "llm-gateway", "llm-gateway", "llm-gateway-local-ca", "llm-gateway-tls"],
@@ -520,27 +538,36 @@ ISSUER_ANNOTATION = "cert-manager.io/cluster-issuer"
 ].each do |name, sets, release, full, issuer, secret, host = "k3s.orb.local"|
   test("ingress TLS: #{name}") do
     ing = render(sets, release: release).find("Ingress", full)
-    assert_eq(ing.dig("metadata", "annotations"), { ISSUER_ANNOTATION => issuer }, "annotations")
+    assert_eq(ing.dig("metadata", "annotations"), { ISSUER_ANNOTATION => issuer, USAGES_ANNOTATION => USAGES },
+              "annotations")
+    assert(usages(ing).include?("server auth"), "#{USAGES_ANNOTATION} lacks server auth: #{usages(ing)}")
     assert_eq(ing.dig("spec", "tls"), [{ "hosts" => [host], "secretName" => secret }], "spec.tls")
     # The certificate's name is the name the rule matches.
     assert_eq(ing.dig("spec", "rules", 0, "host"), host, "rule host")
   end
 end
 
-test("ingress TLS: empty clusterIssuer keeps spec.tls without the cert-manager annotation") do
+test("ingress TLS: empty clusterIssuer keeps spec.tls without the cert-manager annotations") do
   ing = render({ "ingress.tls.clusterIssuer" => "" }).find("Ingress", "llm-gateway")
-  assert(!ing["metadata"].key?("annotations"), "annotations rendered: #{ing.dig('metadata', 'annotations').inspect}")
+  assert_no_cert_manager_annotations(ing)
   assert_eq(ing.dig("spec", "tls"), [{ "hosts" => ["k3s.orb.local"], "secretName" => "llm-gateway-tls" }],
             "spec.tls")
 end
 
-test("ingress TLS: tls.enabled=false renders no spec.tls and no cert-manager annotation") do
+test("ingress TLS: tls.enabled=false renders no spec.tls and no cert-manager annotations") do
   ing = render({ "ingress.tls.enabled" => false }).find("Ingress", "llm-gateway")
   assert(!ing["spec"].key?("tls"), "spec.tls rendered: #{ing.dig('spec', 'tls').inspect}")
-  assert(!ing["metadata"].key?("annotations"), "annotations rendered: #{ing.dig('metadata', 'annotations').inspect}")
+  assert_no_cert_manager_annotations(ing)
   # Added: the HTTP rule itself is unchanged.
   assert_eq(ing.dig("spec", "rules", 0, "host"), "k3s.orb.local", "rule host")
   assert_eq(ingress_backends(ing).length, 2, "paths")
+end
+
+# Added: the usages keep the ones ingress-shim asks for by default, each exactly once.
+test("ingress TLS: usages add server auth to ingress-shim's defaults") do
+  list = usages(render.find("Ingress", "llm-gateway"))
+  assert_eq(list.sort, ["digital signature", "key encipherment", "server auth"], "usages")
+  assert_eq(list.uniq.length, list.length, "duplicate usages: #{list}")
 end
 
 test("render fails: ingress TLS on with an empty host") do
