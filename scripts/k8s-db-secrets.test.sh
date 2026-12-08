@@ -12,11 +12,11 @@
 # - openssl: prints $STUB_PW (STUB_OPENSSL=bad: a value that is not 48 hex digits).
 # - kubectl config current-context prints fake-context (STUB_CONTEXT=fail: exit 1).
 # - kubectl get namespace prints namespace/<ns> (STUB_NS=missing: NotFound, exit 1).
-# - kubectl get clusters.postgresql.cnpg.io: STUB_CNPG=absent (default) prints nothing, exists
-#   prints the Cluster's name, fail exits 1.
-# - kubectl get secret: STUB_KUBECTL=none prints nothing (no Secret), live prints the base64 of
-#   fake-live-<secret name> for every role, live-some only for migrator and gateway-service,
-#   quote a password with a double quote, fail exits 1.
+# - kubectl get clusters.postgresql.cnpg.io (mode in STUB_CNPG): absent (default) prints
+#   nothing, exists prints the Cluster's name, fail exits 1.
+# - kubectl get secret (mode in STUB_KUBECTL): none prints nothing (no Secret), live prints the
+#   base64 of fake-live-<secret name> for every role, live-some only for migrator and
+#   gateway-service, quote a password with a double quote, fail exits 1.
 # - kubectl apply saves its stdin to $STUB_DIR/apply.<n>; kubectl diff saves it to
 #   $STUB_DIR/diff.<n> and exits with the n-th word of STUB_DIFF (0 when there is none),
 #   printing a fake diff on exit 1.

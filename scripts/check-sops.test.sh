@@ -443,6 +443,44 @@ good_secret fake | put "$S/fake.sops.yaml"
 printf '{"kind": "ConfigMap"}\n' | put "$S/fake.json"
 expect_fail "a JSON file in the secrets directory" "$S/fake.json: only <name>.sops.yaml files belong"
 
+# 16. A Secret at any depth of a document counts, not only at the top level.
+new_case list-yaml
+good_secret fake | put "$S/fake.sops.yaml"
+printf 'apiVersion: v1\nkind: List\nitems:\n  - apiVersion: v1\n    kind: ConfigMap\n    metadata:\n      name: fake-cm\n  - apiVersion: v1\n    kind: Secret\n    metadata:\n      name: fake-listed\n    data:\n      password: ZmFrZQ==\n' |
+  put "deploy/k8s/other/list.yaml"
+only_listed_secret() { check "output names the ConfigMap" lacks "fake-cm"; }
+extra=only_listed_secret
+expect_fail "a Secret in a YAML List" "deploy/k8s/other/list.yaml: Secret fake-listed outside $S"
+
+# The shape of `kubectl get secrets -o json`.
+new_case list-json
+good_secret fake | put "$S/fake.sops.yaml"
+printf '{\n    "apiVersion": "v1",\n    "items": [\n        {\n            "apiVersion": "v1",\n            "data": {\n                "password": "ZmFrZQ=="\n            },\n            "kind": "Secret",\n            "metadata": {\n                "name": "fake-json-listed",\n                "namespace": "llm-gateway"\n            },\n            "type": "Opaque"\n        }\n    ],\n    "kind": "List",\n    "metadata": {\n        "resourceVersion": ""\n    }\n}\n' |
+  put "deploy/k8s/other/secrets.json"
+expect_fail "a Secret in a JSON List (kubectl get secrets -o json)" \
+  "deploy/k8s/other/secrets.json: Secret fake-json-listed outside $S"
+
+new_case list-two
+good_secret fake | put "$S/fake.sops.yaml"
+printf 'apiVersion: v1\nkind: List\nitems:\n  - apiVersion: v1\n    kind: Secret\n    metadata:\n      name: fake-one\n  - apiVersion: v1\n    kind: Secret\n    metadata:\n      name: fake-two\n' |
+  put "deploy/k8s/other/list.yaml"
+expect_fail "a List with two Secrets reports both" \
+  "deploy/k8s/other/list.yaml: Secret fake-one outside $S" "deploy/k8s/other/list.yaml: Secret fake-two outside $S"
+
+new_case list-no-secret
+good_secret fake | put "$S/fake.sops.yaml"
+printf 'apiVersion: v1\nkind: List\nitems:\n  - apiVersion: v1\n    kind: ConfigMap\n    metadata:\n      name: fake-a\n    data:\n      kind: Secretish\n  - apiVersion: v1\n    kind: Service\n    metadata:\n      name: fake-b\n' |
+  put "deploy/k8s/other/list.yaml"
+printf '{"apiVersion": "v1", "kind": "List", "items": [{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "fake-c"}}]}\n' |
+  put "deploy/k8s/other/list.json"
+expect_ok "Lists without a Secret pass"
+
+new_case nested-deeper
+good_secret fake | put "$S/fake.sops.yaml"
+printf 'apiVersion: fake.example.test/v1\nkind: Wrapper\nmetadata:\n  name: fake-wrapper\nspec:\n  template:\n    resources:\n      - manifest:\n          apiVersion: v1\n          kind: Secret\n          metadata:\n            name: fake-nested\n          stringData:\n            password: fake-plaintext\n' |
+  put "deploy/k8s/other/wrapper.yaml"
+expect_fail "a Secret nested deep in a wrapper" "deploy/k8s/other/wrapper.yaml: Secret fake-nested outside $S"
+
 # Added: no secrets directory and no manifests at all is not an error.
 new_case empty-tree
 rmdir "$root/$S"
