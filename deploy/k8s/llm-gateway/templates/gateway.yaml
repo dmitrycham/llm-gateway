@@ -67,6 +67,10 @@ spec:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
           securityContext:
             {{- include "llm-gateway.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - {{ include "llm-gateway.dbCaVolumeMount" . | nindent 14 | trim }}
+      volumes:
+        - {{ include "llm-gateway.dbCaVolume" . | nindent 10 | trim }}
 ---
 apiVersion: v1
 kind: Service

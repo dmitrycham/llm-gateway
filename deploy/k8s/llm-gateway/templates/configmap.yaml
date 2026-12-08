@@ -14,7 +14,7 @@ data:
   # Readiness dials this address, not the DSN host: both come from database.*.
   GATEWAY_POSTGRES_ADDR: {{ printf "%s:%v" $db.host $db.port | quote }}
   # No password in the URL: pgx reads PGPASSWORD.
-  GATEWAY_DATABASE_URL: {{ printf "postgres://gateway_service@%s:%v/%s?sslmode=%s&connect_timeout=3" $db.host $db.port $db.name $db.sslmode | quote }}
+  GATEWAY_DATABASE_URL: {{ printf "postgres://gateway_service@%s:%v/%s?%s&connect_timeout=3" $db.host $db.port $db.name (include "llm-gateway.dbTlsParams" .) | quote }}
   LLM_PROVIDER: {{ .Values.gateway.llmProvider | quote }}
   {{- with .Values.gateway.ollamaBaseUrl }}
   GATEWAY_OLLAMA_BASE_URL: {{ . | quote }}

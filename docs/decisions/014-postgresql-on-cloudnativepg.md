@@ -54,6 +54,10 @@ WAL archiving use the Barman Cloud Plugin.
   service roles join, because managed roles are created after bootstrap. The extensions
   come from a CNPG `Database` resource, the documented way to install image-volume
   extensions. This replaces the Compose init script.
+- **Client TLS.** Clients connect with `sslmode=verify-full` against the cluster's CA
+  (the `<cluster>-ca` Secret that CNPG creates; only its `ca.crt` key is mounted, never
+  `ca.key`). With `require` a client encrypts but accepts any server, and a server it
+  cannot verify can ask for the password in clear text.
 - **Migrations** run as a Kubernetes Job in the deploy pipeline with the `migrator`
   role, as in Compose. `postgres-exporter` metrics go to Prometheus (ADR-011).
 - **PgBouncer** (CNPG `Pooler`) is added only if the k6 load test shows that

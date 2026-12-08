@@ -150,6 +150,8 @@ end
    "gateway.maxDeadlineSeconds must be 1 or more"],
   ["zero go-api shutdown timeout", { "image.tag" => TAG, "goApi.shutdownTimeoutSeconds" => 0 },
    "goApi.shutdownTimeoutSeconds must be 1 or more"],
+  ["empty database CA Secret", { "image.tag" => TAG, "database.caSecret" => "" },
+   "database.caSecret is required"],
 ].each do |name, sets, message|
   test("render fails: #{name}") do
     _, err, status = helm_template(sets)
@@ -182,14 +184,45 @@ test("migrations job is a hook with the migrator secret and the schema loop") do
   assert(!script.include?("PGPASSWORD") && !script.match?(/migrator:[^@]*@/), "password in the URL:\n#{script}")
 end
 
-test("migrations job: database address and sslmode follow database.*") do
-  m = render("database.host" => "pg.example", "database.port" => 6543, "database.name" => "other",
-             "database.sslmode" => "verify-full", "database.secrets.migrator" => "my-migrator")
-  c = container(pod_spec(m, "Job", "llm-gateway-migrations"), "migrate")
-  assert_eq(env_var(c, "DB_HOST")["value"], "pg.example:6543", "DB_HOST")
-  assert_eq(env_var(c, "DB_SSLMODE")["value"], "verify-full", "DB_SSLMODE")
-  assert_eq(env_var(c, "PGDATABASE")["value"], "other", "PGDATABASE")
-  assert_eq(env_var(c, "PGPASSWORD").dig("valueFrom", "secretKeyRef", "name"), "my-migrator", "PGPASSWORD secret")
+# The URL the migrations loop builds for one schema, with the Job's env filled in as the shell
+# would; a variable without a literal env value fails the test.
+def migrations_url(container, schema)
+  script = (container["command"] + container["args"]).join("\n")
+  template = script[%r{"(postgres://[^"]+)"}, 1] || raise(Failure, "no postgres:// URL in:\n#{script}")
+  url = template.gsub(/\$\{(\w+)\}|\$(\w+)/) do
+    var = Regexp.last_match(1) || Regexp.last_match(2)
+    next schema if var == "schema"
+
+    env_var(container, var)["value"] || raise(Failure, "env #{var} has no literal value")
+  end
+  URI.parse(url)
+end
+
+CA_DIR = "/etc/postgres-ca"
+CA_FILE = "#{CA_DIR}/ca.crt"
+
+# Database settings shared by the gateway and the migrations Job: defaults, then overrides.
+DB_CASES = [
+  ["defaults", {}, "llm-gateway-db-rw", 5432, "llm_gateway", "verify-full", "llm-gateway-db-migrator"],
+  ["custom database", { "database.host" => "pg.example", "database.port" => 6543, "database.name" => "other",
+                        "database.sslmode" => "require", "database.secrets.migrator" => "my-migrator" },
+   "pg.example", 6543, "other", "require", "my-migrator"],
+].freeze
+
+DB_CASES.each do |name, sets, host, port, db, sslmode, secret|
+  test("migrations job database URL: #{name}") do
+    c = container(pod_spec(render(sets), "Job", "llm-gateway-migrations"), "migrate")
+    url = migrations_url(c, "ai")
+    assert_eq([url.scheme, url.user, url.host, url.port], ["postgres", "migrator", host, port], "URL")
+    assert(url.password.nil?, "URL carries a password")
+    query = URI.decode_www_form(url.query).to_h
+    assert_eq(query["sslmode"], sslmode, "URL sslmode")
+    assert_eq(query["sslrootcert"], CA_FILE, "URL sslrootcert")
+    assert_eq(query["search_path"], "public", "URL search_path")
+    assert_eq(query["x-migrations-table"], "schema_migrations_ai", "URL x-migrations-table")
+    assert_eq(env_var(c, "PGDATABASE")["value"], db, "PGDATABASE")
+    assert_eq(env_var(c, "PGPASSWORD").dig("valueFrom", "secretKeyRef", "name"), secret, "PGPASSWORD secret")
+  end
 end
 
 # 5. Hardening on every pod and container.
@@ -263,11 +296,7 @@ test("gateway: replicas, rollout, probes and database secret") do
   assert_eq(c.dig("envFrom", 0, "configMapRef", "name"), "llm-gateway-gateway", "envFrom ConfigMap")
 end
 
-[
-  ["defaults", {}, "llm-gateway-db-rw", 5432, "llm_gateway", "require"],
-  ["custom database", { "database.host" => "pg.example", "database.port" => 6543, "database.name" => "other",
-                        "database.sslmode" => "verify-full" }, "pg.example", 6543, "other", "verify-full"],
-].each do |name, sets, host, port, db, sslmode|
+DB_CASES.each do |name, sets, host, port, db, sslmode, _|
   test("gateway database settings: #{name}") do
     cm = render(sets).config("llm-gateway-gateway")
     assert_eq(cm["GATEWAY_POSTGRES_ADDR"], "#{host}:#{port}", "GATEWAY_POSTGRES_ADDR")
@@ -277,6 +306,52 @@ end
     assert(url.password.nil?, "DSN carries a password")
     query = URI.decode_www_form(url.query).to_h
     assert_eq(query["sslmode"], sslmode, "DSN sslmode")
+    assert_eq(query["sslrootcert"], CA_FILE, "DSN sslrootcert")
+  end
+end
+
+# Database CA: the CNPG <cluster>-ca Secret also holds the CA's private key (ca.key), so only
+# ca.crt may reach a pod, and only the pods that open SQL connections get it.
+[
+  ["default Secret", {}, "llm-gateway-db-ca"],
+  ["custom Secret", { "database.caSecret" => "my-ca" }, "my-ca"],
+].each do |name, sets, ca_secret|
+  test("database CA volume: #{name}") do
+    m = render(sets)
+    sql = { "Deployment/llm-gateway-gateway" => "gateway", "Job/llm-gateway-migrations" => "migrate" }
+    seen = []
+    m.workloads.each do |d, spec|
+      where = "#{d['kind']}/#{d.dig('metadata', 'name')}"
+      volumes = spec["volumes"] || []
+      # No volume may project a whole Secret, or any key but ca.crt.
+      volumes.each do |v|
+        sources = [v["secret"]] + (v.dig("projected", "sources") || []).map { |src| src["secret"] }
+        sources.compact.each do |sec|
+          keys = (sec["items"] || []).map { |i| i["key"] }
+          assert_eq(keys, ["ca.crt"], "#{where} volume #{v['name']}: Secret keys")
+        end
+      end
+      mounting = ((spec["initContainers"] || []) + spec["containers"]).select do |c|
+        (c["volumeMounts"] || []).any? { |vm| vm["name"] == "postgres-ca" }
+      end
+      ca = volumes.find { |v| v["name"] == "postgres-ca" }
+      unless sql.key?(where)
+        assert(ca.nil? && mounting.empty?, "#{where} has the database CA but opens no SQL connection")
+        next
+      end
+      seen << where
+      assert(ca, "#{where}: no postgres-ca volume")
+      assert_eq(ca.dig("secret", "secretName"), ca_secret, "#{where} CA secretName")
+      assert_eq(ca.dig("secret", "items"), [{ "key" => "ca.crt", "path" => "ca.crt" }], "#{where} CA items")
+      assert_eq(mounting.map { |c| c["name"] }, [sql[where]], "#{where}: containers mounting the CA")
+      mounts = mounting.first["volumeMounts"].select { |vm| vm["name"] == "postgres-ca" }
+      assert_eq(mounts, [{ "name" => "postgres-ca", "mountPath" => CA_DIR, "readOnly" => true }],
+                "#{where} CA mount")
+      # The URL's sslrootcert is the mounted file.
+      assert_eq("#{mounts.first['mountPath']}/#{ca.dig('secret', 'items', 0, 'path')}", CA_FILE,
+                "#{where}: mounted CA file")
+    end
+    assert_eq(seen.sort, sql.keys.sort, "pods with the database CA")
   end
 end
 
@@ -347,12 +422,56 @@ test("Services and ConfigMap references match the Deployments") do
   end
 end
 
-# 10. Ingress.
 def ingress_backends(ing)
   ing.dig("spec", "rules", 0, "http", "paths").map do |p|
     [p["path"], p["pathType"], p.dig("backend", "service", "name"), p.dig("backend", "service", "port", "name")]
   end
 end
+
+# Object names: Kubernetes allows 63 characters (a DNS label) for Services and Jobs, and the
+# chart appends up to 11 ("-ai-service", "-migrations") to the release-scoped base name.
+DEFAULT_NAMES = %w[
+  ConfigMap/llm-gateway-ai-service ConfigMap/llm-gateway-gateway ConfigMap/llm-gateway-go-api
+  Deployment/llm-gateway-ai-service Deployment/llm-gateway-gateway Deployment/llm-gateway-go-api
+  Ingress/llm-gateway Job/llm-gateway-migrations PodDisruptionBudget/llm-gateway-gateway
+  Service/llm-gateway-ai-service Service/llm-gateway-gateway Service/llm-gateway-go-api
+].freeze
+DNS_LABEL = /\A[a-z]([-a-z0-9]*[a-z0-9])?\z/.freeze
+
+test("object names: default release keeps the llm-gateway-* names") do
+  assert_eq(render.names.sort, DEFAULT_NAMES, "names")
+end
+
+[
+  ["long release", "production-europe-west-customer-integration"],
+  # Added: Helm's longest release name (53), with and without the chart name in it.
+  ["53-character release", "production-europe-west-customer-integration-abcdefghi"],
+  ["53-character release with the chart name", "llm-gateway-#{'x' * 41}"],
+].each do |name, release|
+  test("object names: #{name} fits in 63 characters") do
+    assert(release.length <= 53, "fixture: release #{release.length} characters")
+    m = render({}, release: release)
+    names = m.names
+    assert_eq(names.length, DEFAULT_NAMES.length, "objects")
+    assert_eq(names.uniq.length, names.length, "duplicate names: #{names.sort}")
+    m.docs.each do |d|
+      n = d.dig("metadata", "name")
+      assert(n.length <= 63 && n.match?(DNS_LABEL), "#{d['kind']}/#{n} (#{n.length}) is not a DNS label")
+    end
+    # Added: the cut names still point at each other.
+    ingress = m.all("Ingress").first
+    full = ingress.dig("metadata", "name")
+    m.find("Service", m.config("#{full}-ai-service")["AI_SERVICE_GATEWAY_HOST"])
+    ingress_backends(ingress).each { |_, _, svc, _| m.find("Service", svc) }
+    m.all("Deployment").each do |dep|
+      dep.dig("spec", "template", "spec", "containers").each do |c|
+        (c["envFrom"] || []).each { |ref| m.find("ConfigMap", ref.dig("configMapRef", "name")) }
+      end
+    end
+  end
+end
+
+# 10. Ingress.
 
 [
   ["release llm-gateway", "llm-gateway", "llm-gateway"],

@@ -15,8 +15,10 @@ database:
   host: llm-gateway-db-rw
   port: 5432
   name: llm_gateway
-  # CNPG serves TLS with its own CA; require encrypts without checking the certificate.
-  sslmode: require
+  # verify-full checks the server certificate against the CNPG CA below (_helpers.tpl).
+  sslmode: verify-full
+  # Created by CNPG with the cluster: <cluster>-ca. The chart mounts only its ca.crt key.
+  caSecret: llm-gateway-db-ca
   secrets:
     migrator: llm-gateway-db-migrator
     gatewayService: llm-gateway-db-gateway-service

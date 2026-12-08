@@ -40,8 +40,8 @@ spec:
                   key: password
             - name: DB_HOST
               value: {{ printf "%s:%v" $db.host $db.port | quote }}
-            - name: DB_SSLMODE
-              value: {{ $db.sslmode | quote }}
+            - name: DB_TLS_PARAMS
+              value: {{ include "llm-gateway.dbTlsParams" . | quote }}
           # The same loop as the Compose migrate service (compose.yaml): keep the two in step.
           # One version table per schema in public: schema_migrations_<schema>.
           command: [/bin/sh, -euc]
@@ -50,7 +50,7 @@ spec:
               for schema in app ai gateway; do
                 echo "migrate: $schema"
                 migrate -path "/migrations/$schema" -database \
-                  "postgres://migrator@${DB_HOST}?sslmode=${DB_SSLMODE}&search_path=public&x-migrations-table=schema_migrations_$schema" \
+                  "postgres://migrator@${DB_HOST}?${DB_TLS_PARAMS}&search_path=public&x-migrations-table=schema_migrations_$schema" \
                   up
               done
           resources:
@@ -60,7 +60,9 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - {{ include "llm-gateway.dbCaVolumeMount" . | nindent 14 | trim }}
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi
+        - {{ include "llm-gateway.dbCaVolume" . | nindent 10 | trim }}

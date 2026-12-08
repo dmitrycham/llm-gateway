@@ -1,9 +1,11 @@
-{{/* Release-scoped base name: "llm-gateway" when the release has the chart's name. */}}
+{{/* Release-scoped base name: "llm-gateway" when the release has the chart's name.
+52 = the 63-character Kubernetes name limit minus the longest suffix the templates add
+("-ai-service" and "-migrations", 11 characters each). */}}
 {{- define "llm-gateway.fullname" -}}
 {{- if contains .Chart.Name .Release.Name -}}
-{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- .Release.Name | trunc 52 | trimSuffix "-" -}}
 {{- else -}}
-{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 63 | trimSuffix "-" -}}
+{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 52 | trimSuffix "-" -}}
 {{- end -}}
 {{- end -}}
 
@@ -58,6 +60,33 @@ go-api shutdown budget: the preStop sleep (5s, see go-api.yaml), the drain and t
 {{- fail "goApi.shutdownTimeoutSeconds must be 1 or more" -}}
 {{- end -}}
 {{- add 5 $s $s 5 -}}
+{{- end -}}
+
+{{/* Database TLS. CNPG signs its server certificate with its own CA (Secret <cluster>-ca),
+and the default certificate names <cluster>-rw, so verify-full checks both the chain and the
+host. Without a CA, sslmode=require encrypts but accepts any server, which could then ask for
+the password in clear text. */}}
+{{- define "llm-gateway.dbCaDir" -}}/etc/postgres-ca{{- end -}}
+
+{{/* Query parameters for every database URL the chart builds. */}}
+{{- define "llm-gateway.dbTlsParams" -}}
+{{- printf "sslmode=%s&sslrootcert=%s/ca.crt" .Values.database.sslmode (include "llm-gateway.dbCaDir" .) -}}
+{{- end -}}
+
+{{/* Only ca.crt is mounted: the same Secret holds the CA's private key (ca.key). */}}
+{{- define "llm-gateway.dbCaVolume" -}}
+name: postgres-ca
+secret:
+  secretName: {{ required "database.caSecret is required: the CNPG cluster's CA Secret" .Values.database.caSecret }}
+  items:
+    - key: ca.crt
+      path: ca.crt
+{{- end -}}
+
+{{- define "llm-gateway.dbCaVolumeMount" -}}
+name: postgres-ca
+mountPath: {{ include "llm-gateway.dbCaDir" . }}
+readOnly: true
 {{- end -}}
 
 {{/* Pod-level hardening shared by every pod; all images run as UID 10001. */}}
