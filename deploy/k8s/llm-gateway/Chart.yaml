@@ -1,0 +1,8 @@
+apiVersion: v2
+name: llm-gateway
+description: Gateway, go-api and ai-service on Kubernetes (ADR-012). The database is a CloudNativePG cluster outside this chart (deploy/k8s/postgres).
+type: application
+version: 0.1.0
+# The application version is the image tag (values image.tag), set per deploy.
+appVersion: "0.0.0"
+kubeVersion: ">=1.35.0-0"

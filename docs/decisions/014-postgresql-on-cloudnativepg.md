@@ -40,9 +40,19 @@ WAL archiving use the Barman Cloud Plugin.
   object version of the same moment (ADR-015).
 - **Retention.** The backup retention window is the PITR window. ADR-015 keeps old
   object versions at least as long.
-- **Image.** The operand image must contain `pgvector`. The image and its PostgreSQL
-  major are pinned in the chart; the check that the extension is present is a step in
-  the Phase 2 runbook.
+- **Manifests.** The `Cluster` and its image catalog live in `deploy/k8s/postgres` and
+  are applied on their own, outside the application chart, so uninstalling the
+  application never deletes the database and the migrations Job finds it running.
+- **Image.** A `ClusterImageCatalog` (from CNPG's published catalogs) pins the PostgreSQL
+  18 operand image and the `pgvector` extension image by digest. `pgvector` is mounted
+  as an image volume (PostgreSQL 18 `extension_control_path`, Kubernetes 1.35 or later),
+  so the operand image stays the stock minimal one; `citext` ships with it. The check
+  that both extensions are present is a step in the Phase 2 runbook.
+- **Roles.** `bootstrap.initdb` creates the database owned by `migrator`, and the
+  service roles are CNPG managed roles with passwords from `basic-auth` Secrets. The
+  extensions and the `CONNECT` grant come from `postInitApplicationSQL`; `CONNECT` goes
+  to a group role the service roles join, because managed roles are created after
+  bootstrap. This replaces the Compose init script.
 - **Migrations** run as a Kubernetes Job in the deploy pipeline with the `migrator`
   role, as in Compose. `postgres-exporter` metrics go to Prometheus (ADR-011).
 - **PgBouncer** (CNPG `Pooler`) is added only if the k6 load test shows that

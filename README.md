@@ -14,7 +14,8 @@ and an LLM evaluation suite. The RAG widget is the gateway's first client.
 | `services/gateway`     | Go AI Gateway (model calls, routing, budgets) |
 | `services/ai-service`  | Python RAG service and worker                |
 | `web`                  | Widget and web client                        |
-| `infra`                | Compose, Helm, Terraform                     |
+| `infra`                | Compose, observability config                |
+| `deploy`               | Helm chart, CloudNativePG manifests, migrations image |
 | `data`                 | Sample documents and eval sets               |
 | `scripts`              | Helper scripts                               |
 | `docs/decisions`       | Architecture Decision Records                |
@@ -54,7 +55,7 @@ make check-compat-test  # tests of the breaking-change script
 
 | Workflow          | When                       | What                                                    |
 |-------------------|----------------------------|---------------------------------------------------------|
-| `ci.yaml`         | PR, push to `main`         | lint, tests, generated code, drift, contract-compat     |
+| `ci.yaml`         | PR, push to `main`         | lint, tests, generated code, drift, contract-compat, Helm lint |
 | `smoke.yml`       | PR, push to `main`         | Compose stack smoke test, then `make e2e` (Playwright)  |
 | `release.yaml`    | push to `main`, `v*` tags  | build images, Trivy, push to GHCR                       |
 | `image-scan.yaml` | PR, daily, manual          | build images without push, same Trivy gate as `release` |
@@ -128,7 +129,8 @@ make smoke                    # scripts/smoke-test.sh
   received from then on carries `Connection: close`. The pause counts toward the grace
   period: with the defaults, the shutdown takes up to 77s on Kubernetes (pause 5s, drain
   65s, internal listener 2s, trace flush 5s), so set `terminationGracePeriodSeconds` to at
-  least 80, and more if you raise either setting. `Idempotency-Key` is
+  least 80, and more if you raise either setting. The Helm chart computes it from the same
+  values (`deploy/k8s/llm-gateway/templates/_helpers.tpl`). `Idempotency-Key` is
   rejected with `400 unsupported_parameter` until idempotent replay is built (ADR-009).
 - Personal data (ADR-016): for catalog entries with `"locality": "cloud"`, the
   application's `pii_mode` applies to message text. `redact` replaces email addresses,
@@ -253,6 +255,21 @@ Tracing modes (standard OpenTelemetry variables, same in Go and Python):
   `:8081` join the caller's trace.
 - Health probes are traced only when the request carries `traceparent`; `/live` never.
 - Every span carries `request_id`; go-api log lines carry `trace_id`.
+
+## Kubernetes (Phase 2)
+
+The `ops-local` environment (ADR-012): k3s on an OrbStack Linux machine, PostgreSQL under
+CloudNativePG (ADR-014), and the app chart. The runbook
+[`docs/runbooks/ops-local.md`](docs/runbooks/ops-local.md) builds it from scratch.
+
+- `deploy/k8s/postgres`: the image catalog (PostgreSQL 18 + pgvector) and the `Cluster`,
+  applied with `kubectl`, outside the chart, so `helm uninstall` never touches the data.
+- `deploy/k8s/llm-gateway`: gateway, go-api, ai-service, and a migrations Job that runs
+  before every install and upgrade (image `deploy/migrations/Dockerfile`).
+- `make k8s-images` builds the images on the Mac (arm64; the GHCR images are amd64 only) and
+  imports them into k3s. `make lint-helm` lints and renders the chart.
+- `scripts/k8s-rollout-check.sh` restarts the gateway under streaming load and fails on any
+  failed request.
 
 ## License
 

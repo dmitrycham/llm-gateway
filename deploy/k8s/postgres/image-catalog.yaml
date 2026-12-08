@@ -1,0 +1,26 @@
+# PostgreSQL 18 operand image and the pgvector extension image for CloudNativePG (ADR-014).
+# Taken from cloudnative-pg/artifacts, image-catalogs-extensions/catalog-minimal-trixie.yaml at
+# commit c92e79d3987b0becd74370feba49015c6b141504 (2026-12-07), cut down to major 18 and the one
+# extension the schema needs. Images are pinned by digest, so the catalog only changes in a commit.
+#
+# pgvector is mounted as an image volume (needs Kubernetes >= 1.35, containerd >= 2.1 and
+# PostgreSQL 18's extension_control_path), so the operand image stays the stock minimal one.
+# citext is a contrib extension and ships in the operand image itself.
+apiVersion: postgresql.cnpg.io/v1
+kind: ClusterImageCatalog
+metadata:
+  name: postgresql-minimal-trixie
+  labels:
+    images.cnpg.io/date: "20261207"
+    images.cnpg.io/family: postgresql
+    images.cnpg.io/os: trixie
+    images.cnpg.io/publisher: cnpg.io
+    images.cnpg.io/type: minimal
+spec:
+  images:
+    - major: 18
+      image: ghcr.io/cloudnative-pg/postgresql:18.7-202612070809-minimal-trixie@sha256:549fb90bb0f5ec531b2e26fb3181f94f616e57d3e9661437522f0532860672c9
+      extensions:
+        - name: pgvector
+          image:
+            reference: ghcr.io/cloudnative-pg/pgvector:0.8.7-202612071507-18-trixie@sha256:a943e7dedbcbc5719b650364534351e2c8de667c779b7930dad90870b7175152

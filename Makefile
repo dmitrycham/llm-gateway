@@ -11,9 +11,17 @@ GO_API     := services/go-api
 AICLIENT   := $(GO_API)/internal/aiclient/aiclient.gen.go
 # Base commit for the breaking-change check; CI passes the PR merge base explicitly.
 BASE       ?= origin/main
+# Local k3s VM (docs/runbooks/ops-local.md). The tag is the commit, "-dirty" with local changes,
+# so a deploy never reuses a tag for different code.
+K8S_SSH    ?= ops@k3s.orb.local
+K8S_TAG    ?= $(shell git describe --always --dirty --abbrev=12 --exclude '*')
+K8S_IMAGES := gateway go-api ai-service migrations
+CHART      := deploy/k8s/llm-gateway
+K8S_VERSION := 1.36.7
 
 .PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke \
-	test-db dev-key e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test
+	test-db dev-key e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test \
+	k8s-images lint-helm test-helm
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -90,6 +98,27 @@ up-obs: ## Start the stack with the observability profile and trace export on
 
 trace-check: ## Check that one request is traced across ai-service and gateway (after up-obs)
 	scripts/trace-check.sh
+
+# Native (arm64) builds on the Mac, streamed into k3s's containerd: the GHCR release images are
+# amd64 only. The VM's sudoers allows exactly this import command (runbook, step 1).
+k8s-images: ## Build the images and import them into k3s on the VM (K8S_SSH=ops@k3s.orb.local)
+	@for s in gateway go-api ai-service; do \
+		docker build -t llm-gateway-$$s:$(K8S_TAG) services/$$s || exit 1; \
+	done
+	docker build -f deploy/migrations/Dockerfile -t llm-gateway-migrations:$(K8S_TAG) .
+	docker save $(foreach i,$(K8S_IMAGES),llm-gateway-$(i):$(K8S_TAG)) | \
+		ssh $(K8S_SSH) sudo -n /usr/local/bin/k3s ctr images import -
+	@echo "imported; deploy with --set-string image.tag=$(K8S_TAG)"
+
+# The cluster's Kubernetes version (runbook, step 2), so kubeVersion in Chart.yaml is checked
+# against it rather than Helm's built-in default.
+lint-helm: ## Lint and render the Helm chart (needs helm)
+	helm lint --strict $(CHART) --kube-version $(K8S_VERSION) --set image.tag=lint
+	helm template llm-gateway $(CHART) --kube-version $(K8S_VERSION) --set image.tag=lint >/dev/null
+
+test-helm: ## Test the Helm chart and the k8s scripts (needs helm, ruby)
+	K8S_VERSION=$(K8S_VERSION) deploy/k8s/llm-gateway.test.rb
+	scripts/k8s-rollout-check.test.sh
 
 generate: ## Regenerate Go code from the OpenAPI contracts
 	cd $(GO_API) && go generate ./...

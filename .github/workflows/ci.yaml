@@ -20,6 +20,7 @@ env:
   UV_VERSION: 0.13.8
   PYTHON_VERSION: '3.14'
   NODE_VERSION: '26'
+  HELM_VERSION: v4.3.3
 
 # Every job's name equals its id: branch protection requires these names as status checks.
 jobs:
@@ -123,6 +124,22 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: make lint-api
+
+  lint-helm:
+    name: lint-helm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+          checksum-policy: required
+      - run: make lint-helm
+      # Ruby (YAML parsing in the chart test) comes with the ubuntu-24.04 runner image.
+      - run: make test-helm
 
   drift:
     name: drift

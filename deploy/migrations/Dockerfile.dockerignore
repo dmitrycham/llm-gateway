@@ -1,0 +1,5 @@
+# The build context is the repository root: send only the migration directories.
+*
+!services/go-api/migrations
+!services/ai-service/migrations
+!services/gateway/migrations

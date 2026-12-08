@@ -1,0 +1,55 @@
+{{- $name := include "llm-gateway.fullname" . -}}
+{{- $db := .Values.database -}}
+# Non-secret settings. Passwords come from the database Secrets (secretKeyRef in each
+# Deployment). The Deployments carry a checksum of this file, so a change rolls the pods.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-gateway
+  labels:
+    {{- include "llm-gateway.labels" (dict "ctx" $ "component" "gateway") | nindent 4 }}
+data:
+  GATEWAY_INTERNAL_ADDR: ":8081"
+  GATEWAY_PUBLIC_ADDR: ":8080"
+  # Readiness dials this address, not the DSN host: both come from database.*.
+  GATEWAY_POSTGRES_ADDR: {{ printf "%s:%v" $db.host $db.port | quote }}
+  # No password in the URL: pgx reads PGPASSWORD.
+  GATEWAY_DATABASE_URL: {{ printf "postgres://gateway_service@%s:%v/%s?sslmode=%s&connect_timeout=3" $db.host $db.port $db.name $db.sslmode | quote }}
+  LLM_PROVIDER: {{ .Values.gateway.llmProvider | quote }}
+  {{- with .Values.gateway.ollamaBaseUrl }}
+  GATEWAY_OLLAMA_BASE_URL: {{ . | quote }}
+  {{- end }}
+  GATEWAY_MOCK_CHUNK_DELAY: {{ .Values.gateway.mockChunkDelay | quote }}
+  GATEWAY_MAX_DEADLINE: {{ printf "%ds" (int .Values.gateway.maxDeadlineSeconds) | quote }}
+  GATEWAY_SHUTDOWN_DELAY: {{ printf "%ds" (int .Values.gateway.shutdownDelaySeconds) | quote }}
+  OTEL_SERVICE_NAME: gateway
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.otel.endpoint | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-go-api
+  labels:
+    {{- include "llm-gateway.labels" (dict "ctx" $ "component" "go-api") | nindent 4 }}
+data:
+  GO_API_HTTP_ADDR: ":8090"
+  GO_API_LOG_LEVEL: {{ .Values.goApi.logLevel | quote }}
+  GO_API_SHUTDOWN_TIMEOUT: {{ printf "%ds" (int .Values.goApi.shutdownTimeoutSeconds) | quote }}
+  OTEL_SERVICE_NAME: go-api
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.otel.endpoint | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-ai-service
+  labels:
+    {{- include "llm-gateway.labels" (dict "ctx" $ "component" "ai-service") | nindent 4 }}
+data:
+  AI_SERVICE_POSTGRES_HOST: {{ $db.host | quote }}
+  AI_SERVICE_POSTGRES_PORT: {{ $db.port | quote }}
+  # Readiness also asks the gateway's internal listener (through its Service, so any ready pod).
+  AI_SERVICE_GATEWAY_HOST: {{ printf "%s-gateway" $name | quote }}
+  AI_SERVICE_GATEWAY_PORT: "8081"
+  # AI_SERVICE_REDIS_HOST stays unset: Redis is optional and not deployed yet.
+  OTEL_SERVICE_NAME: ai-service
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.otel.endpoint | quote }}
