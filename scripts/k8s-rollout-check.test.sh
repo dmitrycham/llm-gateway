@@ -8,6 +8,7 @@
 # - sleep returns at once, so the script's 5s + 10s pauses cost nothing;
 # - mktemp -d makes the script's work directory inside the case directory (macOS mktemp ignores
 #   TMPDIR without a template), so the test can see it and check that it is removed.
+# The default BASE_URL is https, so the cases that use it get a readable fake CA via CA_CERT.
 set -euo pipefail
 
 script="$(cd "$(dirname "$0")" && pwd)/k8s-rollout-check.sh"
@@ -35,10 +36,15 @@ REAL_MKTEMP="$(command -v mktemp)"
 export REAL_SLEEP REAL_MKTEMP
 # Nothing may come from the caller's environment: every case sets its own key, the checks expect
 # the script's defaults for the rest, and the stub modes are set per case.
-unset GATEWAY_API_KEY BASE_URL NAMESPACE DEPLOYMENT ROLLOUT_TIMEOUT STUB_CURL STUB_KUBECTL
+unset GATEWAY_API_KEY BASE_URL CA_CERT NAMESPACE DEPLOYMENT ROLLOUT_TIMEOUT STUB_CURL STUB_KUBECTL
 key="test-key-$$"
 
 mkdir -p "$work/bin"
+# A readable stand-in for the cluster CA (the default BASE_URL is https); a space in the path
+# checks the quoting in the curl config.
+ca="$work/fake ca/k3s-ca.crt"
+mkdir -p "$work/fake ca"
+printf -- '-----BEGIN CERTIFICATE-----\nZmFrZS1jYQ==\n-----END CERTIFICATE-----\n' >"$ca"
 
 # The stubs log each call to $STUB_DIR/calls.
 cat >"$work/bin/curl" <<'SH'
@@ -53,7 +59,13 @@ while (($#)); do
   esac
   shift
 done
-[[ -n "$conf" ]] && cp "$conf" "$STUB_DIR/curl.conf"
+# Workers run in parallel: copy to a name of this process, then rename into place (atomic).
+# A plain cp to one name races: GNU cp creates a missing target with O_EXCL and fails with
+# "File exists" when another worker created it first.
+if [[ -n "$conf" ]]; then
+  cp "$conf" "$STUB_DIR/curl.conf.$$"
+  mv -f "$STUB_DIR/curl.conf.$$" "$STUB_DIR/curl.conf"
+fi
 dirname "$out" >"$STUB_DIR/workdir"
 code=200
 body=$'data: {"choices":[{"delta":{"content":"word1 "}}]}\n\ndata: [DONE]\n'
@@ -167,6 +179,7 @@ has() { [[ "$out" == *"$1"* ]]; }
 lacks() { [[ "$out" != *"$1"* ]]; }
 called() { grep -qF -- "$1" "$dir/calls" 2>/dev/null; }
 not_called() { ! called "$1"; }
+not_grep() { [[ -f "$2" ]] && ! grep -q -- "$1" "$2"; }
 cleaned() { [[ -z "$(ls -A "$dir/tmp")" ]]; }
 rc_is() { [[ $rc -eq $1 ]]; }
 rc_fail() { [[ $rc -ne 0 && $rc -ne 124 ]]; }
@@ -193,8 +206,9 @@ for c in "unset" "empty GATEWAY_API_KEY=" "unset-with-overrides BASE_URL=http://
 done
 
 # 4. Every stream completes: exit 0 with nothing failed. With no "fail" line the grep in the
-#    count exits 1, which must not end the script under pipefail.
-run all-ok GATEWAY_API_KEY="$key" STUB_CURL=ok
+#    count exits 1, which must not end the script under pipefail. BASE_URL is the default
+#    (https), so the run needs a readable CA_CERT.
+run all-ok GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=ok
 check "want exit 0" rc_is 0
 check "output lacks 'failed: 0'" has "failed: 0"
 check "output lacks the ok line" has "ok    rolling restart with no failed requests"
@@ -207,10 +221,12 @@ check "work directory left behind" cleaned
 check "API key in curl arguments" not_called "$key"
 check "curl config lacks the Authorization header" \
   grep -qxF "header = \"Authorization: Bearer $key\"" "$dir/curl.conf"
+check "curl not sent to the default BASE_URL" called "https://k3s.orb.local/v1/chat/completions"
+check "curl config lacks the cacert line" grep -qxF "cacert = \"$ca\"" "$dir/curl.conf"
 finish "all streams complete"
 
 # 5. Some requests get 502: exit 1, and the reason is listed.
-run some-502 GATEWAY_API_KEY="$key" STUB_CURL=mixed
+run some-502 GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=mixed
 check "want exit 1" rc_is 1
 check "output lacks the 502 reason" has 'fail http 502: {"error":"bad gateway"}'
 check "output says nothing failed" lacks "failed: 0"
@@ -219,7 +235,7 @@ check "work directory left behind" cleaned
 finish "some requests get 502"
 
 # 6. 200 responses without [DONE]: exit 1 with that reason.
-run no-done GATEWAY_API_KEY="$key" STUB_CURL=nodone
+run no-done GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=nodone
 check "want exit 1" rc_is 1
 check "output lacks the [DONE] reason" has "fail stream ended without [DONE]"
 check "output has the ok line" lacks "ok    rolling restart"
@@ -228,13 +244,56 @@ finish "streams end without [DONE]"
 
 # 7. Rollout status fails while the workers run: the script fails, its workers stop (run waits
 #    for all of them, see above) and its work directory is removed.
-run rollout-fails GATEWAY_API_KEY="$key" STUB_CURL=ok STUB_KUBECTL=fail
+run rollout-fails GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=ok STUB_KUBECTL=fail
 check "want a failing exit within 30s, with every worker stopped" rc_fail
 check "output lacks the kubectl error" has "timed out waiting for the condition"
 check "output has a summary" lacks "requests:"
 check "workers never sent a request" called "curl "
 check "work directory left behind" cleaned
 finish "rollout status fails"
+
+# 8. https without a readable CA: refused before any request, kubectl call or work directory.
+#    Once with CA_CERT unset (the default under $HOME, here an empty directory), once named.
+for c in default named; do
+  name="ca-missing-$c"
+  home="$work/case-$name/home"
+  if [[ "$c" == default ]]; then
+    want="$home/.config/llm-gateway/k3s-ca.crt"
+    run "$name" GATEWAY_API_KEY="$key" HOME="$home"
+  else
+    want="$work/missing/k3s-ca.crt"
+    run "$name" GATEWAY_API_KEY="$key" HOME="$home" BASE_URL=https://gw.example.test CA_CERT="$want"
+  fi
+  check "want exit 1" rc_is 1
+  check "output lacks 'CA_CERT $want is not readable'" has "CA_CERT $want is not readable"
+  check "called curl" not_called "curl "
+  check "called kubectl" not_called "kubectl "
+  check "called mktemp" not_called "mktemp "
+  finish "refused: https with a missing CA ($c path)"
+done
+
+# 9. An https BASE_URL: curl trusts the given CA through its config file.
+run https-ca GATEWAY_API_KEY="$key" BASE_URL=https://gw.example.test CA_CERT="$ca" STUB_CURL=ok
+check "want exit 0" rc_is 0
+check "curl not sent to BASE_URL" called "https://gw.example.test/v1/chat/completions"
+check "curl config lacks the cacert line" grep -qxF "cacert = \"$ca\"" "$dir/curl.conf"
+check "curl config lacks the Authorization header" \
+  grep -qxF "header = \"Authorization: Bearer $key\"" "$dir/curl.conf"
+check "curl config has other lines" [ "$(wc -l <"$dir/curl.conf" | tr -d ' ')" -eq 2 ]
+check "work directory left behind" cleaned
+finish "https BASE_URL adds the CA to the curl config"
+
+# 10. An http BASE_URL: no CA check (CA_CERT names a missing file) and no cacert line.
+run http-no-ca GATEWAY_API_KEY="$key" BASE_URL=http://gw.example.test CA_CERT="$work/missing/k3s-ca.crt" \
+  STUB_CURL=ok
+check "want exit 0" rc_is 0
+check "output has the CA error" lacks "is not readable"
+check "curl not sent to BASE_URL" called "http://gw.example.test/v1/chat/completions"
+check "curl config has a cacert line" not_grep "cacert" "$dir/curl.conf"
+check "curl config lacks the Authorization header" \
+  grep -qxF "header = \"Authorization: Bearer $key\"" "$dir/curl.conf"
+check "work directory left behind" cleaned
+finish "http BASE_URL: no CA check, no cacert line"
 
 if ((failures > 0)); then
   echo "$failures failed"

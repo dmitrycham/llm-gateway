@@ -132,6 +132,8 @@ lint-helm: ## Lint and render the Helm chart (needs helm)
 test-helm: ## Test the Helm chart and the k8s scripts (needs helm, ruby)
 	K8S_VERSION=$(K8S_VERSION) deploy/k8s/llm-gateway.test.rb
 	scripts/k8s-rollout-check.test.sh
+	scripts/check-sops.test.sh
+	scripts/k8s-db-secrets.test.sh
 
 generate: ## Regenerate Go code from the OpenAPI contracts
 	cd $(GO_API) && go generate ./...
