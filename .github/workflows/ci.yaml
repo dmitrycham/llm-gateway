@@ -138,8 +138,9 @@ jobs:
           version: ${{ env.HELM_VERSION }}
           checksum-policy: required
       - run: make lint-helm
-      # Ruby (YAML parsing in the chart test) comes with the ubuntu-24.04 runner image.
+      # Ruby (YAML parsing in the chart test and check-sops) comes with the ubuntu-24.04 runner image.
       - run: make test-helm
+      - run: make check-sops
 
   drift:
     name: drift

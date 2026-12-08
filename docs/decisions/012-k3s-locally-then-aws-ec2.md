@@ -23,7 +23,8 @@ that Phase 3 tests the deployment and not a second set of manifests.
   a user, SSH keys, a firewall, `systemd` and `journald`. k3s is installed by hand, so
   the install is learned rather than hidden. The application is deployed with the Helm
   chart in `deploy/k8s`: probes, requests and limits, ConfigMaps, Secrets encrypted
-  with SOPS, Ingress with TLS, and SSE through Ingress without buffering. PostgreSQL
+  with SOPS and Ingress with TLS from cert-manager (ADR-018), and SSE through Ingress
+  without buffering. PostgreSQL
   runs under CloudNativePG (ADR-014), documents go to local S3-compatible storage
   (ADR-015), Kafka and observability move into the cluster.
 - **Phase 3 (`staging`).** Terraform in `infra/terraform` creates a VPC, a security

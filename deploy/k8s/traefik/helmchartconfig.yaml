@@ -1,0 +1,23 @@
+# Redirects every request on Traefik's HTTP entry point (web, :80) to HTTPS (websecure, :443)
+# (ADR-018). k3s installs Traefik from its bundled chart and merges valuesContent from a
+# HelmChartConfig with the same name and namespace. Applied by the runbook; cluster-wide, so it
+# is not part of the app chart.
+#
+# The value layout is the one of Traefik chart >= 39 (redirections under ports.web.http); k3s
+# v1.36.7 bundles chart 40.1.8. Check it again when k3s is upgraded:
+#   kubectl -n kube-system get helmchart traefik -o jsonpath='{.spec.chart}'
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    ports:
+      web:
+        http:
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true

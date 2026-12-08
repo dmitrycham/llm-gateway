@@ -5,8 +5,8 @@
 #
 # This replaces infra/compose/postgres/initdb/10-roles.sh: the same roles, database owner and
 # extensions, created by the operator (the extensions by the Database resource at the end).
-# Every Secret named here is created by the runbook (docs/runbooks/ops-local.md) as
-# kubernetes.io/basic-auth, with the role name as username.
+# Every Secret named here is a SOPS file in deploy/k8s/secrets (kubernetes.io/basic-auth, the
+# role name as username), applied by `make k8s-secrets` before this file (ADR-018).
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:

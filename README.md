@@ -266,10 +266,17 @@ CloudNativePG (ADR-014), and the app chart. The runbook
   applied with `kubectl`, outside the chart, so `helm uninstall` never touches the data.
 - `deploy/k8s/llm-gateway`: gateway, go-api, ai-service, and a migrations Job that runs
   before every install and upgrade (image `deploy/migrations/Dockerfile`).
+- `deploy/k8s/secrets`: the database role Secrets, encrypted with SOPS for the age key in
+  `.sops.yaml` (ADR-018). `scripts/k8s-db-secrets.sh` creates and rotates them,
+  `make k8s-secrets` decrypts and applies them, and `make check-sops` (CI) fails on any
+  unencrypted value.
+- `deploy/k8s/cert-manager` and `deploy/k8s/traefik`: a local CA issues the Ingress
+  certificate, and Traefik redirects HTTP to HTTPS. The API is served at
+  `https://k3s.orb.local`; clients trust the CA the runbook exports.
 - `make k8s-images` builds the images on the Mac (arm64; the GHCR images are amd64 only) and
   imports them into k3s. `make lint-helm` lints and renders the chart.
-- `scripts/k8s-rollout-check.sh` restarts the gateway under streaming load and fails on any
-  failed request.
+- `scripts/k8s-rollout-check.sh` restarts the gateway under streaming load over HTTPS and fails
+  on any failed request.
 
 ## License
 

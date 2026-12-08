@@ -2,7 +2,8 @@
 # frozen_string_literal: true
 
 # Tests for the Helm chart in deploy/k8s/llm-gateway (rendered with `helm template`, no
-# cluster) and the plain CloudNativePG manifests in deploy/k8s/postgres.
+# cluster), the plain CloudNativePG manifests in deploy/k8s/postgres and the cert-manager and
+# Traefik manifests in deploy/k8s/cert-manager and deploy/k8s/traefik.
 # Needs: helm on PATH (or HELM), Ruby with its bundled YAML library (Psych). Ruby rather than
 # Python because Python has no YAML parser without a third-party package.
 # Written for Ruby 2.6 (macOS system Ruby) and later.
@@ -492,11 +493,93 @@ end
   end
 end
 
+# A certificate needs a name, so an any-host Ingress is only possible with TLS off.
 test("ingress with an empty host matches any host") do
-  ing = render({ "ingress.host" => "" }).find("Ingress", "llm-gateway")
+  ing = render({ "ingress.host" => "", "ingress.tls.enabled" => false }).find("Ingress", "llm-gateway")
   rule = ing.dig("spec", "rules", 0)
   assert(!rule.key?("host"), "rule has a host key: #{rule['host'].inspect}")
   assert_eq(ingress_backends(ing).length, 2, "paths")
+  assert(!ing["spec"].key?("tls"), "spec.tls rendered: #{ing.dig('spec', 'tls').inspect}")
+end
+
+# TLS (ADR-018): cert-manager's ingress-shim issues the certificate named in spec.tls, signed by
+# the ClusterIssuer in the annotation, with the key usages in the usages annotation.
+ISSUER_ANNOTATION = "cert-manager.io/cluster-issuer"
+USAGES_ANNOTATION = "cert-manager.io/usages"
+USAGES = "digital signature,key encipherment,server auth"
+
+# The usages annotation as a list. Apple's verifier (macOS curl, Safari) rejects a server
+# certificate without the serverAuth extended key usage, which ingress-shim leaves out by default.
+def usages(ing)
+  value = ing.dig("metadata", "annotations", USAGES_ANNOTATION)
+  assert(value.is_a?(String), "#{USAGES_ANNOTATION} is not a string: #{value.inspect}")
+  value.split(",").map(&:strip)
+end
+
+def assert_no_cert_manager_annotations(ing)
+  ann = ing.dig("metadata", "annotations") || {}
+  [ISSUER_ANNOTATION, USAGES_ANNOTATION].each do |key|
+    assert(!ann.key?(key), "#{key} rendered: #{ann[key].inspect}")
+  end
+  assert(!ing["metadata"].key?("annotations"), "annotations rendered: #{ann.inspect}")
+end
+
+[
+  ["defaults", {}, "llm-gateway", "llm-gateway", "llm-gateway-local-ca", "llm-gateway-tls"],
+  ["release prod", {}, "prod", "prod-llm-gateway", "llm-gateway-local-ca", "prod-llm-gateway-tls"],
+  ["custom secretName", { "ingress.tls.secretName" => "my-cert" }, "llm-gateway", "llm-gateway",
+   "llm-gateway-local-ca", "my-cert"],
+  # Added: another issuer (Phase 3 names an ACME one) reaches the annotation unchanged.
+  ["custom clusterIssuer", { "ingress.tls.clusterIssuer" => "letsencrypt" }, "llm-gateway", "llm-gateway",
+   "letsencrypt", "llm-gateway-tls"],
+  # Added: the certificate follows a custom host.
+  ["custom host", { "ingress.host" => "gw.example.test" }, "llm-gateway", "llm-gateway",
+   "llm-gateway-local-ca", "llm-gateway-tls", "gw.example.test"],
+].each do |name, sets, release, full, issuer, secret, host = "k3s.orb.local"|
+  test("ingress TLS: #{name}") do
+    ing = render(sets, release: release).find("Ingress", full)
+    assert_eq(ing.dig("metadata", "annotations"), { ISSUER_ANNOTATION => issuer, USAGES_ANNOTATION => USAGES },
+              "annotations")
+    assert(usages(ing).include?("server auth"), "#{USAGES_ANNOTATION} lacks server auth: #{usages(ing)}")
+    assert_eq(ing.dig("spec", "tls"), [{ "hosts" => [host], "secretName" => secret }], "spec.tls")
+    # The certificate's name is the name the rule matches.
+    assert_eq(ing.dig("spec", "rules", 0, "host"), host, "rule host")
+  end
+end
+
+test("ingress TLS: empty clusterIssuer keeps spec.tls without the cert-manager annotations") do
+  ing = render({ "ingress.tls.clusterIssuer" => "" }).find("Ingress", "llm-gateway")
+  assert_no_cert_manager_annotations(ing)
+  assert_eq(ing.dig("spec", "tls"), [{ "hosts" => ["k3s.orb.local"], "secretName" => "llm-gateway-tls" }],
+            "spec.tls")
+end
+
+test("ingress TLS: tls.enabled=false renders no spec.tls and no cert-manager annotations") do
+  ing = render({ "ingress.tls.enabled" => false }).find("Ingress", "llm-gateway")
+  assert(!ing["spec"].key?("tls"), "spec.tls rendered: #{ing.dig('spec', 'tls').inspect}")
+  assert_no_cert_manager_annotations(ing)
+  # Added: the HTTP rule itself is unchanged.
+  assert_eq(ing.dig("spec", "rules", 0, "host"), "k3s.orb.local", "rule host")
+  assert_eq(ingress_backends(ing).length, 2, "paths")
+end
+
+# Added: the usages keep the ones ingress-shim asks for by default, each exactly once.
+test("ingress TLS: usages add server auth to ingress-shim's defaults") do
+  list = usages(render.find("Ingress", "llm-gateway"))
+  assert_eq(list.sort, ["digital signature", "key encipherment", "server auth"], "usages")
+  assert_eq(list.uniq.length, list.length, "duplicate usages: #{list}")
+end
+
+test("render fails: ingress TLS on with an empty host") do
+  _, err, status = helm_template({ "image.tag" => TAG, "ingress.host" => "" })
+  assert(!status.success?, "helm template succeeded, want failure")
+  assert(err.include?("ingress.tls.enabled needs ingress.host"), "stderr lacks the TLS host error:\n#{err.strip}")
+end
+
+# Added: with the Ingress off, TLS settings do not matter (an empty host must not fail the render).
+test("no ingress and no TLS check when ingress.enabled=false") do
+  m = render({ "ingress.enabled" => false, "ingress.host" => "" })
+  assert(m.all("Ingress").empty?, "Ingress rendered: #{m.names.grep(/Ingress/)}")
 end
 
 test("no ingress when ingress.enabled=false") do
@@ -636,6 +719,93 @@ test("image catalog serves the cluster's major version and extensions") do
     assert(have.key?(ext["name"]), "catalog lacks extension #{ext['name']}")
     assert(have[ext["name"]].include?("@sha256:"), "#{ext['name']} not pinned by digest: #{have[ext['name']]}")
   end
+end
+
+# 13. cert-manager and Traefik manifests (not templated), applied by the runbook (ADR-018).
+def load_manifest(rel_path)
+  path = File.join(ROOT, rel_path)
+  docs = YAML.load_stream(File.read(path), filename: path).compact
+  assert(!docs.empty?, "#{rel_path}: no documents")
+  docs
+rescue Psych::SyntaxError => e
+  raise Failure, "#{rel_path}: #{e.message}"
+end
+
+def object(docs, kind, name, where)
+  docs.find { |d| d["kind"] == kind && d.dig("metadata", "name") == name } ||
+    raise(Failure, "#{where}: no #{kind} #{name}")
+end
+
+# Seconds in a Go duration as cert-manager takes it ("8760h", "1h30m"); fails on anything else.
+def go_duration(value)
+  str = value.to_s
+  parts = str.scan(/(\d+)([hms])/)
+  assert(!parts.empty? && parts.map(&:join).join == str, "not a duration: #{value.inspect}")
+  parts.sum { |n, unit| n.to_i * { "h" => 3600, "m" => 60, "s" => 1 }[unit] }
+end
+
+LOCAL_CA = "deploy/k8s/cert-manager/local-ca.yaml"
+TRAEFIK = "deploy/k8s/traefik/helmchartconfig.yaml"
+
+test("cert-manager and traefik manifests parse") do
+  [LOCAL_CA, TRAEFIK].each do |f|
+    load_manifest(f).each do |d|
+      assert(d["apiVersion"] && d["kind"] && d.dig("metadata", "name"), "#{f}: object without apiVersion/kind/name")
+    end
+  end
+end
+
+test("local CA: self-signed issuer signs the CA certificate, the CA issuer uses its Secret") do
+  docs = load_manifest(LOCAL_CA)
+  assert_eq(docs.map { |d| "#{d['kind']}/#{d.dig('metadata', 'name')}" },
+            %w[ClusterIssuer/llm-gateway-selfsigned Certificate/llm-gateway-local-ca ClusterIssuer/llm-gateway-local-ca],
+            "objects")
+  docs.each { |d| assert_eq(d["apiVersion"], "cert-manager.io/v1", "#{d['kind']} apiVersion") }
+  selfsigned = object(docs, "ClusterIssuer", "llm-gateway-selfsigned", LOCAL_CA)
+  assert_eq(selfsigned["spec"], { "selfSigned" => {} }, "self-signed issuer spec")
+  cert = object(docs, "Certificate", "llm-gateway-local-ca", LOCAL_CA)
+  # A ClusterIssuer reads its Secret from the cluster resource namespace (cert-manager).
+  assert_eq(cert.dig("metadata", "namespace"), "cert-manager", "Certificate namespace")
+  assert_eq(cert.dig("spec", "isCA"), true, "Certificate isCA")
+  assert_eq(cert.dig("spec", "secretName"), "llm-gateway-local-ca", "Certificate secretName")
+  # A renewal keeps the CA key, so the Ingress certificate verifies against the old and the
+  # renewed CA certificate alike.
+  assert_eq(cert.dig("spec", "privateKey", "rotationPolicy"), "Never", "Certificate privateKey.rotationPolicy")
+  ref = cert.dig("spec", "issuerRef")
+  assert_eq(ref, { "name" => "llm-gateway-selfsigned", "kind" => "ClusterIssuer", "group" => "cert-manager.io" },
+            "Certificate issuerRef")
+  object(docs, ref["kind"], ref["name"], LOCAL_CA)
+  ca = object(docs, "ClusterIssuer", "llm-gateway-local-ca", LOCAL_CA)
+  assert_eq(ca.dig("spec", "ca", "secretName"), cert.dig("spec", "secretName"), "CA issuer ca.secretName")
+  # Added: the CA certificate is renewed before it ends.
+  duration = go_duration(cert.dig("spec", "duration"))
+  renew = go_duration(cert.dig("spec", "renewBefore"))
+  assert(renew.positive? && renew < duration, "renewBefore #{renew}s is not within duration #{duration}s")
+end
+
+test("local CA: the chart's default clusterIssuer is the CA issuer") do
+  values = YAML.safe_load(File.read(File.join(CHART, "values.yaml")))
+  issuer = values.dig("ingress", "tls", "clusterIssuer")
+  ca = object(load_manifest(LOCAL_CA), "ClusterIssuer", issuer.to_s, LOCAL_CA)
+  assert(ca.dig("spec", "ca"), "ClusterIssuer #{issuer} is not a CA issuer: #{ca['spec'].inspect}")
+end
+
+test("traefik: HelmChartConfig redirects web to websecure over https, permanently") do
+  docs = load_manifest(TRAEFIK)
+  assert_eq(docs.length, 1, "documents")
+  cfg = docs.first
+  assert_eq([cfg["apiVersion"], cfg["kind"]], ["helm.cattle.io/v1", "HelmChartConfig"], "apiVersion/kind")
+  # k3s merges a HelmChartConfig only with the same name and namespace as its bundled chart.
+  assert_eq([cfg.dig("metadata", "name"), cfg.dig("metadata", "namespace")], %w[traefik kube-system], "name/namespace")
+  content = cfg.dig("spec", "valuesContent")
+  assert(content.is_a?(String), "valuesContent is not a string: #{content.inspect}")
+  begin
+    values = YAML.safe_load(content)
+  rescue Psych::SyntaxError => e
+    raise Failure, "valuesContent: #{e.message}"
+  end
+  assert_eq(values.dig("ports", "web", "http", "redirections", "entryPoint"),
+            { "to" => "websecure", "scheme" => "https", "permanent" => true }, "web redirection")
 end
 
 if $failures.positive?
