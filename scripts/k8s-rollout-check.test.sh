@@ -224,6 +224,14 @@ failed_count() { sed -n 's/^requests: [0-9]*, failed: \([0-9]*\)$/\1/p' <<<"$out
 is_num() { [[ "$1" =~ ^[0-9]+$ ]]; }
 eq() { [[ "$1" == "$2" ]]; }
 ge() { [[ "$1" -ge "$2" ]]; }
+# case_files <dir>: the names in it, without the ones run itself adds.
+case_files() {
+  local f
+  for f in "$1"/* "$1"/.[!.]*; do
+    [[ -e "$f" ]] || continue
+    case "${f##*/}" in calls | output | pipe | tmp) ;; *) echo "${f##*/}" ;; esac
+  done
+}
 # The gateway's 401 body without its request_id, as an ERE.
 ERR401='\{"error":\{"message":"API key is missing or invalid","type":"authentication_error","code":"unauthenticated","param":null,"retryable":false\}'
 # before <fixed a> <fixed b>: the first line with a comes before the first line with b.
@@ -450,7 +458,9 @@ finish "FAIL_DETAILS=08: refused or records shown"
 
 # 15. Added (LGW-51): curl fails (no response): the record keeps curl's stderr and the version
 #     curl's -w gives ("0"), and none of the headers of the worker's previous, successful request.
-run curl-fails GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=curlfail
+#     Worker 1 fails only from its second request on, so the kubectl stub waits for 2 requests
+#     per worker; with 1 the run could stop before any request failed.
+run curl-fails GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=curlfail STUB_MIN_REQUESTS=2
 check "want exit 1" rc_is 1
 check "output lacks the grouped curl reason" \
   has_line '^ *[0-9]+ fail curl: curl: \(56\) Recv failure: Connection reset by peer'
@@ -545,10 +555,11 @@ check "work directory left behind" cleaned
 finish "records ordered by second, worker, request"
 
 # 21. Added (LGW-51): a FAIL_LOG that cannot be written is refused before any request, kubectl
-#     call or work directory, without creating or changing the file: a missing directory, a
-#     read-only existing file and (added) a read-only directory. The read-only cases are skipped
-#     as root, who can write anyway.
-for c in missing-dir ro-file ro-dir; do
+#     call or work directory, without creating or changing anything: a missing directory, a
+#     read-only existing file, (added) a read-only directory, and an existing (writable)
+#     directory, with and (added) without a trailing slash. The read-only cases are skipped as
+#     root, who can write anyway.
+for c in missing-dir ro-file ro-dir is-dir is-dir-slash; do
   name="fail-log-$c"
   base="$work/case-$name"
   mkdir -p "$base"
@@ -562,15 +573,29 @@ for c in missing-dir ro-file ro-dir; do
       mkdir -p "$base/ro dir"
       log="$base/ro dir/fail.log"
       chmod 555 "$base/ro dir" ;;
+    is-dir | is-dir-slash)
+      mkdir -p "$base/logs dir"
+      echo "earlier run" >"$base/logs dir/kept.log"
+      log="$base/logs dir"
+      if [[ "$c" == is-dir-slash ]]; then log="$log/"; fi ;;
   esac
+  # What the case directory holds before the run, without the files run adds (calls, output,
+  # pipe, tmp), and the directory FAIL_LOG names, in full: the run must change neither.
+  before_ls="$(case_files "$base")"
+  before_dir="$(ls -lA "$base/logs dir" 2>/dev/null || true)"
   if [[ "$c" != missing-dir && "$(id -u)" -eq 0 ]]; then
     echo "skip  FAIL_LOG cannot be written ($c): running as root"
     continue
   fi
   run "$name" GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401 FAIL_LOG="$log"
   check "want exit 1" rc_is 1
-  check "output lacks 'FAIL_LOG $log cannot be written'" \
-    has "FAIL_LOG $log cannot be written: its directory must exist and be writable"
+  if [[ "$c" == is-dir* ]]; then
+    check "output lacks 'FAIL_LOG $log is a directory: name a file'" \
+      has "FAIL_LOG $log is a directory: name a file"
+  else
+    check "output lacks 'FAIL_LOG $log cannot be written'" \
+      has "FAIL_LOG $log cannot be written: its directory must exist and be writable"
+  fi
   check "called curl" not_called "curl "
   check "called kubectl" not_called "kubectl "
   check "called mktemp" not_called "mktemp "
@@ -578,7 +603,11 @@ for c in missing-dir ro-file ro-dir; do
     missing-dir) check "directory or file created" [ ! -e "$base/no such dir" ] ;;
     ro-file) check "read-only file changed" eq "$(cat "$log")" "earlier run" ;;
     ro-dir) check "file created" [ ! -e "$log" ] ;;
+    is-dir*)
+      check "FAIL_LOG directory changed" eq "$(ls -lA "$base/logs dir")" "$before_dir"
+      check "file in the FAIL_LOG directory changed" eq "$(cat "$base/logs dir/kept.log")" "earlier run" ;;
   esac
+  check "case directory gained or lost files" eq "$(case_files "$base")" "$before_ls"
   finish "refused: FAIL_LOG cannot be written ($c)"
   # Writable again, so the cleanup can remove it.
   chmod u+w "$base"/* 2>/dev/null || true

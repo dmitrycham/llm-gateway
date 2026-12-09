@@ -38,6 +38,10 @@ fi
 # would then lose every record, so it is checked now (without creating the file).
 if [[ -n "$FAIL_LOG" ]]; then
   log_dir="$(dirname "$FAIL_LOG")"
+  if [[ -d "$FAIL_LOG" ]]; then
+    echo "FAIL_LOG $FAIL_LOG is a directory: name a file" >&2
+    exit 1
+  fi
   if [[ ! -d "$log_dir" || ! -w "$log_dir" || (-e "$FAIL_LOG" && ! -w "$FAIL_LOG") ]]; then
     echo "FAIL_LOG $FAIL_LOG cannot be written: its directory must exist and be writable" >&2
     exit 1

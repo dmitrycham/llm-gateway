@@ -38,7 +38,8 @@ gateway:
   # Whole seconds, so the chart can add them up into the grace period
   # (llm-gateway.gatewayGracePeriodSeconds in _helpers.tpl).
   # Traefik's entry point readTimeout is 60s by default; a 59s stream passed through the
-  # Ingress (LGW-51). Above 60, run the long check of runbook step 8 with a longer stream.
+  # Ingress (LGW-51). To go above 60: raise it, redeploy, and run runbook step 8's long check
+  # with a stream close to the new value; keep it only if that passes.
   maxDeadlineSeconds: 60
   shutdownDelaySeconds: 5
   # Starting points until the k6 test measures real use. No CPU limits anywhere: throttling

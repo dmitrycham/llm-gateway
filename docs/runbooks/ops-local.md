@@ -526,8 +526,9 @@ Result (LGW-51, 2026-12-09, Traefik 3.7.19): through the Ingress, HTTP/2 and HTT
 through the port-forward: nothing buffers. A 2700-word stream took 59.2s on both versions and
 ended with `[DONE]`. k3s passes no `respondingTimeouts`, so Traefik's defaults apply:
 `readTimeout` 60s (reading the request only), `writeTimeout` 0 (none), `idleTimeout` 180s.
-Before raising `GATEWAY_MAX_DEADLINE` above 60s, run the long check again with a stream longer
-than 60s.
+To raise `GATEWAY_MAX_DEADLINE` above 60s: raise it, redeploy, then run the long check with a
+stream close to the new deadline, and keep the new value only if it passes (a stream longer than
+the deadline is cut off by the gateway itself, so it cannot be checked before).
 
 ## 9. Operations
 
