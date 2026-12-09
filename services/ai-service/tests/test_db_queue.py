@@ -10,11 +10,12 @@ fail under AI_SERVICE_TEST_REQUIRE_DB.
 claim takes the next due job of any workspace, so every test starts and ends with an
 empty ai.ingestion_jobs (the `empty_queue` fixture). Versions get fresh random ids.
 
-No test sleeps: a lease expires by moving locked_until into the past, and a job becomes
-due by moving run_after. Times are compared with the database clock (now()), never with
-the test host's. A row lock of another transaction comes from `locker`, a migrator
-transaction left open; the connection under test gets lock_timeout = 1s, so code that
-waits for the lock instead of skipping the row fails fast instead of hanging.
+A lease expires by moving locked_until into the past, and a job becomes due by moving
+run_after. The one sleep is in the heartbeat lock-wait test, which is about elapsed time.
+Times are compared with the database clock (now()), never with the test host's. A row
+lock of another transaction comes from `locker`, a migrator transaction left open; the
+connection under test gets lock_timeout = 1s (or reap's own timeout bounds the wait), so
+code that waits for the lock instead of skipping the row fails fast instead of hanging.
 """
 
 import asyncio
@@ -276,6 +277,19 @@ async def fail_fast_on_row_locks(conn: Conn) -> None:
     cur = await conn.execute("SHOW lock_timeout")
     assert await cur.fetchone() == ("1s",)
     await conn.commit()
+
+
+async def lock_version(locker: Conn, v: Version) -> None:
+    """Lock the version row in locker's transaction and leave it open.
+
+    FORCE RLS binds migrator, the owner, too: the setting is needed to see the row.
+    """
+    await locker.execute("SELECT set_config('app.workspace_id', %s, true)", (str(v.workspace_id),))
+    cur = await locker.execute(
+        "SELECT id FROM ai.document_versions WHERE id = %s FOR UPDATE", (v.version_id,)
+    )
+    assert cur.rowcount == 1
+    assert locker.info.transaction_status == TransactionStatus.INTRANS
 
 
 # --- Role and RLS ----------------------------------------------------------------------
@@ -701,6 +715,95 @@ async def test_reap_keeps_a_job_whose_heartbeat_is_in_flight(
     assert_about(await offset_from_now(db, job_id, "locked_until"), CONFIG.lease_duration)
     assert await version_state(service, v) == "pending"
     assert await queue.heartbeat(worker, job, config=CONFIG) is True
+
+
+# reap waits at most 2s per locked version (its SET LOCAL lock_timeout); far more means
+# it hangs.
+REAP_DEADLINE_S = 15.0
+
+
+async def test_reap_leaves_a_dead_job_whose_version_is_locked_for_the_next_pass(
+    service: Conn, worker: Conn, db: Conn, locker: Conn
+) -> None:
+    dead_config = QueueConfig(max_attempts=1)
+    v_locked, locked = await seed_job(service, config=dead_config)
+    v_free_a, free_a = await seed_job(service, config=dead_config)
+    v_free_b, free_b = await seed_job(service, config=dead_config)
+    jobs = (locked, free_a, free_b)
+    for _ in jobs:
+        await claim(worker)
+    for job_id in jobs:
+        await expire_lease(db, job_id)
+    token = (await job_row(db, locked))["lease_token"]
+    await lock_version(locker, v_locked)
+
+    # No lock_timeout of the test's own: reap must bound the wait itself. Two free jobs,
+    # so whatever the loop order, a free job is still reaped after the locked one fails,
+    # unless the locked one comes last.
+    result = await asyncio.wait_for(queue.reap(worker, config=CONFIG), REAP_DEADLINE_S)
+
+    assert result == ReapResult(retried=0, dead=2)
+    assert worker.info.transaction_status == TransactionStatus.IDLE
+    for job_id, v in ((free_a, v_free_a), (free_b, v_free_b)):
+        assert (await job_row(db, job_id))["status"] == "dead"
+        assert await version_state(service, v) == "failed"
+    # The locked one rolled back whole: still processing and expired, version untouched.
+    row = await job_row(db, locked)
+    assert (row["status"], row["lease_token"]) == ("processing", token)
+    assert row["finished_at"] is None
+    assert row["error_code"] is None
+    assert await offset_from_now(db, locked, "locked_until") < timedelta(0)
+    assert await version_state(service, v_locked) == "pending"
+
+    # Released, the next pass ends it.
+    await locker.rollback()
+    result = await asyncio.wait_for(queue.reap(worker, config=CONFIG), REAP_DEADLINE_S)
+    assert result == ReapResult(retried=0, dead=1)
+    row = await job_row(db, locked)
+    assert row["status"] == "dead"
+    assert row["error_code"] == LEASE_EXPIRED
+    assert await version_state(service, v_locked) == "failed"
+
+
+# The heartbeat may wait for the job row's lock (a reaper holding it while it waits for a
+# version lock). The new deadline must count from when the heartbeat lands, not from when
+# it started waiting.
+LOCK_WAIT_S = 1.5
+# Well below LOCK_WAIT_S, so a deadline computed before the wait fails the test.
+HEARTBEAT_TOLERANCE = timedelta(milliseconds=500)
+
+
+# rollback: the lock holder changed nothing. commit-update: it committed a change of the
+# row, so PostgreSQL re-evaluates the heartbeat's UPDATE on the new row version.
+@pytest.mark.parametrize("release", ["rollback", "commit-update"])
+async def test_heartbeat_after_a_lock_wait_counts_the_lease_from_the_end_of_the_wait(
+    service: Conn, worker: Conn, db: Conn, locker: Conn, release: str
+) -> None:
+    _, job_id = await seed_job(service)
+    job = await claim(worker)
+    await lock_jobs(locker, job_id)
+
+    beat = asyncio.create_task(queue.heartbeat(worker, job, config=CONFIG))
+    # The only sleep in this module: the behaviour under test is about elapsed time.
+    await asyncio.sleep(LOCK_WAIT_S)
+    assert not beat.done(), "the heartbeat did not wait for the row lock"
+    if release == "rollback":
+        await locker.rollback()
+    else:
+        cur = await locker.execute(
+            "UPDATE ai.ingestion_jobs SET heartbeat_at = heartbeat_at WHERE id = %s", (job_id,)
+        )
+        assert cur.rowcount == 1
+        await locker.commit()
+
+    assert await asyncio.wait_for(beat, REAP_DEADLINE_S) is True
+    # Read after the heartbeat returned, so its deadline is at most this + lease.
+    offset = await offset_from_now(db, job_id, "locked_until")
+    assert CONFIG.lease_duration - HEARTBEAT_TOLERANCE <= offset <= CONFIG.lease_duration, (
+        f"locked_until is now() + {offset}, expected about now() + {CONFIG.lease_duration}"
+    )
+    beat_offset = await offset_from_now(db, job_id, "heartbeat_at")
+    assert -HEARTBEAT_TOLERANCE <= beat_offset <= timedelta(0)
 
 
 # --- retry -----------------------------------------------------------------------------

@@ -87,7 +87,8 @@ own. Every later change is fenced by the token: it applies only while the job is
 `retry` returns `None`, the lease is lost (the reaper took the job back, and another
 worker may already have it), and the worker must stop the job at once and roll back its
 transaction. `reap` moves jobs whose lease expired to `retry_wait`, or to `dead` at
-`max_attempts`. It skips rows that another transaction holds locked, so one stuck
+`max_attempts`. It skips job rows that another transaction holds locked, and leaves a dead
+job for the next pass when its version row stays locked for 2 seconds, so one stuck
 transaction cannot stop the recovery of other jobs. The settings are in `QueueConfig`.
 
 To end a job, the worker:

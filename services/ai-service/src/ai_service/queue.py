@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Final, Literal, LiteralString
 
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, errors
 from psycopg.pq import TransactionStatus
 from psycopg.rows import class_row, tuple_row
 
@@ -92,10 +92,22 @@ RETURNING j.id, j.workspace_id, j.document_id, j.version_id, j.kind, j.attempts,
           j.max_attempts, j.lease_token
 """
 
+# The heartbeat locks its row first (_HEARTBEAT_LOCK), then extends the lease from
+# clock_timestamp(). An UPDATE computes its new values before it waits on a row lock, and
+# recomputes them only if the lock holder changed the row; after a holder that only locked
+# it (a reaper that rolled back), the deadline would count from before the wait. now() is
+# no better: it is the start of the transaction.
+_HEARTBEAT_LOCK: Final = """
+SELECT 1
+FROM ai.ingestion_jobs
+WHERE id = %(id)s AND lease_token = %(lease_token)s AND status = 'processing'
+FOR UPDATE
+"""
+
 _HEARTBEAT: Final = """
 UPDATE ai.ingestion_jobs
-SET locked_until = now() + %(lease_duration)s,
-    heartbeat_at = now()
+SET locked_until = clock_timestamp() + %(lease_duration)s,
+    heartbeat_at = clock_timestamp()
 WHERE id = %(id)s AND lease_token = %(lease_token)s AND status = 'processing'
 """
 
@@ -179,6 +191,11 @@ SET status = 'dead',
 FROM expired
 WHERE j.id = expired.id
 """
+
+# The dead-job path skips a locked job row, but must then lock the version row. Another
+# transaction (an upload, a purge) may hold it: wait a little, then leave the job for the
+# next pass instead of stalling every other dead job behind it.
+_REAP_VERSION_LOCK_TIMEOUT: Final = "SET LOCAL lock_timeout = '2s'"
 
 # Only a version that is still waiting for this job. An indexed or superseded version keeps
 # its state: it is already searchable, or replaced.
@@ -297,6 +314,8 @@ async def heartbeat[Row](conn: AsyncConnection[Row], job: Job, *, config: QueueC
     """Extend the lease by ``lease_duration``. False: the lease is lost, stop the job."""
     _require_idle(conn, "heartbeat")
     async with conn.transaction():
+        if await _rowcount(conn, _HEARTBEAT_LOCK, _lease(job)) != 1:
+            return False
         params = {**_lease(job), "lease_duration": config.lease_duration}
         return await _rowcount(conn, _HEARTBEAT, params) == 1
 
@@ -361,7 +380,8 @@ async def reap[Row](conn: AsyncConnection[Row], *, config: QueueConfig) -> ReapR
     """Take back jobs whose lease expired: retry them, or end them at max_attempts.
 
     A dead job marks its version failed. That needs the job's workspace for RLS, so each
-    dead job gets a transaction of its own; the retries are one statement.
+    dead job gets a transaction of its own; the retries are one statement. A dead job whose
+    version row stays locked for 2 seconds is left for the next pass.
     """
     _require_idle(conn, "reap")
     error = _error(LEASE_EXPIRED, "lease expired: the worker stopped sending heartbeats")
@@ -377,11 +397,19 @@ async def reap[Row](conn: AsyncConnection[Row], *, config: QueueConfig) -> ReapR
 
     dead = 0
     for job in expired:
-        async with workspace_transaction(conn, job.workspace_id):
-            params = {"id": job.id, "lease_token": job.lease_token, **error}
-            if await _rowcount(conn, _REAP_DEAD, params) == 1:
-                await _mark_version_failed(conn, job.version_id, job.workspace_id)
-                dead += 1
+        ended = False
+        try:
+            async with workspace_transaction(conn, job.workspace_id):
+                await conn.execute(_REAP_VERSION_LOCK_TIMEOUT)
+                params = {"id": job.id, "lease_token": job.lease_token, **error}
+                if await _rowcount(conn, _REAP_DEAD, params) == 1:
+                    await _mark_version_failed(conn, job.version_id, job.workspace_id)
+                    ended = True
+        except errors.LockNotAvailable:
+            # Rolled back: the job stays expired and the next reap tries it again.
+            continue
+        if ended:
+            dead += 1
     return ReapResult(retried=retried, dead=dead)
 
 
