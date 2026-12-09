@@ -14,8 +14,9 @@ A lease expires by moving locked_until into the past, and a job becomes due by m
 run_after. Only the tests about elapsed time (lock waits, a long transaction) sleep.
 Times are compared with the database clock (now()), never with the test host's. A row
 lock of another transaction comes from `locker`, a migrator transaction left open; the
-connection under test gets lock_timeout = 1s (or reap's own timeout bounds the wait), so
-code that waits for the lock instead of skipping the row fails fast instead of hanging.
+connection under test gets lock_timeout = 1s, and for reap also statement_timeout = 1s
+(its dead path has a 2s lock_timeout of its own and catches LockNotAvailable). So code
+that waits for the lock instead of skipping the row fails fast instead of hanging.
 """
 
 import asyncio
@@ -299,6 +300,23 @@ async def fail_fast_on_row_locks(conn: Conn) -> None:
     await conn.execute("SET lock_timeout = '1s'")
     await conn.commit()
     cur = await conn.execute("SHOW lock_timeout")
+    assert await cur.fetchone() == ("1s",)
+    await conn.commit()
+
+
+async def fail_reap_fast_on_row_locks(conn: Conn) -> None:
+    """fail_fast_on_row_locks, plus statement_timeout = 1s for reap's dead path.
+
+    That path sets its own SET LOCAL lock_timeout = '2s' (over the session's 1s) and
+    treats LockNotAvailable as "try again next pass". A _REAP_DEAD that waited for the job
+    row instead of skipping it would take that branch, and a "skips the locked row" test
+    would still pass. The statement timeout fires first, with QueryCanceled, which reap
+    does not catch. Not for the version-lock test: there reap's own 2s must decide.
+    """
+    await fail_fast_on_row_locks(conn)
+    await conn.execute("SET statement_timeout = '1s'")
+    await conn.commit()
+    cur = await conn.execute("SHOW statement_timeout")
     assert await cur.fetchone() == ("1s",)
     await conn.commit()
 
@@ -691,7 +709,7 @@ async def test_reap_skips_an_expired_job_whose_row_is_locked(
     v, job_id = await seed_job(service, config=QueueConfig(max_attempts=max_attempts))
     job = await claim(worker)
     await expire_lease(db, job_id)
-    await fail_fast_on_row_locks(worker)
+    await fail_reap_fast_on_row_locks(worker)
     await lock_jobs(locker, job_id)
 
     assert await queue.reap(worker, config=CONFIG) == ReapResult(retried=0, dead=0)
@@ -720,7 +738,7 @@ async def test_reap_takes_back_other_expired_jobs_around_locked_ones(
         await claim(worker)
     for job_id in jobs:
         await expire_lease(db, job_id)
-    await fail_fast_on_row_locks(worker)
+    await fail_reap_fast_on_row_locks(worker)
     await lock_jobs(locker, locked_retry, locked_dead)
 
     assert await queue.reap(worker, config=CONFIG) == ReapResult(retried=1, dead=1)
@@ -745,7 +763,7 @@ async def test_reap_keeps_a_job_whose_heartbeat_is_in_flight(
     job = await claim(worker)
     await expire_lease(db, job_id)
     beating, reaper = await connect_worker(), await connect_worker()
-    await fail_fast_on_row_locks(reaper)
+    await fail_reap_fast_on_row_locks(reaper)
     # heartbeat's own statement, in a transaction that has not committed yet: its row
     # lock is held while the reaper runs.
     cur = await beating.execute(
@@ -765,6 +783,32 @@ async def test_reap_keeps_a_job_whose_heartbeat_is_in_flight(
     assert_about(await offset_from_now(db, job_id, "locked_until"), CONFIG.lease_duration)
     assert await version_state(service, v) == "pending"
     assert await queue.heartbeat(worker, job, config=CONFIG) is True
+
+
+async def test_reap_after_a_table_lock_wait_gives_the_full_backoff(
+    service: Conn, worker: Conn, db: Conn, locker: Conn
+) -> None:
+    _, job_id = await seed_job(service)
+    await claim(worker)
+    await expire_lease(db, job_id)
+    # Blocks reap's first statement, which SKIP LOCKED (a row-level option) cannot skip.
+    # No timeouts on worker: this test is about the wait.
+    await locker.execute("LOCK TABLE ai.ingestion_jobs IN ACCESS EXCLUSIVE MODE")
+
+    reaping = asyncio.create_task(queue.reap(worker, config=CONFIG))
+    # A sleep: the behaviour under test is about elapsed time.
+    await asyncio.sleep(WAIT_S)
+    assert not reaping.done(), "reap did not wait for the table lock"
+    released_at = await db_clock(db)
+    await locker.rollback()
+
+    assert await asyncio.wait_for(reaping, NO_HANG_S) == ReapResult(retried=1, dead=0)
+    row = await job_row(db, job_id)
+    assert row["status"] == "retry_wait"
+    # Attempt 1: backoff_base, counted from after the wait. With now() it would count
+    # from the reap transaction's start, about WAIT_S before released_at.
+    assert row["run_after"] >= released_at + CONFIG.backoff_base
+    assert_about(await offset_from_now(db, job_id, "run_after"), CONFIG.backoff_base)
 
 
 async def test_reap_leaves_a_dead_job_whose_version_is_locked_for_the_next_pass(

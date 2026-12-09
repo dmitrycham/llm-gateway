@@ -163,9 +163,12 @@ WITH expired AS (
 )
 UPDATE ai.ingestion_jobs j
 SET status = 'retry_wait',
-    run_after = now() + least(%(backoff_cap)s::interval,
-                              %(backoff_base)s::interval
-                              * power(2, least(j.attempts - 1, %(backoff_max_exponent)s))),
+    -- clock_timestamp(), not now(): a reaper that waited on a table lock still gives the
+    -- job its full backoff. Which jobs expired is still judged at the start (now()).
+    run_after = clock_timestamp()
+                + least(%(backoff_cap)s::interval,
+                        %(backoff_base)s::interval
+                        * power(2, least(j.attempts - 1, %(backoff_max_exponent)s))),
     error_code = %(error_code)s,
     error_message = %(error_message)s
 FROM expired
