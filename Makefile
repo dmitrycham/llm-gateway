@@ -77,8 +77,9 @@ py-sync:
 smoke: ## Smoke-test the running Compose stack
 	scripts/smoke-test.sh
 
-# Destructive: rolls the gateway migrations down and up, which deletes every gateway.* row.
-test-db: ## Gateway DB tests against the running Compose stack (wipes gateway.* rows)
+# Destructive: rolls the gateway and ai migrations down and up, which deletes every
+# gateway.* and ai.* row.
+test-db: ## Gateway and ai-service DB tests against the running Compose stack (wipes gateway.* and ai.* rows)
 	scripts/test-db.sh
 
 # -T keeps stdout clean, so KEY=$$(make -s dev-key) captures the key alone.

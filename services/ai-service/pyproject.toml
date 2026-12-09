@@ -11,6 +11,7 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi>=0.66b2",
     "opentelemetry-instrumentation-httpx>=0.66b2",
     "opentelemetry-sdk>=1.45.2",
+    "psycopg[binary]>=3.3.10",
     "pydantic>=2.14",
     "pydantic-settings>=2.16.3",
     "uvicorn[standard]>=0.54.0",
@@ -70,6 +71,8 @@ testpaths = ["tests"]
 # `tools` (dev scripts, not shipped) is imported by its tests from the project root.
 pythonpath = ["."]
 addopts = ["-ra", "--strict-markers", "--cov=ai_service", "--cov-report=term-missing"]
+# `make test-db` runs `-m db` against the Compose PostgreSQL; elsewhere these tests skip.
+markers = ["db: needs PostgreSQL (AI_SERVICE_TEST_DATABASE_URL); run by make test-db"]
 asyncio_mode = "auto"
 # Explicit value silences the pytest-asyncio deprecation warning; each test gets a fresh loop.
 asyncio_default_fixture_loop_scope = "function"
