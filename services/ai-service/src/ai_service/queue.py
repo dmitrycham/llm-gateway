@@ -33,6 +33,7 @@ and returns False once the job has ended; after the end that False is expected.
 """
 
 import math
+import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -52,6 +53,8 @@ MAX_ERROR_MESSAGE_LENGTH: Final = 1000
 MAX_BACKOFF_CAP: Final = timedelta(days=365)
 # Far above any useful number of tries, and far below the integer column's limit.
 MAX_ATTEMPTS: Final = 100
+# Characters an error message cannot carry into the database (see _error).
+_UNSTORABLE: Final = re.compile("[\x00\ud800-\udfff]")
 
 # Every query below is a complete literal: no SQL is built from strings.
 #
@@ -430,9 +433,10 @@ def _lease(job: Job) -> dict[str, uuid.UUID]:
 
 
 def _error(error_code: str, error_message: str) -> dict[str, str]:
-    # PostgreSQL text cannot hold NUL, and an exception message may quote raw bytes of a
-    # broken document: the write must not fail and leave the error unrecorded.
-    message = error_message.replace("\x00", "\ufffd")[:MAX_ERROR_MESSAGE_LENGTH]
+    # An exception message may quote raw bytes of a broken document: NUL, which PostgreSQL
+    # text cannot hold, or lone surrogates (from surrogateescape), which UTF-8 cannot
+    # encode. Either would make the write fail and leave the error unrecorded.
+    message = _UNSTORABLE.sub("\ufffd", error_message)[:MAX_ERROR_MESSAGE_LENGTH]
     return {"error_code": error_code, "error_message": message}
 
 

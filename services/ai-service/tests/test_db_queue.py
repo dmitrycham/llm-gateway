@@ -1255,6 +1255,55 @@ async def test_nul_in_error_message_is_replaced(
     assert (await job_row(db, job_id))["error_message"] == stored
 
 
+# A str that UTF-8 cannot encode: what bytes.decode(..., "surrogateescape") makes of an
+# invalid byte (0xff becomes the lone surrogate U+DCFF).
+SURROGATE_ESCAPED = b"bad \xff byte".decode("utf-8", "surrogateescape")
+# One code point in a Python str (no surrogate pair), four bytes in UTF-8.
+EMOJI = "\U0001f600"
+
+
+@pytest.mark.parametrize("call", [_retry_with, _fail_with], ids=["retry", "fail"])
+@pytest.mark.parametrize(
+    ("message", "stored"),
+    [
+        (SURROGATE_ESCAPED, "bad \ufffd byte"),
+        ("a\ud800b", "a\ufffdb"),
+        ("\udfff", "\ufffd"),
+        # A high and a low surrogate as two code points of a str are two unstorable
+        # characters, not an emoji. Built with chr: the literal "\\ud83d\\ude00" can
+        # compile to the one code point U+1F600.
+        (chr(0xD83D) + chr(0xDE00), "\ufffd\ufffd"),
+        ("nul\x00 and \udcff", "nul\ufffd and \ufffd"),
+        ("\udcff" * 1500, "\ufffd" * MAX_ERROR_MESSAGE_LENGTH),
+        # Valid Unicode is stored as is.
+        (f"ошибка {EMOJI}", f"ошибка {EMOJI}"),
+        # The limit counts code points: the emoji is the 1000th and is kept whole.
+        ("a" * 999 + EMOJI + "tail", "a" * 999 + EMOJI),
+    ],
+    ids=[
+        "surrogateescape",
+        "lone-high",
+        "lone-low",
+        "surrogate-pair-in-str",
+        "nul-and-surrogate",
+        "surrogates-truncated",
+        "valid-non-ascii-and-emoji",
+        "emoji-at-the-limit",
+    ],
+)
+async def test_unencodable_characters_in_error_message_are_replaced(
+    service: Conn, worker: Conn, db: Conn, call: ErrorCall, message: str, stored: str
+) -> None:
+    # A lone surrogate cannot be sent as UTF-8: unreplaced, the write fails and loses the
+    # error.
+    _, job_id = await seed_job(service)
+    job = await claim(worker)
+
+    assert await call(worker, job, message) in ("retry_wait", True)
+
+    assert (await job_row(db, job_id))["error_message"] == stored
+
+
 # --- Guards ----------------------------------------------------------------------------
 
 
