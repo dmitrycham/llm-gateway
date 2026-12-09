@@ -62,7 +62,7 @@ age-keygen -y "$HOME/Library/Application Support/sops/age/keys.txt"
 ```
 
 Back the identity up now, for example as a secure note in a password manager: without it the
-files in git cannot be decrypted (step 8, "Lost age key"). Never commit it or paste it into a
+files in git cannot be decrypted (step 9, "Lost age key"). Never commit it or paste it into a
 chat or ticket.
 
 ## 1. Create the machine
@@ -282,7 +282,7 @@ role (ADR-018). The Cluster reads them for the roles, and the pods for `PGPASSWO
 kubectl create namespace llm-gateway
 ```
 
-Only when `deploy/k8s/secrets` has no files yet (or after a lost key, step 8): `init` writes
+Only when `deploy/k8s/secrets` has no files yet (or after a lost key, step 9): `init` writes
 one file per role. It takes the password of the live Secret if the cluster has one, otherwise
 a random hex one (no escaping needed in a URL). It refuses to make one while the database
 `Cluster` exists, and it fails if the namespace is missing: both mean kubectl points at the
@@ -470,7 +470,52 @@ streams. `terminationGracePeriodSeconds` is computed by the chart from the same 
 (80s with the defaults, `_helpers.tpl`), and the rollout adds a new pod before it stops an old
 one (`maxUnavailable: 0`).
 
-## 8. Operations
+When requests fail, the report lists the grouped reasons, then the first 5 failed requests in
+full (`FAIL_DETAILS`): when each failed (seconds since the start; the rollout's start and end
+are printed the same way), the HTTP version, the response headers and the first 1000 bytes of
+the body. A reply from the gateway carries `X-Request-ID`, and its error body has the same
+`request_id`. If those are missing, something other than the gateway answered.
+
+## 8. SSE through the Ingress
+
+The gateway flushes every SSE event and sends `X-Accel-Buffering: no`. This step checks that
+the events also reach the client one by one through Traefik. With the mock provider, each
+word of the prompt comes back as one chunk, 20ms apart (`gateway.mockChunkDelay`).
+`scripts/k8s-sse-check.sh` stamps each chunk's arrival time. It fails if the chunks span less
+than half the expected time (the response was held back) or if the median gap between chunks
+is under half the delay (sent in bursts). It runs over HTTP/2 and HTTP/1.1. Uses
+`GATEWAY_API_KEY` from step 6.
+
+```sh
+scripts/k8s-sse-check.sh
+```
+
+A stream close to `GATEWAY_MAX_DEADLINE` (60s): 2700 words take about 54s, so a proxy timeout
+on the response would cut it off before `[DONE]`.
+
+```sh
+PROMPT_WORDS=2700 scripts/k8s-sse-check.sh
+```
+
+Baseline without the Ingress: forward a local port to the gateway Service in a second pane,
+then run the check against it (HTTP/1.1 only: the gateway serves no cleartext HTTP/2).
+
+```sh
+kubectl -n llm-gateway port-forward svc/llm-gateway-gateway 18080:http
+```
+
+```sh
+BASE_URL=http://127.0.0.1:18080 scripts/k8s-sse-check.sh
+```
+
+Traefik's image and arguments: k3s's chart sets the entry point timeouts there, if it changes
+them from Traefik's defaults.
+
+```sh
+kubectl -n kube-system get deploy traefik -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}{.spec.template.spec.containers[0].args}{"\n"}'
+```
+
+## 9. Operations
 
 Logs:
 
@@ -548,7 +593,7 @@ the new key. Commit. If the cluster is gone as well, `init` makes new passwords;
 is new anyway. If the key **leaked** rather than got lost, do the same and then rotate every
 password: the old files stay readable with the old key in git history.
 
-## 9. Teardown
+## 10. Teardown
 
 The application only; the database and its Secrets stay:
 

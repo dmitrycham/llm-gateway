@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Tests for scripts/k8s-rollout-check.sh without a cluster. curl, kubectl, sleep and mktemp are
 # replaced by stubs on PATH:
-# - curl answers at once, per STUB_CURL: ok (200 with data: [DONE]), mixed (worker 1 gets 502,
-#   the rest ok) or nodone (200 without [DONE]);
+# - curl answers at once, writes the -D header file (with an X-Request-ID) and prints
+#   "<code> <version>" for -w, per STUB_CURL: ok (200 with data: [DONE]), mixed (worker 1 gets
+#   502, the rest ok), nodone (200 without [DONE]), auth401 (every request gets 401 with
+#   WWW-Authenticate and a JSON body) or curlfail (worker 1's first request is ok, every later
+#   one fails with a curl error, no headers or body, "000 0"; the other workers are ok);
 # - kubectl `rollout restart` succeeds; `rollout status` waits until every worker has logged a
 #   request, then succeeds, or fails with STUB_KUBECTL=fail;
 # - sleep returns at once, so the script's 5s + 10s pauses cost nothing;
@@ -36,7 +39,8 @@ REAL_MKTEMP="$(command -v mktemp)"
 export REAL_SLEEP REAL_MKTEMP
 # Nothing may come from the caller's environment: every case sets its own key, the checks expect
 # the script's defaults for the rest, and the stub modes are set per case.
-unset GATEWAY_API_KEY BASE_URL CA_CERT NAMESPACE DEPLOYMENT ROLLOUT_TIMEOUT STUB_CURL STUB_KUBECTL
+unset GATEWAY_API_KEY BASE_URL CA_CERT NAMESPACE DEPLOYMENT ROLLOUT_TIMEOUT FAIL_DETAILS STUB_CURL \
+  STUB_KUBECTL
 key="test-key-$$"
 
 mkdir -p "$work/bin"
@@ -51,11 +55,13 @@ cat >"$work/bin/curl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "curl $*" >>"$STUB_DIR/calls"
-out="" conf=""
+out="" conf="" hdr="" wfmt=""
 while (($#)); do
   case "$1" in
     -o) out="$2"; shift ;;
     -K) conf="$2"; shift ;;
+    -D) hdr="$2"; shift ;;
+    -w) wfmt="$2"; shift ;;
   esac
   shift
 done
@@ -67,16 +73,34 @@ if [[ -n "$conf" ]]; then
   mv -f "$STUB_DIR/curl.conf.$$" "$STUB_DIR/curl.conf"
 fi
 dirname "$out" >"$STUB_DIR/workdir"
-code=200
+# Requests of one worker run one after another, so a counter file per worker needs no lock.
+worker="$(basename "$out" .out)"
+n=$(($(cat "$STUB_DIR/n-$worker" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$STUB_DIR/n-$worker"
+code=200 version=2 extra="" ctype="text/event-stream" rid="req-ok-$worker-$n"
 body=$'data: {"choices":[{"delta":{"content":"word1 "}}]}\n\ndata: [DONE]\n'
 case "${STUB_CURL:-ok}" in
   ok) ;;
-  mixed) if [[ "$out" == */1.out ]]; then code=502 body='{"error":"bad gateway"}'; fi ;;
+  mixed) if [[ "$worker" == 1 ]]; then code=502 body='{"error":"bad gateway"}'; fi ;;
   nodone) body=$'data: {"choices":[{"delta":{"content":"word1 "}}]}\n' ;;
+  auth401)
+    code=401 ctype=application/json rid="rid-401-$worker-$n" extra=$'WWW-Authenticate: Bearer\r\n'
+    body='{"error":{"message":"invalid API key","type":"authentication_error"}}' ;;
+  curlfail)
+    if [[ "$worker" == 1 && $n -gt 1 ]]; then
+      echo "curl: (56) Recv failure: Connection reset by peer" >&2
+      if [[ -n "$wfmt" ]]; then printf '000 0'; fi
+      "$REAL_SLEEP" 0.02
+      exit 56
+    fi ;;
   *) echo "stub curl: unknown STUB_CURL=$STUB_CURL" >&2; exit 2 ;;
 esac
+if [[ -n "$hdr" ]]; then
+  printf 'HTTP/%s %s\r\nContent-Type: %s\r\nX-Request-ID: %s\r\n%s\r\n' \
+    "$version" "$code" "$ctype" "$rid" "$extra" >"$hdr"
+fi
 printf '%s' "$body" >"$out"
-printf '%s' "$code"
+if [[ -n "$wfmt" ]]; then printf '%s %s' "$code" "$version"; else printf '%s' "$code"; fi
 # A worker loops straight into the next request; a short pause keeps a run that leaks workers
 # from starving the test of CPU. The checks never depend on it.
 "$REAL_SLEEP" 0.02
@@ -183,6 +207,22 @@ not_grep() { [[ -f "$2" ]] && ! grep -q -- "$1" "$2"; }
 cleaned() { [[ -z "$(ls -A "$dir/tmp")" ]]; }
 rc_is() { [[ $rc -eq $1 ]]; }
 rc_fail() { [[ $rc -ne 0 && $rc -ne 124 ]]; }
+# has_line <ERE>: some line of the output matches.
+has_line() { grep -qE -- "$1" <<<"$out"; }
+# lines_of <fixed string>: how many output lines contain it.
+lines_of() { grep -cF -- "$1" <<<"$out" || true; }
+# failed_count: the "failed: N" of the summary line (empty without one).
+failed_count() { sed -n 's/^requests: [0-9]*, failed: \([0-9]*\)$/\1/p' <<<"$out"; }
+is_num() { [[ "$1" =~ ^[0-9]+$ ]]; }
+eq() { [[ "$1" == "$2" ]]; }
+ge() { [[ "$1" -ge "$2" ]]; }
+# before <fixed a> <fixed b>: the first line with a comes before the first line with b.
+before() {
+  local a b
+  a="$(grep -nF -- "$1" <<<"$out" | head -n 1 | cut -d: -f1)"
+  b="$(grep -nF -- "$2" <<<"$out" | head -n 1 | cut -d: -f1)"
+  [[ -n "$a" && -n "$b" && "$a" -lt "$b" ]]
+}
 
 finish() { # name
   if ((${#problems[@]} > 0)); then
@@ -294,6 +334,112 @@ check "curl config lacks the Authorization header" \
   grep -qxF "header = \"Authorization: Bearer $key\"" "$dir/curl.conf"
 check "work directory left behind" cleaned
 finish "http BASE_URL: no CA check, no cacert line"
+
+# 11. Added (LGW-51): every request gets a 401 with headers and a JSON body. The report keeps
+#     the grouped summary, then shows the first FAIL_DETAILS (default 5) records in full: the
+#     reason with +Ns, the HTTP version, the response headers (without \r) and the body. The
+#     rollout start and end carry +Ns too. The key appears nowhere in the output.
+run auth-401 GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401
+m="$(failed_count)"
+check "want exit 1" rc_is 1
+check "no failed count in the summary" is_num "$m"
+if is_num "$m"; then
+  shown=$((m < 5 ? m : 5))
+  check "output lacks 'first $shown of $m failed requests in full:'" \
+    has "first $shown of $m failed requests in full:"
+  check "want $shown records in full" eq "$(lines_of "--- worker ")" "$shown"
+fi
+check "output lacks the grouped 401 reason" \
+  has_line '^ *[0-9]+ fail http 401: \{"error":\{"message":"invalid API key"'
+check "grouped summary not before the records" before "fail http 401:" "failed requests in full:"
+check "record lacks the reason with +Ns" \
+  has_line '^--- worker [12] request [0-9]+, at \+[0-9]+s: http 401: \{"error":\{"message":"invalid API key"'
+check "record lacks 'HTTP version: 2'" has_line '^HTTP version: 2$'
+check "record lacks the headers title" has_line '^response headers:$'
+check "record lacks the status line" has_line '^  HTTP/2 401$'
+check "record lacks X-Request-ID" has_line '^  X-Request-ID: rid-401-[12]-[0-9]+$'
+check "record lacks WWW-Authenticate" has_line '^  WWW-Authenticate: Bearer$'
+check "record lacks the body title" has_line '^body \(first 1000 bytes\):$'
+check "record lacks the body" \
+  has_line '^  \{"error":\{"message":"invalid API key","type":"authentication_error"\}\}$'
+check "output has a carriage return" lacks $'\r'
+check "rollout start lacks +Ns" \
+  has_line '^rollout: restarting deployment/llm-gateway-gateway in llm-gateway at \+[0-9]+s$'
+check "rollout end lacks +Ns" has_line '^rollout: done at \+[0-9]+s$'
+check "API key in the output" lacks "$key"
+check "API key in curl arguments" not_called "$key"
+check "work directory left behind" cleaned
+finish "401 with headers and body: records in full"
+
+# 12. Added (LGW-51): FAIL_DETAILS=1 with more failures than that (both workers fail every
+#     request, so at least 2): one record, and the line counts all of them.
+run fail-details-1 GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401 FAIL_DETAILS=1
+m="$(failed_count)"
+check "want exit 1" rc_is 1
+check "want at least 2 failed requests" ge "${m:-0}" 2
+check "output lacks 'first 1 of $m failed requests in full:'" has "first 1 of $m failed requests in full:"
+check "want 1 record in full" eq "$(lines_of "--- worker ")" 1
+check "record lacks the body" has '  {"error":{"message":"invalid API key"'
+check "output lacks the grouped 401 reason" has "fail http 401:"
+check "API key in the output" lacks "$key"
+check "work directory left behind" cleaned
+finish "FAIL_DETAILS=1: one record of many"
+
+# 13. Added (LGW-51): FAIL_DETAILS=0: the grouped summary only, no record.
+run fail-details-0 GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401 FAIL_DETAILS=0
+check "want exit 1" rc_is 1
+check "output lacks the grouped 401 reason" has "fail http 401:"
+check "output has the records line" lacks "failed requests in full"
+check "output has a record" lacks "--- worker "
+check "output has record headers" lacks "response headers:"
+check "work directory left behind" cleaned
+finish "FAIL_DETAILS=0: no records"
+
+# 14. Added (LGW-51): FAIL_DETAILS that is not a whole number: refused before any request,
+#     kubectl call or work directory.
+for v in abc -1 1.5 " 3"; do
+  run "fail-details-invalid" GATEWAY_API_KEY="$key" CA_CERT="$ca" FAIL_DETAILS="$v"
+  check "want exit 1" rc_is 1
+  check "output lacks 'FAIL_DETAILS must be a whole number, got '$v''" \
+    has "FAIL_DETAILS must be a whole number, got '$v'"
+  check "called curl" not_called "curl "
+  check "called kubectl" not_called "kubectl "
+  check "called mktemp" not_called "mktemp "
+  finish "refused: FAIL_DETAILS='$v'"
+  rm -rf "$dir"
+done
+
+# 14b. Added: a whole number with a leading zero (FAIL_DETAILS=08) passes the check above, so it
+#      must either be refused up front too or show the records; bash arithmetic reads 08 as a
+#      bad octal number.
+run fail-details-08 GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401 FAIL_DETAILS=08
+check "want exit 1" rc_is 1
+check "output has a bash arithmetic error" lacks "value too great for base"
+if not_called "curl "; then
+  check "refused without saying why" has "FAIL_DETAILS"
+else
+  check "output lacks the records line" has "failed requests in full:"
+  check "output lacks a record" has "--- worker "
+fi
+check "work directory left behind" cleaned
+finish "FAIL_DETAILS=08: refused or records shown"
+
+# 15. Added (LGW-51): curl fails (no response): the record keeps curl's stderr and the version
+#     curl's -w gives ("0"), and none of the headers of the worker's previous, successful request.
+run curl-fails GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=curlfail
+check "want exit 1" rc_is 1
+check "output lacks the grouped curl reason" \
+  has_line '^ *[0-9]+ fail curl: curl: \(56\) Recv failure: Connection reset by peer'
+check "record lacks the reason with +Ns" \
+  has_line '^--- worker 1 request [0-9]+, at \+[0-9]+s: curl: curl: \(56\) Recv failure'
+check "record lacks 'HTTP version: 0'" has_line '^HTTP version: 0$'
+check "record lacks the curl stderr line" has_line '^curl: curl: \(56\) Recv failure: Connection reset by peer'
+check "record has the previous request's headers" lacks "req-ok-"
+check "record has a status line" lacks "  HTTP/"
+check "a worker 2 request recorded as failed" lacks "--- worker 2 "
+check "API key in the output" lacks "$key"
+check "work directory left behind" cleaned
+finish "curl failure recorded with its stderr"
 
 if ((failures > 0)); then
   echo "$failures failed"

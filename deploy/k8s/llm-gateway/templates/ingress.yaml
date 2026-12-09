@@ -4,7 +4,9 @@
 {{- if and $tls.enabled (not .Values.ingress.host) -}}
 {{- fail "ingress.tls.enabled needs ingress.host: the certificate is issued for that name" -}}
 {{- end -}}
-# The SSE-through-Ingress (buffering) check comes in a later task.
+# SSE needs no setting here: Traefik flushes a text/event-stream response after every write,
+# whatever its flushInterval, and its entry points have no write timeout by default.
+# scripts/k8s-sse-check.sh checks both on the live cluster (runbook step 8, LGW-51).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
