@@ -2,9 +2,8 @@
 
 Marked `db`: `make test-db` runs them against the Compose PostgreSQL as ai_service, the
 role under the RLS policies, and registers embedding profiles as migrator (ai_service may
-only read them). Without AI_SERVICE_TEST_DATABASE_URL, AI_SERVICE_TEST_MIGRATOR_DATABASE_URL
-and AI_SERVICE_TEST_MIGRATOR_PASSWORD they skip, or fail under AI_SERVICE_TEST_REQUIRE_DB
-(db_settings.py).
+only read them). Without the variables of db_settings.py (AI_SERVICE_TEST_DATABASE_URL and
+the others) they skip, or fail under AI_SERVICE_TEST_REQUIRE_DB.
 
 Every test uses fresh random workspace and row ids, so a rerun without rolling the
 migrations back does not collide with earlier rows. Embedding profiles are global: they
@@ -27,17 +26,15 @@ from typing import LiteralString
 
 import psycopg
 import pytest
-from psycopg import AsyncConnection, errors, sql
+from psycopg import errors, sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import TupleRow
 
 from ai_service.db import workspace_transaction
+from db_rows import Conn, ConnectFactory, insert_document, insert_version
 from db_settings import DatabaseSettings, load_database_settings
 
 pytestmark = pytest.mark.db
-
-type Conn = AsyncConnection[TupleRow]
-type ConnectFactory = Callable[[], Awaitable[Conn]]
 
 ENGLISH_CONTENT = "The quick brown foxes were jumping over the lazy dogs"
 TEST_DIMENSIONS = 3
@@ -75,45 +72,6 @@ async def migrator(database_settings: DatabaseSettings) -> AsyncIterator[Conn]:
     )
     yield conn
     await conn.close()
-
-
-async def insert_document(
-    conn: Conn,
-    *,
-    document_id: uuid.UUID,
-    workspace_id: uuid.UUID,
-    fts_config: str = "english",
-) -> None:
-    await conn.execute(
-        "INSERT INTO ai.documents (id, workspace_id, title, fts_config) VALUES (%s, %s, %s, %s)",
-        (document_id, workspace_id, "title", fts_config),
-    )
-
-
-async def insert_version(
-    conn: Conn,
-    *,
-    version_id: uuid.UUID,
-    document_id: uuid.UUID,
-    workspace_id: uuid.UUID,
-    version: int = 1,
-    content_hash: bytes | None = None,
-    state: str = "pending",
-) -> None:
-    await conn.execute(
-        "INSERT INTO ai.document_versions"
-        " (id, document_id, workspace_id, version, content_hash, storage_path, state)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
-        (
-            version_id,
-            document_id,
-            workspace_id,
-            version,
-            secrets.token_bytes(32) if content_hash is None else content_hash,
-            f"test/{version_id}",
-            state,
-        ),
-    )
 
 
 async def insert_chunk(

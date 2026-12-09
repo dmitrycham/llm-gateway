@@ -12,6 +12,8 @@
 #    connect as ai_service, the role under the RLS policies of ADR-008. Embedding profiles
 #    are read-only for ai_service, so the tests create them as migrator
 #    (AI_SERVICE_TEST_MIGRATOR_DATABASE_URL and AI_SERVICE_TEST_MIGRATOR_PASSWORD).
+#    The queue tests claim, heartbeat and reap as ai_worker, the indexing worker's role
+#    (AI_SERVICE_TEST_WORKER_DATABASE_URL and AI_SERVICE_TEST_WORKER_PASSWORD).
 #    AI_SERVICE_TEST_REQUIRE_DB=1 makes a missing variable fail the tests instead of
 #    skipping them, so a renamed variable cannot turn this step into a green no-op.
 #
@@ -41,6 +43,9 @@ migrator_password="$(docker compose exec -T postgres printenv MIGRATOR_PASSWORD)
 # container, which created the role with it.
 ai_service_password="$(docker compose exec -T postgres printenv AI_SERVICE_PASSWORD)" ||
   fail "postgres: could not read AI_SERVICE_PASSWORD"
+# The worker does not exist yet either: the same source for its role's password.
+ai_worker_password="$(docker compose exec -T postgres printenv AI_WORKER_PASSWORD)" ||
+  fail "postgres: could not read AI_WORKER_PASSWORD"
 
 # The same URL as the migrate service in compose.yaml; it reads PGPASSWORD from its own
 # environment. PGDATABASE is passed explicitly: a new container takes POSTGRES_DB from
@@ -79,5 +84,7 @@ AI_SERVICE_TEST_DATABASE_URL="postgres://ai_service@${pg_addr}/${pg_db}?sslmode=
   PGPASSWORD="$ai_service_password" \
   AI_SERVICE_TEST_MIGRATOR_DATABASE_URL="postgres://migrator@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
   AI_SERVICE_TEST_MIGRATOR_PASSWORD="$migrator_password" \
+  AI_SERVICE_TEST_WORKER_DATABASE_URL="postgres://ai_worker@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
+  AI_SERVICE_TEST_WORKER_PASSWORD="$ai_worker_password" \
   AI_SERVICE_TEST_REQUIRE_DB=1 \
   uv run --locked pytest -m db --no-cov

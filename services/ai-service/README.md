@@ -56,5 +56,44 @@ well: indexes need it, and RLS is the safety net, not the filter. Never use a pl
 
 The DB tests are marked `db` and skip unless `AI_SERVICE_TEST_DATABASE_URL` is set.
 `make test-db` (from the repository root, with the Compose stack running) sets it and runs
-them as `ai_service`. It rolls the `gateway` and `ai` migrations down and up first, so it
+them as `ai_service`, and the queue tests also as `ai_worker`. It rolls the `gateway` and `ai` migrations down and up first, so it
 deletes every `gateway.*` and `ai.*` row.
+
+## Indexing queue
+
+Indexing jobs live in `ai.ingestion_jobs`
+([ADR-002](../../docs/decisions/002-indexing-queue-in-postgresql.md)); the code is
+`ai_service.queue`. A job goes `queued` → `processing` → `completed`. A retryable error or
+an expired lease sends it to `retry_wait` with an exponential backoff and then back to
+`processing`. A final error ends it as `failed`, and reaching `max_attempts` ends it as
+`dead`. Both `failed` and `dead` also mark the document version `failed` (only a version
+that is still `pending` or `indexing`). At most one job per version is active at a time,
+so a failed version is retried by enqueueing a new job.
+
+The table is not under RLS: a worker claims the next job of any workspace, then works on
+the search tables in `workspace_transaction(conn, job.workspace_id)`.
+
+| Call | Role | Transaction |
+| --- | --- | --- |
+| `enqueue` | `ai_service` (upload) | the caller's, together with the version insert |
+| `claim`, `heartbeat`, `reap` | `ai_worker` | their own; the connection must be idle |
+| `complete` | `ai_worker` | the caller's, together with the version activation |
+| `retry`, `fail` | `ai_worker` | the caller's `workspace_transaction` for the job's workspace |
+
+A claim gives the job a new `lease_token` and a lease of `lease_duration` (5 minutes). The
+worker sends a heartbeat every `heartbeat_interval` (30 seconds) on a connection of its
+own. Every later change is fenced by the token: it applies only while the job is still
+`processing` under that claim. When `heartbeat`, `complete` or `fail` returns `False`, or
+`retry` returns `None`, the lease is lost (the reaper took the job back, and another
+worker may already have it), and the worker must stop the job at once and roll back its
+transaction. `reap` moves jobs whose lease expired to `retry_wait`, or to `dead` at
+`max_attempts`. It skips rows that another transaction holds locked, so one stuck
+transaction cannot stop the recovery of other jobs. The settings are in `QueueConfig`.
+
+To end a job, the worker:
+
+1. stops its heartbeat task. A heartbeat that is still running waits for the ending
+   transaction and then returns `False`, which after the end is expected;
+2. calls `complete`, `retry` or `fail` first in the ending transaction, before it writes
+   the version. The reaper locks the job row before the version row, and the opposite
+   order can deadlock with it.
