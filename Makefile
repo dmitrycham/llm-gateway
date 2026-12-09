@@ -129,7 +129,7 @@ lint-helm: ## Lint and render the Helm chart (needs helm)
 	helm lint --strict $(CHART) --kube-version $(K8S_VERSION) --set image.tag=lint
 	helm template llm-gateway $(CHART) --kube-version $(K8S_VERSION) --set image.tag=lint >/dev/null
 
-test-helm: ## Test the Helm chart and the k8s scripts (needs helm, ruby)
+test-helm: ## Test the Helm chart and the k8s scripts (needs helm, ruby, perl)
 	K8S_VERSION=$(K8S_VERSION) deploy/k8s/llm-gateway.test.rb
 	scripts/k8s-rollout-check.test.sh
 	scripts/k8s-sse-check.test.sh

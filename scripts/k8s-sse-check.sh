@@ -56,6 +56,13 @@ if [[ "$BASE_URL" == https://* && ! -r "$CA_CERT" ]]; then
   exit 1
 fi
 
+# perl stamps the chunks (check below). It ships with macOS and Ubuntu, but without it every
+# request would only show up as a failed pipeline.
+if ! perl -MTime::HiRes -e 1 2>/dev/null; then
+  echo "perl with Time::HiRes is required to time the chunks" >&2
+  exit 1
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -74,20 +81,36 @@ echo "sse: $BASE_URL, $PROMPT_WORDS words, chunk delay ${CHUNK_DELAY_MS}ms, HTTP
 
 # check <version>: one streamed request; prints an ok or FAIL line and returns 1 on FAIL.
 check() {
-  local v="$1" flag rc=0 status got_version median summary
+  local v="$1" flag rc=0 pst="0 0" status got_version median summary
   case "$v" in
     2) flag=--http2 ;;
     *) flag=--http1.1 ;;
   esac
-  rm -f "$work/headers" "$work/stamped" "$work/gaps"
+  rm -f "$work/headers" "$work/stamped" "$work/gaps" "$work/curl.rc"
   # curl -N writes each chunk as it comes; perl stamps every line with the seconds since the
   # pipeline started ($| = 1: no buffering on its side either). bash has no sub-second clock
   # before 5.0, and macOS ships 3.2.
-  curl -sS -N "$flag" --max-time "$MAX_TIME" -K "$work/curl.conf" \
-    -H 'Content-Type: application/json' --data-binary "@$work/body.json" \
-    -D "$work/headers" "$BASE_URL/v1/chat/completions" 2>"$work/curl.err" |
+  # curl's exit code goes to a file and perl's comes from PIPESTATUS, so a failure of either
+  # is reported as what it is. (Under pipefail the pipeline's status could be either side's:
+  # a killed curl side would read as a perl failure.)
+  {
+    rc=0
+    curl -sS -N "$flag" --max-time "$MAX_TIME" -K "$work/curl.conf" \
+      -H 'Content-Type: application/json' --data-binary "@$work/body.json" \
+      -D "$work/headers" "$BASE_URL/v1/chat/completions" 2>"$work/curl.err" || rc=$?
+    echo "$rc" >"$work/curl.rc"
+  } |
     perl -MTime::HiRes=time -ne 'BEGIN { $| = 1; $t0 = time } printf "%.4f %s", time - $t0, $_' \
-      >"$work/stamped" || rc=$?
+      >"$work/stamped" || pst="${PIPESTATUS[*]}"
+  if [[ "${pst#* }" != 0 ]]; then
+    echo "FAIL  HTTP/$v: the timestamping perl exited ${pst#* }"
+    return 1
+  fi
+  # A missing or odd code (the curl side was killed before writing it) must not read as success.
+  if ! rc="$(cat "$work/curl.rc" 2>/dev/null)" || [[ ! "$rc" =~ ^[0-9]+$ ]]; then
+    echo "FAIL  HTTP/$v: curl's exit code was not recorded"
+    return 1
+  fi
   if ((rc != 0)); then
     echo "FAIL  HTTP/$v: curl exit $rc: $(tr '\n' ' ' <"$work/curl.err")"
     return 1

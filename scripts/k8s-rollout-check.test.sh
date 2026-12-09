@@ -4,10 +4,12 @@
 # - curl answers at once, writes the -D header file (with an X-Request-ID) and prints
 #   "<code> <version>" for -w, per STUB_CURL: ok (200 with data: [DONE]), mixed (worker 1 gets
 #   502, the rest ok), nodone (200 without [DONE]), auth401 (every request gets 401 with
-#   WWW-Authenticate and a JSON body) or curlfail (worker 1's first request is ok, every later
-#   one fails with a curl error, no headers or body, "000 0"; the other workers are ok);
-# - kubectl `rollout restart` succeeds; `rollout status` waits until every worker has logged a
-#   request, then succeeds, or fails with STUB_KUBECTL=fail;
+#   WWW-Authenticate and the gateway's JSON error body, its request_id unique per request),
+#   nobody (every request gets 502 with headers but writes no -o file) or curlfail (worker 1's
+#   first request is ok, every later one fails with a curl error, no headers or body, "000 0";
+#   the other workers are ok);
+# - kubectl `rollout restart` succeeds; `rollout status` waits until every worker has logged
+#   STUB_MIN_REQUESTS requests (default 1), then succeeds, or fails with STUB_KUBECTL=fail;
 # - sleep returns at once, so the script's 5s + 10s pauses cost nothing;
 # - mktemp -d makes the script's work directory inside the case directory (macOS mktemp ignores
 #   TMPDIR without a template), so the test can see it and check that it is removed.
@@ -39,8 +41,8 @@ REAL_MKTEMP="$(command -v mktemp)"
 export REAL_SLEEP REAL_MKTEMP
 # Nothing may come from the caller's environment: every case sets its own key, the checks expect
 # the script's defaults for the rest, and the stub modes are set per case.
-unset GATEWAY_API_KEY BASE_URL CA_CERT NAMESPACE DEPLOYMENT ROLLOUT_TIMEOUT FAIL_DETAILS STUB_CURL \
-  STUB_KUBECTL
+unset GATEWAY_API_KEY BASE_URL CA_CERT NAMESPACE DEPLOYMENT ROLLOUT_TIMEOUT FAIL_DETAILS FAIL_LOG \
+  STUB_CURL STUB_KUBECTL STUB_MIN_REQUESTS
 key="test-key-$$"
 
 mkdir -p "$work/bin"
@@ -85,7 +87,10 @@ case "${STUB_CURL:-ok}" in
   nodone) body=$'data: {"choices":[{"delta":{"content":"word1 "}}]}\n' ;;
   auth401)
     code=401 ctype=application/json rid="rid-401-$worker-$n" extra=$'WWW-Authenticate: Bearer\r\n'
-    body='{"error":{"message":"invalid API key","type":"authentication_error"}}' ;;
+    body='{"error":{"message":"API key is missing or invalid","type":"authentication_error",'
+    body+='"code":"unauthenticated","param":null,"retryable":false},'
+    body+="\"request_id\":\"req-$worker-$n-$$\"}" ;;
+  nobody) code=502 ctype=text/plain ;;
   curlfail)
     if [[ "$worker" == 1 && $n -gt 1 ]]; then
       echo "curl: (56) Recv failure: Connection reset by peer" >&2
@@ -99,7 +104,7 @@ if [[ -n "$hdr" ]]; then
   printf 'HTTP/%s %s\r\nContent-Type: %s\r\nX-Request-ID: %s\r\n%s\r\n' \
     "$version" "$code" "$ctype" "$rid" "$extra" >"$hdr"
 fi
-printf '%s' "$body" >"$out"
+if [[ "${STUB_CURL:-ok}" != nobody ]]; then printf '%s' "$body" >"$out"; fi
 if [[ -n "$wfmt" ]]; then printf '%s %s' "$code" "$version"; else printf '%s' "$code"; fi
 # A worker loops straight into the next request; a short pause keeps a run that leaks workers
 # from starving the test of CPU. The checks never depend on it.
@@ -113,12 +118,14 @@ echo "kubectl $*" >>"$STUB_DIR/calls"
 case "$*" in
   *"rollout restart"*) exit 0 ;;
   *"rollout status"*)
-    # Hold the rollout until every worker has logged a request (10s at most), so the workers
-    # are running when the rollout ends or fails.
+    # Hold the rollout until every worker has logged STUB_MIN_REQUESTS requests (10s at most),
+    # so the workers are running when the rollout ends or fails.
     for ((i = 0; i < 200; i++)); do
       n=0
       if [[ -s "$STUB_DIR/workdir" ]]; then
-        for f in "$(cat "$STUB_DIR/workdir")"/*.log; do [[ -s "$f" ]] && n=$((n + 1)); done
+        for f in "$(cat "$STUB_DIR/workdir")"/*.log; do
+          if [[ -s "$f" ]] && (($(wc -l <"$f") >= ${STUB_MIN_REQUESTS:-1})); then n=$((n + 1)); fi
+        done
       fi
       if ((n >= WORKERS)); then
         if [[ "${STUB_KUBECTL:-ok}" == fail ]]; then
@@ -209,6 +216,7 @@ rc_is() { [[ $rc -eq $1 ]]; }
 rc_fail() { [[ $rc -ne 0 && $rc -ne 124 ]]; }
 # has_line <ERE>: some line of the output matches.
 has_line() { grep -qE -- "$1" <<<"$out"; }
+not_grep_out() { ! has_line "$1"; }
 # lines_of <fixed string>: how many output lines contain it.
 lines_of() { grep -cF -- "$1" <<<"$out" || true; }
 # failed_count: the "failed: N" of the summary line (empty without one).
@@ -216,6 +224,8 @@ failed_count() { sed -n 's/^requests: [0-9]*, failed: \([0-9]*\)$/\1/p' <<<"$out
 is_num() { [[ "$1" =~ ^[0-9]+$ ]]; }
 eq() { [[ "$1" == "$2" ]]; }
 ge() { [[ "$1" -ge "$2" ]]; }
+# The gateway's 401 body without its request_id, as an ERE.
+ERR401='\{"error":\{"message":"API key is missing or invalid","type":"authentication_error","code":"unauthenticated","param":null,"retryable":false\}'
 # before <fixed a> <fixed b>: the first line with a comes before the first line with b.
 before() {
   local a b
@@ -335,10 +345,11 @@ check "curl config lacks the Authorization header" \
 check "work directory left behind" cleaned
 finish "http BASE_URL: no CA check, no cacert line"
 
-# 11. Added (LGW-51): every request gets a 401 with headers and a JSON body. The report keeps
-#     the grouped summary, then shows the first FAIL_DETAILS (default 5) records in full: the
-#     reason with +Ns, the HTTP version, the response headers (without \r) and the body. The
-#     rollout start and end carry +Ns too. The key appears nowhere in the output.
+# 11. Added (LGW-51): every request gets a 401 with headers and the gateway's JSON error body,
+#     its request_id unique per request. The summary groups them into one line (the reason
+#     drops the request_id), then shows the first FAIL_DETAILS (default 5) records in full: the
+#     reason with +Ns, the HTTP version, the response headers (without \r) and the whole body,
+#     request_id included. The rollout start and end carry +Ns too. The key appears nowhere.
 run auth-401 GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401
 m="$(failed_count)"
 check "want exit 1" rc_is 1
@@ -348,20 +359,29 @@ if is_num "$m"; then
   check "output lacks 'first $shown of $m failed requests in full:'" \
     has "first $shown of $m failed requests in full:"
   check "want $shown records in full" eq "$(lines_of "--- worker ")" "$shown"
+  check "want $shown distinct request_ids in the records" \
+    eq "$(grep -oE '"request_id":"req-[12]-[0-9]+-[0-9]+"' <<<"$out" | sort -u | wc -l | tr -d ' ')" "$shown"
+  if ((m > 5)); then
+    check "output lacks '$((m - 5)) more not shown'" \
+      has "$((m - 5)) more not shown: set FAIL_LOG=<file> to keep them all"
+  else
+    check "output has a 'more not shown' line" lacks "more not shown"
+  fi
+  check "want one grouped 401 line counting all $m" has_line "^ *$m fail http 401: $ERR401\\}\$"
 fi
-check "output lacks the grouped 401 reason" \
-  has_line '^ *[0-9]+ fail http 401: \{"error":\{"message":"invalid API key"'
+check "want exactly one grouped 401 line" eq "$(grep -cE '^ *[0-9]+ fail http 401:' <<<"$out")" 1
+check "grouped 401 line keeps a request_id" not_grep_out '^ *[0-9]+ fail http 401:.*request_id'
 check "grouped summary not before the records" before "fail http 401:" "failed requests in full:"
 check "record lacks the reason with +Ns" \
-  has_line '^--- worker [12] request [0-9]+, at \+[0-9]+s: http 401: \{"error":\{"message":"invalid API key"'
+  has_line "^--- worker [12] request [0-9]+, at \\+[0-9]+s: http 401: $ERR401\\}\$"
 check "record lacks 'HTTP version: 2'" has_line '^HTTP version: 2$'
 check "record lacks the headers title" has_line '^response headers:$'
 check "record lacks the status line" has_line '^  HTTP/2 401$'
 check "record lacks X-Request-ID" has_line '^  X-Request-ID: rid-401-[12]-[0-9]+$'
 check "record lacks WWW-Authenticate" has_line '^  WWW-Authenticate: Bearer$'
 check "record lacks the body title" has_line '^body \(first 1000 bytes\):$'
-check "record lacks the body" \
-  has_line '^  \{"error":\{"message":"invalid API key","type":"authentication_error"\}\}$'
+check "record lacks the whole body" \
+  has_line "^  $ERR401,\"request_id\":\"req-[12]-[0-9]+-[0-9]+\"\\}\$"
 check "output has a carriage return" lacks $'\r'
 check "rollout start lacks +Ns" \
   has_line '^rollout: restarting deployment/llm-gateway-gateway in llm-gateway at \+[0-9]+s$'
@@ -379,8 +399,10 @@ check "want exit 1" rc_is 1
 check "want at least 2 failed requests" ge "${m:-0}" 2
 check "output lacks 'first 1 of $m failed requests in full:'" has "first 1 of $m failed requests in full:"
 check "want 1 record in full" eq "$(lines_of "--- worker ")" 1
-check "record lacks the body" has '  {"error":{"message":"invalid API key"'
+check "record lacks the body" has '  {"error":{"message":"API key is missing or invalid"'
 check "output lacks the grouped 401 reason" has "fail http 401:"
+check "output lacks '$((${m:-0} - 1)) more not shown'" \
+  has "$((${m:-0} - 1)) more not shown: set FAIL_LOG=<file> to keep them all"
 check "API key in the output" lacks "$key"
 check "work directory left behind" cleaned
 finish "FAIL_DETAILS=1: one record of many"
@@ -392,6 +414,8 @@ check "output lacks the grouped 401 reason" has "fail http 401:"
 check "output has the records line" lacks "failed requests in full"
 check "output has a record" lacks "--- worker "
 check "output has record headers" lacks "response headers:"
+m="$(failed_count)"
+check "output lacks '${m:-?} more not shown'" has "${m:-?} more not shown: set FAIL_LOG=<file> to keep them all"
 check "work directory left behind" cleaned
 finish "FAIL_DETAILS=0: no records"
 
@@ -440,6 +464,125 @@ check "a worker 2 request recorded as failed" lacks "--- worker 2 "
 check "API key in the output" lacks "$key"
 check "work directory left behind" cleaned
 finish "curl failure recorded with its stderr"
+
+# 16. Added (LGW-51): FAIL_LOG gets every failed request in full, whatever FAIL_DETAILS shows,
+#     and the report names it instead of the "more not shown" line. The key stays out of it.
+log="$work/case-fail-log/fail log.txt"
+run fail-log GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401 FAIL_DETAILS=1 FAIL_LOG="$log"
+m="$(failed_count)"
+check "want exit 1" rc_is 1
+check "want at least 2 failed requests" ge "${m:-0}" 2
+check "FAIL_LOG not written" [ -s "$log" ]
+if [[ -s "$log" ]]; then
+  check "want $m records in FAIL_LOG" eq "$(grep -c -- '^--- worker ' "$log")" "${m:-x}"
+  check "want $m distinct request_ids in FAIL_LOG" \
+    eq "$(grep -oE '"request_id":"req-[12]-[0-9]+-[0-9]+"' "$log" | sort -u | wc -l | tr -d ' ')" "${m:-x}"
+  check "FAIL_LOG lacks the headers" grep -q '^  WWW-Authenticate: Bearer$' "$log"
+  check "API key in FAIL_LOG" not_grep "$key" "$log"
+fi
+check "output lacks 'all $m failed requests in full: $log'" has "all ${m:-?} failed requests in full: $log"
+check "output has a 'more not shown' line" lacks "more not shown"
+check "want 1 record in the output" eq "$(lines_of "--- worker ")" 1
+check "API key in the output" lacks "$key"
+check "work directory left behind" cleaned
+finish "FAIL_LOG keeps every failed request"
+
+# 17. Added: FAIL_LOG with no failures: no file, no "in full" line.
+log="$work/case-fail-log-ok/fail.log"
+run fail-log-ok GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=ok FAIL_LOG="$log"
+check "want exit 0" rc_is 0
+check "FAIL_LOG written" [ ! -e "$log" ]
+check "output has an 'in full' line" lacks "in full"
+finish "FAIL_LOG with no failures: not written"
+
+# 18. Added (LGW-51): as many failures as FAIL_DETAILS allows, or fewer (FAIL_DETAILS far above
+#     what the run can fail), and no FAIL_LOG: every record shown, no "more not shown" line.
+run fail-details-all GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401 FAIL_DETAILS=100000
+m="$(failed_count)"
+check "want exit 1" rc_is 1
+check "output lacks 'first $m of $m'" has "first ${m:-?} of ${m:-?} failed requests in full:"
+check "want $m records in full" eq "$(lines_of "--- worker ")" "${m:-x}"
+check "output has a 'more not shown' line" lacks "more not shown"
+check "output has a FAIL_LOG line" lacks "FAIL_LOG"
+finish "failures within FAIL_DETAILS: no 'more not shown' line"
+
+# 19. Added (LGW-51): a non-200 reply without a body (curl writes no -o file) must not end the
+#     worker: the reason is "http 502: ", each worker goes on to a second request (the kubectl
+#     stub waits for 2 per worker; a dead worker would time it out), and the run reports.
+run no-body GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=nobody STUB_MIN_REQUESTS=2
+m="$(failed_count)"
+check "want exit 1" rc_is 1
+check "a worker stopped early (the kubectl stub timed out)" lacks "the workers logged no requests"
+check "want at least 4 failed requests" ge "${m:-0}" 4
+check "output lacks the grouped 'http 502: ' reason" has_line "^ *${m:-x} fail http 502: \$"
+check "record lacks the reason" has_line '^--- worker [12] request [0-9]+, at \+[0-9]+s: http 502: $'
+check "record lacks the second request of worker 1" has "--- worker 1 request 2,"
+check "record lacks the status line" has_line '^  HTTP/2 502$'
+# The line after each body title is the next record or the end, not an indented body line.
+check "record has a body" eq "$(awk 'b && /^  / { n++ } { b = ($0 == "body (first 1000 bytes):") } END { print n + 0 }' <<<"$out")" 0
+check "output has a shell error" lacks "No such file"
+check "work directory left behind" cleaned
+finish "non-200 without a body: reason 'http 502: ', workers go on"
+
+# 20. Added (LGW-51): records are listed by second, then worker, then request, numerically
+#     (zero-padded names): with 12 workers, worker 2 comes before worker 10 within a second.
+#     All records go to FAIL_LOG; the output shows them all as well.
+log="$work/case-order/fail.log"
+run order GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401 WORKERS=12 FAIL_DETAILS=100000 \
+  FAIL_LOG="$log"
+check "want exit 1" rc_is 1
+check "FAIL_LOG not written" [ -s "$log" ]
+if [[ -s "$log" ]]; then
+  order="$(sed -n 's/^--- worker \([0-9]*\) request \([0-9]*\), at +\([0-9]*\)s: .*/\3 \1 \2/p' "$log")"
+  check "no worker 2 record" grep -q '^[0-9]* 2 ' <<<"$order"
+  check "no worker 10 record" grep -q '^[0-9]* 10 ' <<<"$order"
+  check "records not in second, worker, request order" \
+    eq "$order" "$(sort -n -k1,1 -k2,2 -k3,3 <<<"$order")"
+  check "output lists the records in another order" \
+    eq "$(sed -n 's/^--- worker \([0-9]*\) request \([0-9]*\), at +\([0-9]*\)s: .*/\3 \1 \2/p' <<<"$out")" "$order"
+fi
+check "work directory left behind" cleaned
+finish "records ordered by second, worker, request"
+
+# 21. Added (LGW-51): a FAIL_LOG that cannot be written is refused before any request, kubectl
+#     call or work directory, without creating or changing the file: a missing directory, a
+#     read-only existing file and (added) a read-only directory. The read-only cases are skipped
+#     as root, who can write anyway.
+for c in missing-dir ro-file ro-dir; do
+  name="fail-log-$c"
+  base="$work/case-$name"
+  mkdir -p "$base"
+  case "$c" in
+    missing-dir) log="$base/no such dir/fail.log" ;;
+    ro-file)
+      log="$base/fail.log"
+      echo "earlier run" >"$log"
+      chmod 444 "$log" ;;
+    ro-dir)
+      mkdir -p "$base/ro dir"
+      log="$base/ro dir/fail.log"
+      chmod 555 "$base/ro dir" ;;
+  esac
+  if [[ "$c" != missing-dir && "$(id -u)" -eq 0 ]]; then
+    echo "skip  FAIL_LOG cannot be written ($c): running as root"
+    continue
+  fi
+  run "$name" GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_CURL=auth401 FAIL_LOG="$log"
+  check "want exit 1" rc_is 1
+  check "output lacks 'FAIL_LOG $log cannot be written'" \
+    has "FAIL_LOG $log cannot be written: its directory must exist and be writable"
+  check "called curl" not_called "curl "
+  check "called kubectl" not_called "kubectl "
+  check "called mktemp" not_called "mktemp "
+  case "$c" in
+    missing-dir) check "directory or file created" [ ! -e "$base/no such dir" ] ;;
+    ro-file) check "read-only file changed" eq "$(cat "$log")" "earlier run" ;;
+    ro-dir) check "file created" [ ! -e "$log" ] ;;
+  esac
+  finish "refused: FAIL_LOG cannot be written ($c)"
+  # Writable again, so the cleanup can remove it.
+  chmod u+w "$base"/* 2>/dev/null || true
+done
 
 if ((failures > 0)); then
   echo "$failures failed"

@@ -470,11 +470,13 @@ streams. `terminationGracePeriodSeconds` is computed by the chart from the same 
 (80s with the defaults, `_helpers.tpl`), and the rollout adds a new pod before it stops an old
 one (`maxUnavailable: 0`).
 
-When requests fail, the report lists the grouped reasons, then the first 5 failed requests in
-full (`FAIL_DETAILS`): when each failed (seconds since the start; the rollout's start and end
-are printed the same way), the HTTP version, the response headers and the first 1000 bytes of
-the body. A reply from the gateway carries `X-Request-ID`, and its error body has the same
-`request_id`. If those are missing, something other than the gateway answered.
+When requests fail, the report lists the grouped reasons (without the per-request
+`request_id`), then 5 failed requests in full (`FAIL_DETAILS`; ordered by second, then by
+worker): when each failed (seconds since the start; the rollout's start and end are printed the
+same way), the HTTP version, the response headers and the first 1000 bytes of the body.
+`FAIL_LOG=<file>` keeps every failed request in full. A reply from the gateway carries
+`X-Request-ID`, and its error body has the same `request_id`. If those are missing, something
+other than the gateway answered.
 
 ## 8. SSE through the Ingress
 

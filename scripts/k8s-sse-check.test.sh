@@ -15,6 +15,10 @@
 #     fail      exits 60 with a curl error on stderr and prints nothing
 #   Every stream starts with the role chunk ("content":"") and ends with a finish and a usage
 #   chunk, none of which count as content.
+# - perl runs the real perl, per STUB_PERL: real (default), broken (every call exits 1, as a
+#   perl without Time::HiRes would), stampfail (the Time::HiRes probe passes; stamping reads all
+#   its input, then exits 2), stampdie (the probe passes; stamping exits 2 without reading) or
+#   quit0 (the probe passes; stamping exits 0 without reading);
 # - mktemp -d makes the script's work directory inside the case directory (macOS mktemp ignores
 #   TMPDIR without a template), so the test can see it and check that it is removed.
 # Timings: a 20ms delay against the script's 10ms thresholds; sleep never returns early, so a
@@ -27,11 +31,12 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/k8s-sse-check-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 REAL_MKTEMP="$(command -v mktemp)"
-export REAL_MKTEMP
+REAL_PERL="$(command -v perl)"
+export REAL_MKTEMP REAL_PERL
 # Nothing may come from the caller's environment: every case sets its own key, the checks expect
 # the script's defaults for the rest, and the stub mode is set per case.
 unset GATEWAY_API_KEY BASE_URL CA_CERT PROMPT_WORDS CHUNK_DELAY_MS HTTP_VERSIONS MAX_TIME \
-  STUB_CURL STUB_DELAY_MS
+  STUB_CURL STUB_DELAY_MS STUB_PERL
 key="test-key-$$"
 
 mkdir -p "$work/bin"
@@ -137,6 +142,24 @@ case "$mode" in
 esac
 SH
 
+cat >"$work/bin/perl" <<'SH'
+#!/bin/sh
+echo "perl $*" >>"$STUB_DIR/calls"
+stamp=no
+for a in "$@"; do [ "$a" = "-ne" ] && stamp=yes; done
+case "${STUB_PERL:-real}" in
+  real) ;;
+  broken)
+    echo "Can't locate Time/HiRes.pm in @INC" >&2
+    exit 1 ;;
+  stampfail) if [ "$stamp" = yes ]; then cat >/dev/null; exit 2; fi ;;
+  stampdie) if [ "$stamp" = yes ]; then exit 2; fi ;;
+  quit0) if [ "$stamp" = yes ]; then exit 0; fi ;;
+  *) echo "stub perl: unknown STUB_PERL=$STUB_PERL" >&2; exit 3 ;;
+esac
+exec "$REAL_PERL" "$@"
+SH
+
 cat >"$work/bin/mktemp" <<'SH'
 #!/bin/sh
 echo "mktemp $*" >>"$STUB_DIR/calls"
@@ -178,6 +201,7 @@ check() {
 }
 has() { [[ "$out" == *"$1"* ]]; }
 lacks() { [[ "$out" != *"$1"* ]]; }
+has_line() { grep -qE -- "$1" <<<"$out"; }
 called() { grep -qF -- "$1" "$dir/calls" 2>/dev/null; }
 not_called() { ! called "$1"; }
 calls_of() { [[ "$(grep -c '^curl ' "$dir/calls" 2>/dev/null || true)" -eq "$1" ]]; }
@@ -249,9 +273,11 @@ done
 # 6. Added: HTTP_VERSIONS with no version in it (only a space; an empty value means the
 #    default) would run no request at all, so it must not report the streams as unbuffered.
 run invalid-blank-versions GATEWAY_API_KEY="$key" CA_CERT="$ca" HTTP_VERSIONS=" "
-check "want a failing exit" rc_fail
+check "want exit 1" rc_is 1
+check "output lacks 'HTTP_VERSIONS names no version'" has "HTTP_VERSIONS names no version"
 check "output has the ok line with no stream checked" lacks "ok    streams arrive unbuffered"
-check "work directory left behind" cleaned
+check "called curl" not_called "curl "
+check "called mktemp" not_called "mktemp "
 finish "refused: HTTP_VERSIONS with no version"
 
 # 7. Chunks spaced at the delay over https (the default BASE_URL): one ok line per version,
@@ -349,6 +375,7 @@ check "want exit 1" rc_is 1
 check "output lacks the HTTP/2 curl failure" \
   has "FAIL  HTTP/2: curl exit 60: curl: (60) SSL certificate problem: unable to get local issuer certificate"
 check "output lacks the HTTP/1.1 curl failure" has "FAIL  HTTP/1.1: curl exit 60:"
+check "curl failure reported as perl's" lacks "timestamping perl"
 check "output has the final ok line" lacks "ok    streams arrive unbuffered"
 check "API key in curl arguments or output" key_hidden
 check "work directory left behind" cleaned
@@ -397,20 +424,68 @@ check "output lacks 'ok    HTTP/1.1'" has "ok    HTTP/1.1: 12 chunks"
 check "work directory left behind" cleaned
 finish "CRLF line ends"
 
-# 19. Added: the smallest valid prompts, on a well-behaved stream. PROMPT_WORDS=1 is accepted
-#     by the validation, so a healthy one-chunk stream must pass rather than fail on a missing
-#     gap (or the value must be refused up front).
-for words in 2 1; do
-  run "words-$words" GATEWAY_API_KEY="$key" BASE_URL=http://gw.example.test PROMPT_WORDS="$words"
-  if [[ $rc -eq 1 ]] && not_called "curl "; then
-    check "refused without saying why" has "PROMPT_WORDS"
-  else
-    check "want exit 0" rc_is 0
-    check "output lacks 'ok    HTTP/1.1: $words chunks'" has "ok    HTTP/1.1: $words chunks"
-  fi
+# 19. Added: the smallest prompts. Two words give one gap to time: a healthy stream passes. One
+#     word gives none, so it is refused before curl or the work directory.
+run words-2 GATEWAY_API_KEY="$key" BASE_URL=http://gw.example.test PROMPT_WORDS=2
+check "want exit 0" rc_is 0
+check "output lacks 'ok    HTTP/1.1: 2 chunks'" has "ok    HTTP/1.1: 2 chunks"
+check "work directory left behind" cleaned
+finish "PROMPT_WORDS=2 on a healthy stream"
+
+run words-1 GATEWAY_API_KEY="$key" BASE_URL=http://gw.example.test PROMPT_WORDS=1
+check "want exit 1" rc_is 1
+check "output lacks 'PROMPT_WORDS must be at least 2'" has "PROMPT_WORDS must be at least 2"
+check "called curl" not_called "curl "
+check "called mktemp" not_called "mktemp "
+finish "refused: PROMPT_WORDS=1"
+
+# 20. perl without Time::HiRes (every perl call fails): refused before curl or the work
+#     directory, with the reason.
+run perl-broken GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_PERL=broken
+check "want exit 1" rc_is 1
+check "output lacks the perl requirement" has "perl with Time::HiRes is required to time the chunks"
+check "perl's own error shown" lacks "Can't locate"
+check "perl not probed" called "perl -MTime::HiRes -e 1"
+check "called curl" not_called "curl "
+check "called mktemp" not_called "mktemp "
+finish "refused: perl without Time::HiRes"
+
+# 21. Added: the variable checks come first: a bad PROMPT_WORDS is reported as such even when
+#     perl is broken too.
+run perl-broken-bad-var GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_PERL=broken PROMPT_WORDS=abc
+check "want exit 1" rc_is 1
+check "output lacks the PROMPT_WORDS error" has "PROMPT_WORDS must be a positive integer, got 'abc'"
+check "output has the perl error" lacks "perl with Time::HiRes"
+check "called curl" not_called "curl "
+finish "refused: a bad variable is reported before a broken perl"
+
+# 22-23. The probe passes but the stamping perl fails: reported as perl's failure, not curl's,
+#        for each version. Once after reading the whole stream (curl exits 0), once at once
+#        (added: curl then writes into a closed pipe and fails too, which must not hide it).
+for c in stampfail stampdie; do
+  run "perl-$c" GATEWAY_API_KEY="$key" CA_CERT="$ca" STUB_PERL="$c"
+  check "want exit 1" rc_is 1
+  check "output lacks the HTTP/2 perl failure" has "FAIL  HTTP/2: the timestamping perl exited 2"
+  check "output lacks the HTTP/1.1 perl failure" has "FAIL  HTTP/1.1: the timestamping perl exited 2"
+  check "output has a curl failure" lacks "curl exit"
+  check "output lacks the count of failed streams" has "FAIL: 2 of the streams look buffered or broken"
+  check "output has the final ok line" lacks "ok    streams arrive unbuffered"
+  check "want 2 curl calls" calls_of 2
   check "work directory left behind" cleaned
-  finish "PROMPT_WORDS=$words on a healthy stream"
+  finish "stamping perl fails ($c)"
 done
+
+# 24. Added: the stamping perl exits 0 at once without reading. curl, cut off, fails writing
+#     into the closed pipe (its later chunks come 20ms apart, after perl is gone), so the stream
+#     fails as curl's, not as perl's, never as ok, and with a recorded exit code.
+run perl-quit0 GATEWAY_API_KEY="$key" BASE_URL=http://gw.example.test STUB_PERL=quit0
+check "want exit 1" rc_is 1
+check "output lacks a curl failure with its code" has_line '^FAIL  HTTP/1\.1: curl exit [1-9][0-9]*:'
+check "output blames perl" lacks "timestamping perl"
+check "output says the exit code was not recorded" lacks "was not recorded"
+check "output has an ok line" lacks "ok    "
+check "work directory left behind" cleaned
+finish "stamping perl stops reading early: curl's failure"
 
 if ((failures > 0)); then
   echo "$failures failed"

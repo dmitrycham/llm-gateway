@@ -9,7 +9,9 @@
 # BASE_URL (https://k3s.orb.local), CA_CERT (~/.config/llm-gateway/k3s-ca.crt: the cluster's
 # local CA, exported by the runbook; ADR-018), WORKERS (8), PROMPT_WORDS (100), NAMESPACE
 # (llm-gateway), DEPLOYMENT (llm-gateway-gateway), ROLLOUT_TIMEOUT (300s), FAIL_DETAILS (5: how
-# many failed requests the report shows in full). kubectl must point at the cluster.
+# many failed requests the report shows in full), FAIL_LOG (unset: a file that gets every failed
+# request in full; the work directory with the records is removed at exit). kubectl must point at
+# the cluster.
 #
 # Every failed request is kept with its status, HTTP version, response headers and body (LGW-51):
 # after LGW-50's password rotation a run saw 8 x 401 with nothing else recorded. A gateway reply
@@ -25,10 +27,21 @@ NAMESPACE="${NAMESPACE:-llm-gateway}"
 DEPLOYMENT="${DEPLOYMENT:-llm-gateway-gateway}"
 ROLLOUT_TIMEOUT="${ROLLOUT_TIMEOUT:-300s}"
 FAIL_DETAILS="${FAIL_DETAILS:-5}"
+FAIL_LOG="${FAIL_LOG:-}"
 # No leading zero: bash arithmetic would read 08 as a bad octal number.
 if [[ ! "$FAIL_DETAILS" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "FAIL_DETAILS must be a whole number, got '$FAIL_DETAILS'" >&2
   exit 1
+fi
+
+# FAIL_LOG is written only at the end, after minutes of load: a path that cannot be written
+# would then lose every record, so it is checked now (without creating the file).
+if [[ -n "$FAIL_LOG" ]]; then
+  log_dir="$(dirname "$FAIL_LOG")"
+  if [[ ! -d "$log_dir" || ! -w "$log_dir" || (-e "$FAIL_LOG" && ! -w "$FAIL_LOG") ]]; then
+    echo "FAIL_LOG $FAIL_LOG cannot be written: its directory must exist and be writable" >&2
+    exit 1
+  fi
 fi
 
 # Checked here: without it every request would fail on the certificate and the run would only
@@ -54,18 +67,18 @@ fi
 mkdir "$work/fail"
 
 # keep_failure <worker> <request n> <reason> <http version>: one file per failed request in
-# $work/fail, named by second, worker and request, zero-padded so a glob lists them in time
-# order. Only the response is kept: the key is in the request config alone, so it cannot
-# reach the report.
+# $work/fail, named by second, worker and request (zero-padded), so a glob lists them by second
+# and, within a second, by worker. Only the response is kept: the key is in the request config
+# alone, so it cannot reach the report.
 keep_failure() {
   local id="$1" n="$2" out="$work/$1.out"
   {
     echo "--- worker $id request $n, at +${SECONDS}s: $3"
     echo "HTTP version: $4"
     echo "response headers:"
-    if [[ -s "$out.hdr" ]]; then tr -d '\r' <"$out.hdr" | sed -e '/^$/d' -e 's/^/  /'; fi
+    if [[ -s "$out.hdr" ]]; then tr -d '\r' <"$out.hdr" | LC_ALL=C sed -e '/^$/d' -e 's/^/  /'; fi
     echo "body (first 1000 bytes):"
-    if [[ -s "$out" ]]; then head -c 1000 "$out" | sed 's/^/  /'; echo; fi
+    if [[ -s "$out" ]]; then head -c 1000 "$out" | LC_ALL=C sed 's/^/  /'; echo; fi
     if [[ -s "$out.err" ]]; then echo "curl: $(tr '\n' ' ' <"$out.err")"; fi
   } >"$work/fail/$(printf '%06d-%04d-%06d' "$SECONDS" "$id" "$n")"
 }
@@ -89,7 +102,10 @@ worker() {
     version="?"
     if [[ "$res" == *" "* ]]; then version="${res#* }"; fi
     if [[ -z "$reason" && "$code" != 200 ]]; then
-      reason="http $code: $(head -c 200 "$out")"
+      # Without the request_id (last in a gateway error body) the same error from many requests
+      # groups into one line of the summary below; the record keeps the whole body. A reply
+      # without a body leaves no file, which must not end the worker under set -e.
+      reason="http $code: $({ LC_ALL=C sed -E 's/,"request_id":"[^"]*"//' "$out" 2>/dev/null || true; } | head -c 200)"
     elif [[ -z "$reason" ]] && ! grep -q '^data: \[DONE\]' "$out"; then
       reason="stream ended without [DONE]"
     fi
@@ -135,6 +151,12 @@ if ((failed > 0)); then
     for r in "${records[@]:0:FAIL_DETAILS}"; do
       cat "$r" >&2
     done
+  fi
+  if ((${#records[@]} > 0)) && [[ -n "$FAIL_LOG" ]]; then
+    cat "${records[@]}" >"$FAIL_LOG"
+    echo "all ${#records[@]} failed requests in full: $FAIL_LOG" >&2
+  elif ((${#records[@]} > FAIL_DETAILS)); then
+    echo "$((${#records[@]} - FAIL_DETAILS)) more not shown: set FAIL_LOG=<file> to keep them all" >&2
   fi
   exit 1
 fi
