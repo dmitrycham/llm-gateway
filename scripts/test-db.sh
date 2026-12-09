@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Gateway DB tests against the running Compose stack. Run after `docker compose up -d`.
+# Gateway and ai-service DB tests against the running Compose stack. Run after
+# `docker compose up -d`.
 #
-# 1. Rolls the gateway migrations down to zero and up again, so both directions are
-#    checked. This DELETES every gateway.* row, including issued dev keys.
+# 1. Rolls the gateway and ai migrations down to zero and up again, so both directions
+#    are checked. This DELETES every gateway.* and ai.* row, including issued dev keys.
 # 2. Runs the gateway Go tests with GATEWAY_TEST_DATABASE_URL set, so the DB tests run
 #    instead of skipping. They connect as gateway_service, the role the gateway uses.
 #    The append-only checks of gateway.audit_events also connect as migrator, the owner
 #    (GATEWAY_TEST_MIGRATOR_DATABASE_URL and GATEWAY_TEST_MIGRATOR_PASSWORD).
+# 3. Runs the ai-service tests marked `db` with AI_SERVICE_TEST_DATABASE_URL set. They
+#    connect as ai_service, the role under the RLS policies of ADR-008. Embedding profiles
+#    are read-only for ai_service, so the tests create them as migrator
+#    (AI_SERVICE_TEST_MIGRATOR_DATABASE_URL and AI_SERVICE_TEST_MIGRATOR_PASSWORD).
+#    AI_SERVICE_TEST_REQUIRE_DB=1 makes a missing variable fail the tests instead of
+#    skipping them, so a renamed variable cannot turn this step into a green no-op.
 #
 # The address, database name and password come from the running stack, not from .env:
 # Compose parses .env with its own rules (not shell), and shell variables override it.
@@ -30,26 +37,47 @@ gateway_password="$(docker compose exec -T gateway printenv PGPASSWORD)" ||
 # own variable, which the test sets on its connection config.
 migrator_password="$(docker compose exec -T postgres printenv MIGRATOR_PASSWORD)" ||
   fail "postgres: could not read MIGRATOR_PASSWORD"
+# ai-service has no database connection yet, so its password comes from the postgres
+# container, which created the role with it.
+ai_service_password="$(docker compose exec -T postgres printenv AI_SERVICE_PASSWORD)" ||
+  fail "postgres: could not read AI_SERVICE_PASSWORD"
 
 # The same URL as the migrate service in compose.yaml; it reads PGPASSWORD from its own
 # environment. PGDATABASE is passed explicitly: a new container takes POSTGRES_DB from
 # this shell, which may differ from the one the running stack was started with.
-migrate_gateway() {
+# $1: the schema (gateway or ai); the rest goes to migrate.
+migrate_schema() {
+  local schema="$1"
+  shift
   docker compose run --rm --no-deps -T -e PGDATABASE="$pg_db" --entrypoint migrate migrate \
-    -path /migrations/gateway \
-    -database "postgres://migrator@postgres:5432?sslmode=disable&search_path=public&x-migrations-table=schema_migrations_gateway" \
+    -path "/migrations/$schema" \
+    -database "postgres://migrator@postgres:5432?sslmode=disable&search_path=public&x-migrations-table=schema_migrations_$schema" \
     "$@"
 }
 
-echo "==> gateway migrations: down -all"
-migrate_gateway down -all
-echo "==> gateway migrations: up"
-migrate_gateway up
+for schema in gateway ai; do
+  echo "==> $schema migrations: down -all"
+  migrate_schema "$schema" down -all
+  echo "==> $schema migrations: up"
+  migrate_schema "$schema" up
+done
 
 echo "==> go test services/gateway (with PostgreSQL)"
-cd services/gateway
-GATEWAY_TEST_DATABASE_URL="postgres://gateway_service@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
-  PGPASSWORD="$gateway_password" \
-  GATEWAY_TEST_MIGRATOR_DATABASE_URL="postgres://migrator@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
-  GATEWAY_TEST_MIGRATOR_PASSWORD="$migrator_password" \
-  go test -race -count=1 ./...
+(
+  cd services/gateway
+  GATEWAY_TEST_DATABASE_URL="postgres://gateway_service@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
+    PGPASSWORD="$gateway_password" \
+    GATEWAY_TEST_MIGRATOR_DATABASE_URL="postgres://migrator@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
+    GATEWAY_TEST_MIGRATOR_PASSWORD="$migrator_password" \
+    go test -race -count=1 ./...
+)
+
+# --no-cov: the coverage threshold is for the whole suite, not the DB subset.
+echo "==> pytest services/ai-service -m db (with PostgreSQL)"
+cd services/ai-service
+AI_SERVICE_TEST_DATABASE_URL="postgres://ai_service@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
+  PGPASSWORD="$ai_service_password" \
+  AI_SERVICE_TEST_MIGRATOR_DATABASE_URL="postgres://migrator@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
+  AI_SERVICE_TEST_MIGRATOR_PASSWORD="$migrator_password" \
+  AI_SERVICE_TEST_REQUIRE_DB=1 \
+  uv run --locked pytest -m db --no-cov

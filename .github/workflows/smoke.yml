@@ -12,6 +12,11 @@ concurrency:
   group: smoke-${{ github.ref }}
   cancel-in-progress: true
 
+# Same values as in ci.yaml; change both together.
+env:
+  UV_VERSION: 0.13.8
+  PYTHON_VERSION: '3.14'
+
 jobs:
   compose:
     name: Compose smoke test
@@ -59,9 +64,17 @@ jobs:
           go-version-file: go.work
           cache-dependency-path: services/*/go.sum
 
-      # After the E2E tests: it rolls the gateway migrations down and up, which deletes
-      # every gateway.* row, then runs the gateway tests against this PostgreSQL.
-      - name: Gateway DB tests
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: services/ai-service/uv.lock
+
+      # After the E2E tests: it rolls the gateway and ai migrations down and up, which
+      # deletes every gateway.* and ai.* row, then runs the gateway and ai-service DB
+      # tests against this PostgreSQL.
+      - name: DB tests
         run: make test-db
 
       - name: Upload Playwright report

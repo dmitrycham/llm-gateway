@@ -17,6 +17,7 @@ concurrency:
 env:
   GOLANGCI_LINT_VERSION: v2.15.0
   OASDIFF_VERSION: v1.41.0
+  # UV_VERSION and PYTHON_VERSION are repeated in smoke.yml; change both together.
   UV_VERSION: 0.13.8
   PYTHON_VERSION: '3.14'
   NODE_VERSION: '26'
