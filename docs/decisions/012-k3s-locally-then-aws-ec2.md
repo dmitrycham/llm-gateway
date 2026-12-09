@@ -24,7 +24,9 @@ that Phase 3 tests the deployment and not a second set of manifests.
   the install is learned rather than hidden. The application is deployed with the Helm
   chart in `deploy/k8s`: probes, requests and limits, ConfigMaps, Secrets encrypted
   with SOPS and Ingress with TLS from cert-manager (ADR-018), and SSE through Ingress
-  without buffering. PostgreSQL
+  without buffering. Traefik already flushes `text/event-stream` responses after every
+  write, so the chart sets nothing for SSE; `scripts/k8s-sse-check.sh` checks the live
+  path over HTTP/2 and HTTP/1.1 (runbook step 8). PostgreSQL
   runs under CloudNativePG (ADR-014), documents go to local S3-compatible storage
   (ADR-015), Kafka and observability move into the cluster.
 - **Phase 3 (`staging`).** Terraform in `infra/terraform` creates a VPC, a security

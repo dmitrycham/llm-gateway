@@ -11,6 +11,7 @@ otherwise; repository paths are relative to the repository root.
 | k3s | v1.36.7+k3s1 (Kubernetes 1.36, containerd 2.3) | step 2 |
 | CloudNativePG chart / operator | 0.29.2 / 1.30.2 | step 4 |
 | cert-manager | v1.21.3 | step 5 |
+| Traefik | 3.7.19 (k3s's bundled chart 40.1.8) | k3s (step 2); checked in step 8 |
 | sops / age | 3.13.3 / 1.4.0 (sops >= 3.12 for post-quantum age keys) | step 0 (Homebrew) |
 | PostgreSQL / pgvector | 18.7 / 0.8.7 | `deploy/k8s/postgres/image-catalog.yaml` |
 | Helm | v4.3.3 | CI (`HELM_VERSION`); any v4 works locally |
@@ -62,7 +63,7 @@ age-keygen -y "$HOME/Library/Application Support/sops/age/keys.txt"
 ```
 
 Back the identity up now, for example as a secure note in a password manager: without it the
-files in git cannot be decrypted (step 8, "Lost age key"). Never commit it or paste it into a
+files in git cannot be decrypted (step 9, "Lost age key"). Never commit it or paste it into a
 chat or ticket.
 
 ## 1. Create the machine
@@ -282,7 +283,7 @@ role (ADR-018). The Cluster reads them for the roles, and the pods for `PGPASSWO
 kubectl create namespace llm-gateway
 ```
 
-Only when `deploy/k8s/secrets` has no files yet (or after a lost key, step 8): `init` writes
+Only when `deploy/k8s/secrets` has no files yet (or after a lost key, step 9): `init` writes
 one file per role. It takes the password of the live Secret if the cluster has one, otherwise
 a random hex one (no escaping needed in a URL). It refuses to make one while the database
 `Cluster` exists, and it fails if the namespace is missing: both mean kubectl points at the
@@ -470,7 +471,66 @@ streams. `terminationGracePeriodSeconds` is computed by the chart from the same 
 (80s with the defaults, `_helpers.tpl`), and the rollout adds a new pod before it stops an old
 one (`maxUnavailable: 0`).
 
-## 8. Operations
+When requests fail, the report lists the grouped reasons (without the per-request
+`request_id`), then 5 failed requests in full (`FAIL_DETAILS`; ordered by second, then by
+worker): when each failed (seconds since the start; the rollout's start and end are printed the
+same way), the HTTP version, the response headers and the first 1000 bytes of the body.
+`FAIL_LOG=<file>` keeps every failed request in full. A reply from the gateway carries
+`X-Request-ID`, and its error body has the same `request_id`. If those are missing, something
+other than the gateway answered.
+
+## 8. SSE through the Ingress
+
+The gateway flushes every SSE event and sends `X-Accel-Buffering: no`. This step checks that
+the events also reach the client one by one through Traefik. With the mock provider, each
+word of the prompt comes back as one chunk, 20ms apart (`gateway.mockChunkDelay`).
+`scripts/k8s-sse-check.sh` stamps each chunk's arrival time. It fails if the chunks span less
+than half the expected time (the response was held back) or if the median gap between chunks
+is under half the delay (sent in bursts). It runs over HTTP/2 and HTTP/1.1. Uses
+`GATEWAY_API_KEY` from step 6.
+
+```sh
+scripts/k8s-sse-check.sh
+```
+
+A stream close to `GATEWAY_MAX_DEADLINE` (60s): 2500 words take about 55s (the chunks come about
+22ms apart, not 20ms: the mock's sleep plus the work per chunk), so a proxy timeout
+on the response would cut it off before `[DONE]`.
+
+```sh
+PROMPT_WORDS=2500 scripts/k8s-sse-check.sh
+```
+
+Baseline without the Ingress: forward a local port to the gateway Service in a second pane
+(export `KUBECONFIG` there too), then run the check against it from the pane with the key
+(HTTP/1.1 only: the gateway serves no cleartext HTTP/2). `--address 127.0.0.1` makes kubectl
+listen on the IPv4 address the check uses (without it, one run listened on `[::1]` only).
+
+```sh
+kubectl -n llm-gateway port-forward --address 127.0.0.1 svc/llm-gateway-gateway 18180:http
+```
+
+```sh
+BASE_URL=http://127.0.0.1:18180 scripts/k8s-sse-check.sh
+```
+
+Traefik's image and arguments: k3s's chart sets the entry point timeouts there, if it changes
+them from Traefik's defaults.
+
+```sh
+kubectl -n kube-system get deploy traefik -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}{.spec.template.spec.containers[0].args}{"\n"}'
+```
+
+Result (LGW-51, 2026-12-09, Traefik 3.7.19): through the Ingress, HTTP/2 and HTTP/1.1 both gave
+102 chunks over 2.2s (2.02s expected) with a median gap of 22ms, the same as the baseline
+through the port-forward: nothing buffers. A 2700-word stream took 59.2s on both versions and
+ended with `[DONE]`. k3s passes no `respondingTimeouts`, so Traefik's defaults apply:
+`readTimeout` 60s (reading the request only), `writeTimeout` 0 (none), `idleTimeout` 180s.
+To raise `GATEWAY_MAX_DEADLINE` above 60s: raise it, redeploy, then run the long check with a
+stream close to the new deadline, and keep the new value only if it passes (a stream longer than
+the deadline is cut off by the gateway itself, so it cannot be checked before).
+
+## 9. Operations
 
 Logs:
 
@@ -524,7 +584,9 @@ kubectl -n llm-gateway delete secret llm-gateway-tls
 (`sops set`, the value through stdin). `make k8s-secrets` applies it, and CloudNativePG changes
 the role at once (`cnpg.io/reload` label; for managed roles and the `initdb` owner alike).
 Open connections stay up, but new ones fail until the pods that use the role restart and read
-the new password. In k3s only `gateway_service` (the gateway) and `migrator` (the migrations
+the new password. For the gateway that means `503 dependency_unavailable` (retryable) on every
+request whose key lookup needs a new connection: LGW-51 saw 3 of 59 in the 5 seconds between
+`make k8s-secrets` and the restart. So restart right after applying. In k3s only `gateway_service` (the gateway) and `migrator` (the migrations
 Job, which reads it at the next `helm upgrade`) are in use so far.
 
 ```sh
@@ -548,7 +610,7 @@ the new key. Commit. If the cluster is gone as well, `init` makes new passwords;
 is new anyway. If the key **leaked** rather than got lost, do the same and then rotate every
 password: the old files stay readable with the old key in git history.
 
-## 9. Teardown
+## 10. Teardown
 
 The application only; the database and its Secrets stay:
 
