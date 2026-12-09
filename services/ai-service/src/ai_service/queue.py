@@ -50,6 +50,8 @@ LEASE_EXPIRED: Final = "lease_expired"
 # Error messages are for diagnostics; a full stack trace does not belong in a row.
 MAX_ERROR_MESSAGE_LENGTH: Final = 1000
 MAX_BACKOFF_CAP: Final = timedelta(days=365)
+# Far above any useful number of tries, and far below the integer column's limit.
+MAX_ATTEMPTS: Final = 100
 
 # Every query below is a complete literal: no SQL is built from strings.
 #
@@ -83,8 +85,10 @@ UPDATE ai.ingestion_jobs j
 SET status = 'processing',
     locked_by = %(worker_id)s,
     lease_token = gen_random_uuid(),
-    locked_until = now() + %(lease_duration)s,
-    heartbeat_at = now(),
+    -- clock_timestamp(), not now() (the transaction start): a claim that waited on a table
+    -- lock still gets its full lease. The row itself never makes it wait (SKIP LOCKED).
+    locked_until = clock_timestamp() + %(lease_duration)s,
+    heartbeat_at = clock_timestamp(),
     attempts = j.attempts + 1
 FROM next
 WHERE j.id = next.id
@@ -127,7 +131,8 @@ UPDATE ai.ingestion_jobs
 SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'retry_wait' END,
     run_after = CASE
         WHEN attempts >= max_attempts THEN run_after
-        ELSE now() + least(%(backoff_cap)s::interval,
+        -- clock_timestamp(): the caller's transaction may have started long before.
+        ELSE clock_timestamp() + least(%(backoff_cap)s::interval,
                            %(backoff_base)s::interval
                            * power(2, least(attempts - 1, %(backoff_max_exponent)s)))
     END,
@@ -227,6 +232,10 @@ class QueueConfig:
                 raise ValueError(f"{name} must be positive, got {value}")
         if self.max_attempts < 1:
             raise ValueError(f"max_attempts must be at least 1, got {self.max_attempts}")
+        if self.max_attempts > MAX_ATTEMPTS:
+            raise ValueError(
+                f"max_attempts must be at most {MAX_ATTEMPTS}, got {self.max_attempts}"
+            )
         # One late heartbeat must not cost the lease.
         if 2 * self.heartbeat_interval > self.lease_duration:
             raise ValueError("heartbeat_interval must be at most half of lease_duration")

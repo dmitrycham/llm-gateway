@@ -41,7 +41,8 @@ a row is visible and writable only when its `workspace_id` matches the transacti
 `app.workspace_id` setting, and a query without the setting fails as soon as it checks a
 row (one that reads no rows returns nothing).
 
-Every access to `ai.*` goes through `ai_service.db.workspace_transaction`:
+Every access to the search tables goes through `ai_service.db.workspace_transaction`
+(the queue table has its own rules, see [Indexing queue](#indexing-queue)):
 
 ```python
 async with workspace_transaction(conn, workspace_id) as tx:

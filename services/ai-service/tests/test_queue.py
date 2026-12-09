@@ -64,6 +64,18 @@ def test_rejects_max_attempts_below_one(max_attempts: int) -> None:
         QueueConfig(max_attempts=max_attempts)
 
 
+@pytest.mark.parametrize("max_attempts", [101, 1000])
+def test_rejects_max_attempts_above_one_hundred(max_attempts: int) -> None:
+    with pytest.raises(
+        ValueError, match=rf"^max_attempts must be at most 100, got {max_attempts}$"
+    ):
+        QueueConfig(max_attempts=max_attempts)
+
+
+def test_accepts_one_hundred_attempts() -> None:
+    assert QueueConfig(max_attempts=100).max_attempts == 100
+
+
 def test_accepts_a_single_attempt() -> None:
     assert QueueConfig(max_attempts=1).max_attempts == 1
 

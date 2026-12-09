@@ -11,7 +11,7 @@ claim takes the next due job of any workspace, so every test starts and ends wit
 empty ai.ingestion_jobs (the `empty_queue` fixture). Versions get fresh random ids.
 
 A lease expires by moving locked_until into the past, and a job becomes due by moving
-run_after. The one sleep is in the heartbeat lock-wait test, which is about elapsed time.
+run_after. Only the tests about elapsed time (lock waits, a long transaction) sleep.
 Times are compared with the database clock (now()), never with the test host's. A row
 lock of another transaction comes from `locker`, a migrator transaction left open; the
 connection under test gets lock_timeout = 1s (or reap's own timeout bounds the wait), so
@@ -23,7 +23,7 @@ import os
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, LiteralString
 
 import psycopg
@@ -46,6 +46,16 @@ ERROR_CODE = "test_error"
 ERROR_MESSAGE = "something went wrong"
 # Slack for "about now() + delta": the statements of one test run within it.
 TOLERANCE = timedelta(minutes=1)
+# The tests about elapsed time (a lock wait, a long transaction) wait this long, and
+# allow CLOCK_TOLERANCE, well below it: a time taken before the wait fails them.
+WAIT_S = 1.5
+CLOCK_TOLERANCE = timedelta(milliseconds=500)
+# clock_timestamp() is read once per column, so locked_until and heartbeat_at of one
+# statement may be microseconds apart.
+SAME_STATEMENT = timedelta(milliseconds=1)
+# Awaiting a call that waited on a lock: far more than any wait the code allows (reap's is
+# 2s per locked version) means it hangs.
+NO_HANG_S = 15.0
 
 
 @dataclass(frozen=True)
@@ -231,6 +241,20 @@ async def offset_from_now(db: Conn, job_id: uuid.UUID, column: LiteralString) ->
 def assert_about(offset: timedelta, expected: timedelta) -> None:
     """The timestamp was set to now() + expected by a statement at most TOLERANCE ago."""
     assert expected - TOLERANCE < offset <= expected
+
+
+def assert_same_statement(difference: timedelta, expected: timedelta) -> None:
+    """Two clock_timestamp() values of one statement: expected apart, give or take µs."""
+    assert abs(difference - expected) <= SAME_STATEMENT, difference
+
+
+async def db_clock(db: Conn) -> datetime:
+    """The database's current time; reads no table, so a table lock does not block it."""
+    cur = await db.execute("SELECT clock_timestamp()")
+    row = await cur.fetchone()
+    assert row is not None
+    clock: datetime = row[0]
+    return clock
 
 
 async def update_job(db: Conn, job_id: uuid.UUID, assignment: LiteralString) -> None:
@@ -425,7 +449,7 @@ async def test_claim_sets_the_lease(service: Conn, worker: Conn, db: Conn) -> No
     assert row["attempts"] == 1
     assert row["lease_token"] == job.lease_token
     assert row["locked_by"] == WORKER_ID
-    assert row["locked_until"] - row["heartbeat_at"] == config.lease_duration
+    assert_same_statement(row["locked_until"] - row["heartbeat_at"], config.lease_duration)
     assert_about(await offset_from_now(db, job_id, "locked_until"), config.lease_duration)
 
 
@@ -517,6 +541,32 @@ async def test_claim_skips_a_row_locked_by_another_transaction(
     # Released, it is claimable again.
     await locker.rollback()
     assert (await claim(worker)).id == older
+
+
+async def test_claim_after_a_table_lock_wait_counts_the_lease_from_the_end_of_the_wait(
+    service: Conn, worker: Conn, db: Conn, locker: Conn
+) -> None:
+    _, job_id = await seed_job(service)
+    # Blocks every claim, which SKIP LOCKED (a row-level option) cannot skip.
+    await locker.execute("LOCK TABLE ai.ingestion_jobs IN ACCESS EXCLUSIVE MODE")
+
+    claiming = asyncio.create_task(queue.claim(worker, worker_id=WORKER_ID, config=CONFIG))
+    # A sleep: the behaviour under test is about elapsed time.
+    await asyncio.sleep(WAIT_S)
+    assert not claiming.done(), "the claim did not wait for the table lock"
+    released_at = await db_clock(db)
+    await locker.rollback()
+
+    job = await asyncio.wait_for(claiming, NO_HANG_S)
+    assert job is not None
+    assert job.id == job_id
+    row = await job_row(db, job_id)
+    # The claim's transaction began before released_at - WAIT_S; its lease starts after
+    # the wait. With now() both would be about WAIT_S earlier.
+    assert row["heartbeat_at"] >= released_at
+    assert_same_statement(row["locked_until"] - row["heartbeat_at"], CONFIG.lease_duration)
+    offset = await offset_from_now(db, job_id, "locked_until")
+    assert CONFIG.lease_duration - CLOCK_TOLERANCE <= offset <= CONFIG.lease_duration
 
 
 # --- Leases, heartbeat and the reaper --------------------------------------------------
@@ -717,11 +767,6 @@ async def test_reap_keeps_a_job_whose_heartbeat_is_in_flight(
     assert await queue.heartbeat(worker, job, config=CONFIG) is True
 
 
-# reap waits at most 2s per locked version (its SET LOCAL lock_timeout); far more means
-# it hangs.
-REAP_DEADLINE_S = 15.0
-
-
 async def test_reap_leaves_a_dead_job_whose_version_is_locked_for_the_next_pass(
     service: Conn, worker: Conn, db: Conn, locker: Conn
 ) -> None:
@@ -740,7 +785,7 @@ async def test_reap_leaves_a_dead_job_whose_version_is_locked_for_the_next_pass(
     # No lock_timeout of the test's own: reap must bound the wait itself. Two free jobs,
     # so whatever the loop order, a free job is still reaped after the locked one fails,
     # unless the locked one comes last.
-    result = await asyncio.wait_for(queue.reap(worker, config=CONFIG), REAP_DEADLINE_S)
+    result = await asyncio.wait_for(queue.reap(worker, config=CONFIG), NO_HANG_S)
 
     assert result == ReapResult(retried=0, dead=2)
     assert worker.info.transaction_status == TransactionStatus.IDLE
@@ -757,7 +802,7 @@ async def test_reap_leaves_a_dead_job_whose_version_is_locked_for_the_next_pass(
 
     # Released, the next pass ends it.
     await locker.rollback()
-    result = await asyncio.wait_for(queue.reap(worker, config=CONFIG), REAP_DEADLINE_S)
+    result = await asyncio.wait_for(queue.reap(worker, config=CONFIG), NO_HANG_S)
     assert result == ReapResult(retried=0, dead=1)
     row = await job_row(db, locked)
     assert row["status"] == "dead"
@@ -768,9 +813,6 @@ async def test_reap_leaves_a_dead_job_whose_version_is_locked_for_the_next_pass(
 # The heartbeat may wait for the job row's lock (a reaper holding it while it waits for a
 # version lock). The new deadline must count from when the heartbeat lands, not from when
 # it started waiting.
-LOCK_WAIT_S = 1.5
-# Well below LOCK_WAIT_S, so a deadline computed before the wait fails the test.
-HEARTBEAT_TOLERANCE = timedelta(milliseconds=500)
 
 
 # rollback: the lock holder changed nothing. commit-update: it committed a change of the
@@ -784,8 +826,8 @@ async def test_heartbeat_after_a_lock_wait_counts_the_lease_from_the_end_of_the_
     await lock_jobs(locker, job_id)
 
     beat = asyncio.create_task(queue.heartbeat(worker, job, config=CONFIG))
-    # The only sleep in this module: the behaviour under test is about elapsed time.
-    await asyncio.sleep(LOCK_WAIT_S)
+    # A sleep: the behaviour under test is about elapsed time.
+    await asyncio.sleep(WAIT_S)
     assert not beat.done(), "the heartbeat did not wait for the row lock"
     if release == "rollback":
         await locker.rollback()
@@ -796,14 +838,14 @@ async def test_heartbeat_after_a_lock_wait_counts_the_lease_from_the_end_of_the_
         assert cur.rowcount == 1
         await locker.commit()
 
-    assert await asyncio.wait_for(beat, REAP_DEADLINE_S) is True
+    assert await asyncio.wait_for(beat, NO_HANG_S) is True
     # Read after the heartbeat returned, so its deadline is at most this + lease.
     offset = await offset_from_now(db, job_id, "locked_until")
-    assert CONFIG.lease_duration - HEARTBEAT_TOLERANCE <= offset <= CONFIG.lease_duration, (
+    assert CONFIG.lease_duration - CLOCK_TOLERANCE <= offset <= CONFIG.lease_duration, (
         f"locked_until is now() + {offset}, expected about now() + {CONFIG.lease_duration}"
     )
     beat_offset = await offset_from_now(db, job_id, "heartbeat_at")
-    assert -HEARTBEAT_TOLERANCE <= beat_offset <= timedelta(0)
+    assert -CLOCK_TOLERANCE <= beat_offset <= timedelta(0)
 
 
 # --- retry -----------------------------------------------------------------------------
@@ -829,6 +871,34 @@ async def test_retry_below_max_attempts_schedules_another_attempt(
     again = await claim(worker)
     assert (again.id, again.attempts) == (job_id, 2)
     assert again.lease_token != job.lease_token
+
+
+async def test_retry_late_in_a_long_transaction_counts_the_backoff_from_the_call(
+    service: Conn, worker: Conn, db: Conn
+) -> None:
+    # A backoff shorter than the wait: counted from the transaction start, run_after
+    # would already be in the past and the job due at once.
+    config = QueueConfig(backoff_base=timedelta(seconds=1), backoff_cap=timedelta(minutes=10))
+    _, job_id = await seed_job(service, config=config)
+    job = await claim(worker, config)
+
+    async with workspace_transaction(worker, job.workspace_id):
+        # A sleep: the behaviour under test is about elapsed time.
+        await asyncio.sleep(WAIT_S)
+        cur = await worker.execute("SELECT clock_timestamp() - now()")
+        row = await cur.fetchone()
+        assert row is not None
+        transaction_age: timedelta = row[0]
+        # The setup is real: the transaction started well before the call.
+        assert transaction_age >= timedelta(seconds=WAIT_S) - CLOCK_TOLERANCE
+        status = await queue.retry(
+            worker, job, error_code=ERROR_CODE, error_message=ERROR_MESSAGE, config=config
+        )
+    assert status == "retry_wait"
+
+    # Read right after the commit: about backoff_base ahead, not backoff_base - WAIT_S.
+    offset = await offset_from_now(db, job_id, "run_after")
+    assert config.backoff_base - CLOCK_TOLERANCE <= offset <= config.backoff_base
 
 
 @pytest.mark.parametrize(
