@@ -71,6 +71,42 @@ def test_rejects_an_empty_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
         load(monkeypatch, **{URL_VARIABLE: ""})
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"postgres://ai_worker:{PASSWORD}%zz@db.test:5432/llm",
+        f"postgres://ai_worker:{PASSWORD}@db.test:5432/llm?no_such_option=1",
+        f"host=db.test user=ai_worker password={PASSWORD} no_such_option=1",
+    ],
+    ids=["percent-encoding", "unknown-option", "unknown-keyword"],
+)
+def test_rejects_a_malformed_database_url_without_showing_it(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    with pytest.raises(ValidationError, match="database_url") as caught:
+        load(monkeypatch, **{URL_VARIABLE: url})
+
+    # libpq quotes the part it cannot parse.
+    for text in (str(caught.value), repr(caught.value)):
+        for part in (PASSWORD, "%zz", "no_such_option", "ai_worker", "db.test", "5432"):
+            assert part not in text
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"{URL}?sslmode=verify-full&sslrootcert=/etc/postgres-ca/ca.crt&connect_timeout=3",
+        f"{URL}?sslmode=disable&connect_timeout=3",
+        # A password with its special characters encoded.
+        "postgres://ai_worker:p%40ss%25@db.test/llm",
+        "host=db.test user=ai_worker dbname=llm",
+    ],
+    ids=["chart", "compose", "encoded-password", "keywords"],
+)
+def test_accepts_a_valid_database_url(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    assert load(monkeypatch, **{URL_VARIABLE: url}).database_url == url
+
+
 @pytest.mark.parametrize("variable", POSITIVE)
 @pytest.mark.parametrize("value", ["0", "-1", "inf", "nan", "86401"])
 def test_rejects_an_unusable_duration(

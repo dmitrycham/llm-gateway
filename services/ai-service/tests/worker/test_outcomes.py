@@ -9,10 +9,17 @@ import psycopg
 import pytest
 
 from ai_service.queue import Job
-from ai_service.worker.handler import Activate, FinalJobError, JobErrorCode, RetryableJobError
-from ai_service.worker.runner import DB_TIMEOUT_S
+from ai_service.worker.handler import (
+    Activate,
+    Conn,
+    FinalJobError,
+    JobErrorCode,
+    RetryableJobError,
+)
+from ai_service.worker.health import HealthFiles
+from ai_service.worker.runner import DB_TIMEOUT_S, Worker
 
-from .conftest import RunWorker
+from .conftest import LIMIT_S, RunWorker, make_settings
 from .fakes import HANG, FakeDatabase, FakeHandler, make_job
 
 SECRET = "secret-marker"  # noqa: S105
@@ -232,6 +239,55 @@ async def test_error_of_a_group_member_raised_again_does_not_stop_the_worker(
     assert db.only("retry").error_code == "internal_error"
 
 
+async def test_activate_that_raises_its_own_cancellation_is_retried_and_the_worker_goes_on(
+    db: FakeDatabase, run_worker: RunWorker
+) -> None:
+    first, second = make_job(), make_job()
+    db.jobs.extend([first, second])
+
+    async def activate_with_a_cancelled_task(conn: Conn) -> None:
+        await db.activate(conn)
+        task = asyncio.create_task(asyncio.sleep(HANG.seconds))
+        task.cancel()
+        # Raises CancelledError here, although nobody cancelled the worker.
+        await task
+
+    async def process(job: Job) -> Activate:
+        return activate_with_a_cancelled_task if job == first else db.activate
+
+    async with run_worker(FakeHandler(process)):
+        await db.until("claim", 3)
+
+    assert db.ending() == [
+        *("complete", "activate", "rollback", "retry", "commit"),
+        *("complete", "activate", "commit"),
+    ]
+    retry = db.only("retry")
+    assert (retry.job, retry.error_code) == (first, "internal_error")
+    assert [call.job for call in db.calls if call.name == "complete"] == [first, second]
+
+
+async def test_cancelling_the_worker_during_activate_is_not_a_job_error(
+    db: FakeDatabase, health: HealthFiles, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    db.jobs.append(make_job())
+    db.activations.then(HANG)
+    worker = Worker(make_settings(), succeeding(db), stop=asyncio.Event(), health=health)
+
+    async with asyncio.timeout(LIMIT_S):
+        running = asyncio.create_task(worker.run())
+        await db.until("activate")
+        # Inside the time limit of the transaction, which also cancels activate.
+        await asyncio.sleep(DB_TIMEOUT_S / 2)
+        running.cancel()
+        await asyncio.wait({running})
+
+    assert running.cancelled()
+    assert db.ending() == ["complete", "activate", "rollback"]
+    assert "internal_error" not in caplog.text
+
+
 # --- Nothing of an exception message leaves the worker ---------------------------------
 
 
@@ -265,6 +321,18 @@ def final_with_cause() -> BaseException:
     return error
 
 
+class PanicError(BaseException):
+    """Not an Exception, like the panic of a Rust extension (PyO3)."""
+
+
+def panic() -> BaseException:
+    return PanicError(SECRET)
+
+
+def panic_in_group() -> BaseException:
+    return BaseExceptionGroup(SECRET, [PanicError(SECRET), ValueError(SECRET)])
+
+
 LEAKS: list[Callable[[], BaseException]] = [
     plain,
     with_cause,
@@ -272,6 +340,8 @@ LEAKS: list[Callable[[], BaseException]] = [
     in_group,
     database_error,
     final_with_cause,
+    panic,
+    panic_in_group,
 ]
 
 
@@ -312,6 +382,32 @@ async def test_exception_message_reaches_neither_log_nor_job(
     assert len(recorded) == 1
     assert recorded[0].error_message in {code.message for code in JobErrorCode}
     await assert_no_secret(db, caplog)
+
+
+@pytest.mark.parametrize("make_error", [panic, panic_in_group], ids=lambda make: make.__name__)
+@pytest.mark.parametrize("where", ["handler", "activate"])
+async def test_error_outside_exception_is_retried_and_the_worker_goes_on(
+    db: FakeDatabase, run_worker: RunWorker, make_error: Callable[[], BaseException], where: str
+) -> None:
+    first, second = make_job(), make_job()
+    db.jobs.extend([first, second])
+    error = make_error()
+    if where == "activate":
+        db.activations.then(error)
+
+    async def process(job: Job) -> Activate:
+        if where == "handler" and job == first:
+            raise error
+        return db.activate
+
+    async with run_worker(FakeHandler(process)):
+        await db.until("claim", 3)
+
+    retry = db.only("retry")
+    assert (retry.job, retry.error_code) == (first, "internal_error")
+    assert retry.error_message == JobErrorCode.INTERNAL_ERROR.message
+    assert db.ending()[-3:] == ["complete", "activate", "commit"]
+    assert [call.job for call in db.calls if call.name == "complete"][-1] == second
 
 
 async def lose_the_lease(db: FakeDatabase, _: asyncio.Event) -> None:

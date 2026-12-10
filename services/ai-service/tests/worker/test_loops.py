@@ -8,9 +8,9 @@ import pytest
 from ai_service.queue import Job, ReapResult
 from ai_service.worker.handler import Activate
 from ai_service.worker.health import ALIVE_MAX_AGE_S, HealthFiles
-from ai_service.worker.runner import DB_TIMEOUT_S, REAP_TIMEOUT_S
+from ai_service.worker.runner import DB_TIMEOUT_S, REAP_TIMEOUT_S, Worker
 
-from .conftest import RunWorker, make_settings
+from .conftest import LIMIT_S, RunWorker, make_settings
 from .fakes import HANG, Delay, FakeDatabase, FakeHandler, gaps, make_job
 
 DB_DOWN = psycopg.OperationalError("connection refused")
@@ -149,6 +149,47 @@ async def test_reaper_keeps_running_during_a_job(db: FakeDatabase, run_worker: R
         await db.until("commit")
 
     assert len([at for at in db.times("reap") if at <= db.only("complete").at]) >= 4
+
+
+# --- The end of the claim loop ---------------------------------------------------------
+
+
+async def test_worker_fails_if_the_claim_loop_is_cancelled_before_the_stop(
+    db: FakeDatabase, health: HealthFiles
+) -> None:
+    # A task that ends as cancelled does not end its group: the worker would go on, live and
+    # ready, and never claim again.
+    db.claims.then(None, asyncio.CancelledError())
+    stop = asyncio.Event()
+    worker = Worker(make_settings(), handler_for(db), stop=stop, health=health)
+
+    with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="claim loop")):
+        async with asyncio.timeout(LIMIT_S):
+            await worker.run()
+
+    assert not stop.is_set()
+    assert len(db.times("claim")) == 2
+
+
+@pytest.mark.parametrize("stop_at", ["before-the-start", "during-a-claim", "between-claims"])
+async def test_normal_stop_ends_without_an_error(
+    db: FakeDatabase, health: HealthFiles, stop_at: str
+) -> None:
+    stop = asyncio.Event()
+    worker = Worker(make_settings(), handler_for(db), stop=stop, health=health)
+    if stop_at == "before-the-start":
+        stop.set()
+    elif stop_at == "during-a-claim":
+        db.claims.then(Delay(DB_TIMEOUT_S / 2))
+
+    async with asyncio.timeout(LIMIT_S):
+        running = asyncio.create_task(worker.run())
+        await asyncio.sleep(DB_TIMEOUT_S / 4)
+        stop.set()
+        # Raises if the worker failed.
+        await running
+
+    assert bool(db.times("claim")) == (stop_at != "before-the-start")
 
 
 # --- Health files ----------------------------------------------------------------------
