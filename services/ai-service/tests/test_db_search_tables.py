@@ -17,7 +17,6 @@ checked at row insert, before the foreign keys (after triggers at statement end)
 row that also clashes with a unique would fail for the wrong reason.
 """
 
-import os
 import secrets
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -32,17 +31,12 @@ from psycopg.rows import TupleRow
 
 from ai_service.db import workspace_transaction
 from db_rows import Conn, ConnectFactory, insert_document, insert_version
-from db_settings import DatabaseSettings, load_database_settings
+from db_settings import DatabaseSettings
 
 pytestmark = pytest.mark.db
 
 ENGLISH_CONTENT = "The quick brown foxes were jumping over the lazy dogs"
 TEST_DIMENSIONS = 3
-
-
-@pytest.fixture
-def database_settings() -> DatabaseSettings:
-    return load_database_settings(os.environ)
 
 
 @pytest.fixture

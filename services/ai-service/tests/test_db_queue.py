@@ -20,28 +20,39 @@ that waits for the lock instead of skipping the row fails fast instead of hangin
 """
 
 import asyncio
-import os
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, LiteralString
+from typing import LiteralString
 
 import psycopg
 import pytest
 from psycopg import errors, sql
 from psycopg.pq import TransactionStatus
-from psycopg.rows import dict_row
 
 from ai_service import queue
 from ai_service.db import workspace_transaction
 from ai_service.queue import LEASE_EXPIRED, MAX_ERROR_MESSAGE_LENGTH, Job, QueueConfig, ReapResult
-from db_rows import Conn, ConnectFactory, insert_document, insert_version
-from db_settings import DatabaseSettings, load_database_settings
+from db_rows import (
+    JOB_CONFIG,
+    Conn,
+    ConnectFactory,
+    Version,
+    enqueue,
+    insert_document,
+    insert_version,
+    job_row,
+    seed_job,
+    seed_version,
+    version_state,
+)
+from db_settings import DatabaseSettings
 
-pytestmark = pytest.mark.db
+# usefixtures are set up before the arguments of a test: see `locker`.
+pytestmark = [pytest.mark.db, pytest.mark.usefixtures("empty_queue")]
 
-CONFIG = QueueConfig(max_attempts=3)
+CONFIG = JOB_CONFIG
 WORKER_ID = "test-worker"
 ERROR_CODE = "test_error"
 ERROR_MESSAGE = "something went wrong"
@@ -59,67 +70,9 @@ SAME_STATEMENT = timedelta(milliseconds=1)
 NO_HANG_S = 15.0
 
 
-@dataclass(frozen=True)
-class Version:
-    workspace_id: uuid.UUID
-    document_id: uuid.UUID
-    version_id: uuid.UUID
-
-
-@pytest.fixture
-def database_settings() -> DatabaseSettings:
-    return load_database_settings(os.environ)
-
-
-@pytest.fixture
-async def service(database_settings: DatabaseSettings) -> AsyncIterator[Conn]:
-    """An ai_service connection: the upload side."""
-    conn = await psycopg.AsyncConnection.connect(database_settings.url)
-    yield conn
-    await conn.close()
-
-
-@pytest.fixture
-async def connect_worker(database_settings: DatabaseSettings) -> AsyncIterator[ConnectFactory]:
-    """Open ai_worker connections; all of them are closed after the test."""
-    opened: list[Conn] = []
-
-    async def open_connection() -> Conn:
-        conn = await psycopg.AsyncConnection.connect(
-            database_settings.worker_url, password=database_settings.worker_password
-        )
-        opened.append(conn)
-        return conn
-
-    yield open_connection
-    for conn in opened:
-        await conn.close()
-
-
 @pytest.fixture
 async def worker(connect_worker: ConnectFactory) -> Conn:
     return await connect_worker()
-
-
-@pytest.fixture
-async def db(database_settings: DatabaseSettings) -> AsyncIterator[Conn]:
-    """migrator in autocommit: reads and adjusts job rows outside the code under test."""
-    conn = await psycopg.AsyncConnection.connect(
-        database_settings.migrator_url,
-        password=database_settings.migrator_password,
-        autocommit=True,
-    )
-    yield conn
-    await conn.close()
-
-
-@pytest.fixture(autouse=True)
-async def empty_queue(db: Conn) -> AsyncIterator[None]:
-    # claim is not scoped to a workspace: a job left by another test or run would be
-    # claimed instead of this test's own.
-    await db.execute("DELETE FROM ai.ingestion_jobs")
-    yield
-    await db.execute("DELETE FROM ai.ingestion_jobs")
 
 
 @pytest.fixture
@@ -127,7 +80,7 @@ async def locker(database_settings: DatabaseSettings) -> AsyncIterator[Conn]:
     """migrator in a transaction left open, to hold row locks as another worker would.
 
     Rolled back after the test, before empty_queue's final DELETE (pytest tears fixtures
-    down in reverse order, and the autouse one was set up first), so that never waits.
+    down in reverse order, and that one was set up first), so that never waits.
     """
     conn = await psycopg.AsyncConnection.connect(
         database_settings.migrator_url, password=database_settings.migrator_password
@@ -138,38 +91,6 @@ async def locker(database_settings: DatabaseSettings) -> AsyncIterator[Conn]:
 
 
 # --- Setup helpers ---------------------------------------------------------------------
-
-
-async def seed_version(service: Conn, *, state: str = "pending") -> Version:
-    v = Version(uuid.uuid4(), uuid.uuid4(), uuid.uuid4())
-    async with workspace_transaction(service, v.workspace_id):
-        await insert_document(service, document_id=v.document_id, workspace_id=v.workspace_id)
-        await insert_version(
-            service,
-            version_id=v.version_id,
-            document_id=v.document_id,
-            workspace_id=v.workspace_id,
-            state=state,
-        )
-    return v
-
-
-async def enqueue(service: Conn, v: Version, config: QueueConfig = CONFIG) -> uuid.UUID:
-    async with workspace_transaction(service, v.workspace_id):
-        return await queue.enqueue(
-            service,
-            workspace_id=v.workspace_id,
-            document_id=v.document_id,
-            version_id=v.version_id,
-            config=config,
-        )
-
-
-async def seed_job(
-    service: Conn, *, state: str = "pending", config: QueueConfig = CONFIG
-) -> tuple[Version, uuid.UUID]:
-    v = await seed_version(service, state=state)
-    return v, await enqueue(service, v, config)
 
 
 async def claim(worker: Conn, config: QueueConfig = CONFIG) -> Job:
@@ -197,31 +118,12 @@ async def complete(worker: Conn, job: Job) -> bool:
         return await queue.complete(worker, job)
 
 
-async def job_row(db: Conn, job_id: uuid.UUID) -> dict[str, Any]:
-    async with db.cursor(row_factory=dict_row) as cur:
-        await cur.execute("SELECT * FROM ai.ingestion_jobs WHERE id = %s", (job_id,))
-        row = await cur.fetchone()
-    assert row is not None, f"job {job_id} does not exist"
-    return row
-
-
 async def job_count(db: Conn) -> int:
     cur = await db.execute("SELECT count(*) FROM ai.ingestion_jobs")
     row = await cur.fetchone()
     assert row is not None
     count: int = row[0]
     return count
-
-
-async def version_state(service: Conn, v: Version) -> str:
-    async with workspace_transaction(service, v.workspace_id):
-        cur = await service.execute(
-            "SELECT state FROM ai.document_versions WHERE id = %s", (v.version_id,)
-        )
-        row = await cur.fetchone()
-    assert row is not None
-    state: str = row[0]
-    return state
 
 
 async def offset_from_now(db: Conn, job_id: uuid.UUID, column: LiteralString) -> timedelta:
