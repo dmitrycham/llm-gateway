@@ -72,22 +72,23 @@ async def test_worker_with_invalid_settings_exits_2_and_hides_the_url(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    "query",
-    ["", "?no_such_option=1"],
-    ids=["percent-encoding", "unknown-option"],
+    "url",
+    [
+        f"postgres://ai_worker:{PASSWORD}%zz@127.0.0.1:1/llm",
+        f"postgres://ai_worker:{PASSWORD}@127.0.0.1:1/llm?no_such_option=1",
+        "postgres://ai_worker:FIRST@SECOND@db.invalid:5432/llm",
+    ],
+    ids=["percent-encoding", "unknown-option", "unescaped-at"],
 )
-async def test_worker_with_a_malformed_url_exits_2_and_hides_it(tmp_path: Path, query: str) -> None:
-    password = PASSWORD if query else f"{PASSWORD}%zz"
-    env = clean_environment(
-        AI_SERVICE_DATABASE_URL=f"postgres://ai_worker:{password}@127.0.0.1:1/llm{query}",
-        **{ENV_DIR: str(tmp_path)},
-    )
+async def test_worker_with_a_malformed_url_exits_2_and_hides_it(tmp_path: Path, url: str) -> None:
+    env = clean_environment(AI_SERVICE_DATABASE_URL=url, **{ENV_DIR: str(tmp_path)})
 
     async with python_process("-m", "ai_service.worker", env=env) as worker:
         assert await worker.wait_for_exit() == 2, worker.output
 
     assert "database_url" in worker.output
-    for part in (PASSWORD, "%zz", "no_such_option", "127.0.0.1"):
+    parts = (PASSWORD, "%zz", "no_such_option", "127.0.0.1", "FIRST", "SECOND", "db.invalid")
+    for part in parts:
         assert part not in worker.output
     assert "Traceback" not in worker.output
 

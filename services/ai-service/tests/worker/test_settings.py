@@ -77,8 +77,10 @@ def test_rejects_an_empty_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
         f"postgres://ai_worker:{PASSWORD}%zz@db.test:5432/llm",
         f"postgres://ai_worker:{PASSWORD}@db.test:5432/llm?no_such_option=1",
         f"host=db.test user=ai_worker password={PASSWORD} no_such_option=1",
+        # It parses, with the host SECOND@db.invalid: connection errors would quote that.
+        "postgres://ai_worker:FIRST@SECOND@db.invalid:5432/llm",
     ],
-    ids=["percent-encoding", "unknown-option", "unknown-keyword"],
+    ids=["percent-encoding", "unknown-option", "unknown-keyword", "unescaped-at"],
 )
 def test_rejects_a_malformed_database_url_without_showing_it(
     monkeypatch: pytest.MonkeyPatch, url: str
@@ -87,8 +89,9 @@ def test_rejects_a_malformed_database_url_without_showing_it(
         load(monkeypatch, **{URL_VARIABLE: url})
 
     # libpq quotes the part it cannot parse.
+    parts = (PASSWORD, "%zz", "no_such_option", "ai_worker", "db.test", "5432")
     for text in (str(caught.value), repr(caught.value)):
-        for part in (PASSWORD, "%zz", "no_such_option", "ai_worker", "db.test", "5432"):
+        for part in (*parts, "FIRST", "SECOND", "db.invalid"):
             assert part not in text
 
 
@@ -99,9 +102,10 @@ def test_rejects_a_malformed_database_url_without_showing_it(
         f"{URL}?sslmode=disable&connect_timeout=3",
         # A password with its special characters encoded.
         "postgres://ai_worker:p%40ss%25@db.test/llm",
+        "postgres://ai_worker:FIRST%40SECOND@db.invalid:5432/llm",
         "host=db.test user=ai_worker dbname=llm",
     ],
-    ids=["chart", "compose", "encoded-password", "keywords"],
+    ids=["chart", "compose", "encoded-password", "encoded-at", "keywords"],
 )
 def test_accepts_a_valid_database_url(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
     assert load(monkeypatch, **{URL_VARIABLE: url}).database_url == url
