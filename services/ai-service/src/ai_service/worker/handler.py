@@ -80,14 +80,22 @@ class FinalJobError(JobError):
 
 _MAX_FRAMES: Final = 5
 _MAX_CHAIN: Final = 5
+_MAX_GROUP: Final = 5
 
 
 def describe_exception(exc: BaseException) -> str:
     """Types and code locations of an exception and its causes, without any message."""
+    return _describe_chain(exc, set())
+
+
+def _describe_chain(exc: BaseException, seen: set[int]) -> str:
+    # seen: an exception raised again out of its group has the group as its context, and
+    # the group contains the exception. Without it that cycle never ends.
     parts: list[str] = []
     current: BaseException | None = exc
-    while current is not None and len(parts) < _MAX_CHAIN:
-        parts.append(_describe_one(current))
+    while current is not None and id(current) not in seen and len(parts) < _MAX_CHAIN:
+        seen.add(id(current))
+        parts.append(_describe_one(current, seen))
         if current.__cause__ is not None or current.__suppress_context__:
             current = current.__cause__
         else:
@@ -95,14 +103,19 @@ def describe_exception(exc: BaseException) -> str:
     return " <- ".join(parts)
 
 
-def _describe_one(exc: BaseException) -> str:
+def _describe_one(exc: BaseException, seen: set[int]) -> str:
     text = type(exc).__qualname__
     if isinstance(exc, JobError):
         text += f"[{exc.code}]"
     elif isinstance(exc, psycopg.Error) and exc.sqlstate:
         text += f"[{exc.sqlstate}]"
     if isinstance(exc, BaseExceptionGroup):
-        text += f"({'; '.join(describe_exception(inner) for inner in exc.exceptions)})"
+        inner = [
+            _describe_chain(member, seen)
+            for member in exc.exceptions[:_MAX_GROUP]
+            if id(member) not in seen
+        ]
+        text += f"({'; '.join(inner)})"
     # lookup_lines=False: only positions, the source lines are not needed.
     frames = traceback.StackSummary.extract(
         traceback.walk_tb(exc.__traceback__), lookup_lines=False
