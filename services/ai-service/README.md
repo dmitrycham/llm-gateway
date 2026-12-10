@@ -57,8 +57,9 @@ well: indexes need it, and RLS is the safety net, not the filter. Never use a pl
 
 The DB tests are marked `db` and skip unless `AI_SERVICE_TEST_DATABASE_URL` is set.
 `make test-db` (from the repository root, with the Compose stack running) sets it and runs
-them as `ai_service`, and the queue tests also as `ai_worker`. It rolls the `gateway` and `ai` migrations down and up first, so it
-deletes every `gateway.*` and `ai.*` row.
+them as `ai_service`, and the queue and worker tests also as `ai_worker`. It rolls the
+`gateway` and `ai` migrations down and up first, so it deletes every `gateway.*` and `ai.*`
+row. It stops a running `ai-worker` for the tests and starts it again at the end.
 
 ## Indexing queue
 
@@ -90,7 +91,8 @@ worker may already have it), and the worker must stop the job at once and roll b
 transaction. `reap` moves jobs whose lease expired to `retry_wait`, or to `dead` at
 `max_attempts`. It skips job rows that another transaction holds locked, and leaves a dead
 job for the next pass when its version row stays locked for 2 seconds, so one stuck
-transaction cannot stop the recovery of other jobs. The settings are in `QueueConfig`.
+transaction cannot stop the recovery of other jobs. The settings are in `QueueConfig`; the
+worker reads them from its environment (see [Indexing worker](#indexing-worker)).
 
 To end a job, the worker:
 
@@ -99,3 +101,51 @@ To end a job, the worker:
 2. calls `complete`, `retry` or `fail` first in the ending transaction, before it writes
    the version. The reaper locks the job row before the version row, and the opposite
    order can deadlock with it.
+
+## Indexing worker
+
+`python -m ai_service.worker` runs the queue: the `ai-worker` service in Compose and the
+`ai-worker` Deployment in the Helm chart, both from the ai-service image. It connects as
+`ai_worker`, processes one job at a time (run more replicas for more), and reaps expired
+leases.
+
+**No job handler exists yet.** Until the indexing pipeline adds one, the worker only runs
+the reaper and claims nothing, because claiming without a handler would fail real jobs.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AI_SERVICE_DATABASE_URL` | required | Connection URL without a password; libpq reads `PGPASSWORD` |
+| `AI_SERVICE_QUEUE_LEASE_S` | `300` | Lease of a claimed job, seconds |
+| `AI_SERVICE_QUEUE_HEARTBEAT_S` | `30` | Time between heartbeats; at most half of the lease |
+| `AI_SERVICE_QUEUE_BACKOFF_BASE_S` | `10` | Delay before the second attempt; doubles after each one |
+| `AI_SERVICE_QUEUE_BACKOFF_CAP_S` | `600` | Longest delay between attempts |
+| `AI_SERVICE_WORKER_POLL_INTERVAL_S` | `1` | Time between claims while the queue is empty |
+| `AI_SERVICE_WORKER_REAP_INTERVAL_S` | `30` | Time between reaper passes |
+| `AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S` | `20` | How long a running job may go on after SIGTERM |
+| `AI_SERVICE_WORKER_HEALTH_DIR` | `<temp dir>/ai-worker` | Directory of the health files |
+
+**Handlers.** A `JobHandler` (`ai_service.worker.handler`) does the long work in `process`
+and returns an `activate` callable. The worker runs `activate` in the transaction that
+completes the job, after `complete`, so a handler cannot get the lock order wrong.
+
+| What happens | Result |
+| --- | --- |
+| `process` and `activate` succeed | `completed` |
+| `RetryableJobError`, or any unexpected exception | `retry_wait`, or `dead` at `max_attempts` |
+| `FinalJobError` | `failed` |
+| The lease is lost | `process` is cancelled; nothing is written |
+| SIGTERM, and the job does not finish in time | `process` is cancelled; `retry_wait` or `dead` with `worker_shutdown` |
+| The database is down when the job ends | left to the reaper, once the lease expires |
+
+**Errors.** An exception message can quote the document, so it never reaches
+`error_message` or the log. A job error is a `JobErrorCode` with a fixed text, and the log
+gets only the exception types and code positions (`describe_exception`).
+
+**Health.** The worker has no HTTP listener. `python -m ai_service.worker.health live`
+passes while the event loop runs, and `... ready` while the last reaper pass reached the
+database. A database outage makes the worker not ready but does not restart it: it
+reconnects with a backoff of 1 to 30 seconds.
+
+`AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S` is part of the grace period in `compose.yaml`
+(`stop_grace_period`) and in the chart (`aiWorker.shutdownTimeoutSeconds`). Raise them
+together.

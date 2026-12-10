@@ -18,7 +18,7 @@ FROM python:3.14.10-slim AS runtime
 # fixable HIGH/CRITICAL findings: upgrade the installed packages from the trixie repos.
 # release builds this stage with no-cache-filters, so a cached layer cannot hide new fixes.
 # System pip is removed too: its vendored urllib3/msgpack/setuptools have fixable HIGH CVEs
-# (LGW-27), and the runtime only runs uvicorn from /app/.venv.
+# (LGW-27), and the runtime only runs Python programs from /app/.venv.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
  && rm -rf /var/lib/apt/lists/* \
@@ -29,4 +29,6 @@ COPY --from=build /app/.venv /app/.venv
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
 USER 10001
 EXPOSE 8000
+# The indexing worker runs from the same image: python -m ai_service.worker
+# (compose.yaml, deploy/k8s/llm-gateway/templates/ai-worker.yaml).
 CMD ["uvicorn", "ai_service.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]

@@ -154,6 +154,30 @@ services:
       retries: 12
       start_period: 10s
 
+  # The indexing worker (ADR-002), from the ai-service image. No port: it only polls
+  # PostgreSQL. Until the indexing pipeline exists it only runs the queue's reaper.
+  ai-worker:
+    build: services/ai-service
+    command: [python, -m, ai_service.worker]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      # No password in the URL: libpq reads PGPASSWORD.
+      AI_SERVICE_DATABASE_URL: postgres://ai_worker@postgres:5432/${POSTGRES_DB:-llm_gateway}?sslmode=disable&connect_timeout=3
+      PGPASSWORD: ${AI_WORKER_PASSWORD:?set it in .env}
+    # Above the worker's shutdown: a claim in flight (10s), the running job
+    # (AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S, 20s), its cancellation (10s) and the write of
+    # its end (10s): 50s. A worker without a job stops at once.
+    stop_grace_period: 55s
+    healthcheck:
+      # ready: the last reaper pass reached the database (ai_service/worker/health.py).
+      test: [CMD, python, -m, ai_service.worker.health, ready]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
   go-api:
     build: services/go-api
     depends_on:

@@ -218,7 +218,7 @@ _MARK_VERSION_FAILED: Final = (
 
 @dataclass(frozen=True)
 class QueueConfig:
-    """Lease and retry settings. Environment variables come with the worker process."""
+    """Lease and retry settings. The worker reads them in ``ai_service.worker.settings``."""
 
     lease_duration: timedelta = timedelta(minutes=5)
     heartbeat_interval: timedelta = timedelta(seconds=30)

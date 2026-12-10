@@ -1,0 +1,113 @@
+"""What the worker runs for a job, and how a job reports an error.
+
+``error_message`` and the logs must never carry document content or other personal data,
+and an exception message may quote either. So a job error is a code from a fixed list with
+a fixed text, and :func:`describe_exception` is the only way handler exceptions reach the
+logs.
+"""
+
+import traceback
+from collections.abc import Awaitable, Callable
+from enum import StrEnum
+from pathlib import PurePath
+from typing import Final, Protocol
+
+import psycopg
+from psycopg import AsyncConnection
+from psycopg.rows import TupleRow
+
+from ai_service.queue import Job
+
+type Conn = AsyncConnection[TupleRow]
+type Activate = Callable[[Conn], Awaitable[None]]
+
+
+class JobHandler(Protocol):
+    async def process(self, conn: Conn, job: Job) -> Activate:
+        """Do the long work of the job and return its last step.
+
+        ``conn`` is an autocommit connection of this job alone. Use
+        ``workspace_transaction(conn, job.workspace_id)`` for the search tables, and keep
+        transactions short. Writes must be idempotent: a job may run again.
+
+        The returned ``activate`` runs in the transaction that completes the job, after
+        the job row is locked, on another connection. Keep it to a few quick statements:
+        the transaction has a time limit, and it rolls back if ``activate`` raises.
+
+        Raise ``RetryableJobError`` or ``FinalJobError`` for expected errors. Any other
+        exception counts as retryable.
+
+        The worker cancels ``process`` when the lease is lost and on shutdown, and waits
+        for it to end: let ``CancelledError`` through. Run CPU-heavy work in a thread
+        (``asyncio.to_thread``): blocking the event loop stops the heartbeat, and the job
+        loses its lease.
+        """
+        ...
+
+
+class JobErrorCode(StrEnum):
+    """Every ``error_code`` the worker writes; the queue adds ``lease_expired``."""
+
+    INTERNAL_ERROR = "internal_error"
+    WORKER_SHUTDOWN = "worker_shutdown"
+
+    @property
+    def message(self) -> str:
+        return _MESSAGES[self]
+
+
+_MESSAGES: Final = {
+    JobErrorCode.INTERNAL_ERROR: "unexpected error while processing the job; see the worker log",
+    JobErrorCode.WORKER_SHUTDOWN: "the worker stopped before the job finished",
+}
+
+
+class JobError(Exception):
+    """An expected error. Takes a code only, so no free text can get into the job row."""
+
+    def __init__(self, code: JobErrorCode) -> None:
+        super().__init__(code.value)
+        self.code = code
+
+
+class RetryableJobError(JobError):
+    """Another attempt may succeed (network, provider 429 or 5xx)."""
+
+
+class FinalJobError(JobError):
+    """Another attempt cannot succeed (corrupted file, unsupported format)."""
+
+
+_MAX_FRAMES: Final = 5
+_MAX_CHAIN: Final = 5
+
+
+def describe_exception(exc: BaseException) -> str:
+    """Types and code locations of an exception and its causes, without any message."""
+    parts: list[str] = []
+    current: BaseException | None = exc
+    while current is not None and len(parts) < _MAX_CHAIN:
+        parts.append(_describe_one(current))
+        if current.__cause__ is not None or current.__suppress_context__:
+            current = current.__cause__
+        else:
+            current = current.__context__
+    return " <- ".join(parts)
+
+
+def _describe_one(exc: BaseException) -> str:
+    text = type(exc).__qualname__
+    if isinstance(exc, JobError):
+        text += f"[{exc.code}]"
+    elif isinstance(exc, psycopg.Error) and exc.sqlstate:
+        text += f"[{exc.sqlstate}]"
+    if isinstance(exc, BaseExceptionGroup):
+        text += f"({'; '.join(describe_exception(inner) for inner in exc.exceptions)})"
+    # lookup_lines=False: only positions, the source lines are not needed.
+    frames = traceback.StackSummary.extract(
+        traceback.walk_tb(exc.__traceback__), lookup_lines=False
+    )
+    if frames:
+        places = (f"{PurePath(f.filename).name}:{f.lineno}" for f in frames[-_MAX_FRAMES:])
+        text += f" at {' > '.join(places)}"
+    return text
