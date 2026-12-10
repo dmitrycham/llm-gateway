@@ -4,6 +4,8 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -90,6 +92,47 @@ func unauthenticated(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("WWW-Authenticate", "Bearer")
 	apierror.Write(w, r, http.StatusUnauthorized, apierror.Error{
 		Message: "API key is missing or invalid",
+		Type:    apierror.TypeAuthentication,
+		Code:    apierror.CodeUnauthenticated,
+	})
+}
+
+// ServiceTokenMiddleware lets a request through only when its Authorization header carries
+// a Bearer token matching expected (gateway.yaml securityScheme serviceToken). Comparison
+// is constant-time over SHA-256 digests so token length is not leaked either. An empty
+// expected token fails closed (every request gets 401).
+// requestid.Middleware must run first: the error body carries the request ID.
+func ServiceTokenMiddleware(expected string) func(http.Handler) http.Handler {
+	var wantHash [sha256.Size]byte
+	configured := expected != ""
+	if configured {
+		wantHash = sha256.Sum256([]byte(expected))
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !configured {
+				unauthenticatedServiceToken(w, r)
+				return
+			}
+			got, ok := bearerToken(r.Header.Get("Authorization"))
+			if !ok {
+				unauthenticatedServiceToken(w, r)
+				return
+			}
+			gotHash := sha256.Sum256([]byte(got))
+			if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) != 1 {
+				unauthenticatedServiceToken(w, r)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func unauthenticatedServiceToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	apierror.Write(w, r, http.StatusUnauthorized, apierror.Error{
+		Message: "Service token is missing or invalid",
 		Type:    apierror.TypeAuthentication,
 		Code:    apierror.CodeUnauthenticated,
 	})

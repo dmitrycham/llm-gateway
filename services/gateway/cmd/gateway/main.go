@@ -18,17 +18,20 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/health"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/internalapi"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
@@ -41,11 +44,12 @@ import (
 const (
 	readinessTimeout = time.Second
 	shutdownTimeout  = 5 * time.Second
-	// internalShutdownTimeout bounds the internal listener's shutdown, which comes after
-	// the public drain. Its requests are a scrape or a probe bounded by readinessTimeout.
+	// internalShutdownTimeout is the minimum window given to the internal listener after
+	// the public drain finishes, so an active /metrics scrape or probe can complete.
 	internalShutdownTimeout = 2 * time.Second
-	// chatRoute is the public chat pattern; it is also the route label of its metrics.
-	chatRoute = "POST /v1/chat/completions"
+	// Route patterns; also used as the bounded route labels in metrics.
+	chatRoute       = "POST /v1/chat/completions"
+	embeddingsRoute = "POST /internal/v1/embeddings"
 )
 
 // listenFunc opens the listener; tests pass one that needs no port.
@@ -70,18 +74,21 @@ func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
 	return new(net.ListenConfig).Listen(ctx, "tcp", addr) //nolint:wrapcheck // run wraps it
 }
 
-// newRegistry loads the model catalog and pairs each alias with its adapter.
-func newRegistry(cfg config.Config, logger *slog.Logger) (*provider.Registry, error) {
+// newProviders loads the model catalog, builds the chat registry, and selects the active
+// embedding adapter for LLM_PROVIDER.
+func newProviders(cfg config.Config, logger *slog.Logger) (*provider.Registry, provider.EmbeddingProvider, error) {
 	cat, err := catalog.Load(cfg.LLMProvider, cfg.ModelCatalog)
 	if err != nil {
-		return nil, err //nolint:wrapcheck // catalog errors name the file
+		return nil, nil, err //nolint:wrapcheck // catalog errors name the file
 	}
+	ollamaAdapter := ollama.New(cfg.OllamaBaseURL, nil)
+	mockAdapter := mock.New(cfg.MockChunkDelay)
 	reg, err := provider.NewRegistry(cat, map[string]provider.ChatProvider{
-		catalog.ProviderOllama: ollama.New(cfg.OllamaBaseURL, nil),
-		catalog.ProviderMock:   mock.New(cfg.MockChunkDelay),
+		catalog.ProviderOllama: ollamaAdapter,
+		catalog.ProviderMock:   mockAdapter,
 	})
 	if err != nil {
-		return nil, err //nolint:wrapcheck // already prefixed
+		return nil, nil, err //nolint:wrapcheck // already prefixed
 	}
 	for _, e := range cat.Models {
 		logger.Info("model", "alias", e.Alias, "provider", e.Provider, "provider_model", e.ProviderModel)
@@ -90,7 +97,13 @@ func newRegistry(cfg config.Config, logger *slog.Logger) (*provider.Registry, er
 			logger.Warn("mock provider active: answers are fake", "alias", e.Alias)
 		}
 	}
-	return reg, nil
+	var embedder provider.EmbeddingProvider = ollamaAdapter
+	if cfg.LLMProvider == catalog.ProviderMock {
+		embedder = mockAdapter
+	}
+	logger.Info("embeddings", "provider", cfg.LLMProvider, "model", cfg.EmbeddingModel,
+		"dimensions", cfg.EmbeddingDimensions, "max_batch_size", cfg.EmbeddingMaxBatchSize)
+	return reg, embedder, nil
 }
 
 // run serves the probes until SIGTERM or SIGINT, then shuts down gracefully.
@@ -100,9 +113,12 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 		return fmt.Errorf("config: %w", err)
 	}
 	// Built before anything listens, so a bad catalog fails at once.
-	models, err := newRegistry(cfg, logger)
+	models, embedder, err := newProviders(cfg, logger)
 	if err != nil {
 		return fmt.Errorf("models: %w", err)
+	}
+	if cfg.ServiceToken == "" {
+		logger.Warn("GATEWAY_SERVICE_TOKEN is not set: /internal/v1/* will reject all requests")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -144,9 +160,20 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	var (
 		dialer       net.Dialer
 		shuttingDown atomic.Bool
+		draining     atomic.Bool
 	)
 	m := metrics.New()
-	internalSrv := newServer(internalHandler(health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), m, shuttingDown.Load), logger)
+	embeddings := internalapi.NewEmbeddings(embedder, internalapi.EmbeddingConfig{
+		ProviderName: cfg.LLMProvider,
+		Model:        cfg.EmbeddingModel,
+		Dimensions:   cfg.EmbeddingDimensions,
+		MaxBatchSize: cfg.EmbeddingMaxBatchSize,
+		MaxDeadline:  cfg.MaxDeadline,
+	}, db, m, logger)
+	internalSrv := newServer(internalHandlerWithDrain(
+		health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), embeddings, cfg.ServiceToken, m,
+		shuttingDown.Load, draining.Load),
+		logger)
 	publicSrv := newServer(closeWhenShuttingDown(shuttingDown.Load,
 		publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger), m, logger)), logger)
 	servers := []*http.Server{internalSrv, publicSrv}
@@ -176,7 +203,7 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	// Not cancelled by ctx: ctx is the signal context, already done when shutdown starts.
 	// A second signal kills the process instead (the default handling is restored above).
 	pause := func() { time.Sleep(cfg.ShutdownDelay) }
-	if err := shutdownServers(ctx, gatewayServers{internal: internalSrv, public: publicSrv}, pause, drain); err != nil {
+	if err := shutdownServers(ctx, gatewayServers{internal: internalSrv, public: publicSrv, draining: &draining}, pause, drain); err != nil {
 		return err
 	}
 	for range servers {
@@ -189,9 +216,12 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 }
 
 // gatewayServers names the two servers, so shutdownServers cannot get them swapped: both
-// are *http.Server, and a swap would bring back the order LGW-42 fixed.
+// are *http.Server, and a swap would bring back the order LGW-42 fixed. draining, if set,
+// is flipped to true once pause returns so /internal/v1/* stops accepting new requests
+// while the public listener drains and /metrics stays up.
 type gatewayServers struct {
 	internal, public *http.Server
+	draining         *atomic.Bool
 }
 
 // shutdownServers calls pause and waits for it to return, drains the public server for up
@@ -199,20 +229,29 @@ type gatewayServers struct {
 // tests can end it themselves instead of racing a timer. The caller has already made
 // readiness fail. During the pause both listeners keep accepting and serving, so on
 // Kubernetes the pod leaves the Service endpoints before its public listener closes, and
-// clients routed to it meanwhile are not refused (LGW-45). The internal listener goes last so Prometheus keeps scraping /metrics,
-// with the drained requests in flight, until the public drain ends (LGW-42). Counts from
-// the last scrape interval before the end may still be missed. On a failure it closes
-// both servers at once.
+// clients routed to it meanwhile are not refused (LGW-45). Once the pause ends, draining
+// is set so /internal/v1/* rejects new requests with 503 retryable instead of accepting
+// late calls with no drain budget left, while the internal listener stays up so Prometheus
+// keeps scraping /metrics until the public drain ends (LGW-42). Counts from the last
+// scrape interval before the end may still be missed. On a failure it closes both servers
+// at once.
 func shutdownServers(ctx context.Context, s gatewayServers, pause func(), drain time.Duration) error {
 	internal, public := s.internal, s.public
 	pause()
-	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drain)
+	if s.draining != nil {
+		s.draining.Store(true)
+	}
+	drainDeadline := time.Now().Add(drain)
+	drainCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), drainDeadline)
 	defer cancel()
 	if err := public.Shutdown(drainCtx); err != nil {
 		return errors.Join(fmt.Errorf("shutdown public: %w", err), closeAll([]*http.Server{internal, public}))
 	}
-	// A fresh timeout: the drain may have used up its own.
-	internalCtx, cancelInternal := context.WithTimeout(context.WithoutCancel(ctx), internalShutdownTimeout)
+	// Give internal at least internalShutdownTimeout (for an active /metrics scrape after
+	// a full public drain) and up to the remaining drain budget (for an in-flight
+	// /internal/v1/* request when the public listener was idle).
+	internalBudget := max(time.Until(drainDeadline), internalShutdownTimeout)
+	internalCtx, cancelInternal := context.WithTimeout(context.WithoutCancel(ctx), internalBudget)
 	defer cancelInternal()
 	if err := internal.Shutdown(internalCtx); err != nil {
 		return errors.Join(fmt.Errorf("shutdown internal: %w", err), closeAll([]*http.Server{internal, public}))
@@ -220,26 +259,81 @@ func shutdownServers(ctx context.Context, s gatewayServers, pause func(), drain 
 	return nil
 }
 
-// internalHandler serves the internal listener: the probes, and /metrics for Prometheus
-// (ADR-011: metrics are never on the public listener). Readiness fails once shuttingDown
-// reports true.
+// internalHandler serves the probes and /metrics without internal v1 routes (used by tests).
 func internalHandler(postgres health.Check, m *metrics.Metrics, shuttingDown func() bool) http.Handler {
+	return internalHandlerWithDrain(postgres, nil, "", m, shuttingDown, nil)
+}
+
+// internalHandlerWithAPI serves the internal listener without drain rejection (used by tests).
+func internalHandlerWithAPI(postgres health.Check, embeddings http.Handler, serviceToken string,
+	m *metrics.Metrics, shuttingDown func() bool,
+) http.Handler {
+	return internalHandlerWithDrain(postgres, embeddings, serviceToken, m, shuttingDown, nil)
+}
+
+// internalHandlerWithDrain serves the internal listener: unauthenticated probes and /metrics
+// (ADR-011: metrics are never on the public listener), plus /internal/v1/* authenticated
+// by serviceToken. Readiness fails once shuttingDown reports true; once draining reports
+// true, new /internal/v1/* requests are rejected with 503 retryable while probes and
+// /metrics keep answering.
+func internalHandlerWithDrain(postgres health.Check, embeddings http.Handler, serviceToken string,
+	m *metrics.Metrics, shuttingDown, draining func() bool,
+) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m.Handler())
+	if embeddings != nil {
+		v1Mux := http.NewServeMux()
+		v1Mux.Handle(embeddingsRoute, embeddings)
+		v1 := http.Handler(v1Mux)
+		if draining != nil {
+			v1 = rejectWhenDraining(draining, v1)
+		}
+		v1 = internalapi.Arrival(requestid.Middleware(auth.ServiceTokenMiddleware(serviceToken)(v1)))
+		v1 = m.Middleware(metrics.Routes(v1Mux, embeddingsRoute), v1)
+		v1 = closeWhenShuttingDown(shuttingDown, v1)
+		mux.Handle("/internal/v1/", v1)
+	}
 	mux.Handle("/", health.Handler(postgres, readinessTimeout, shuttingDown))
 	return health.Traced(mux)
 }
 
-// publicHandler serves the OpenAI-compatible listener. Every request needs an API key;
-// chat serves POST /v1/chat/completions, and any other route is 404. Every request,
-// including a 401, is counted in m.
+// rejectWhenDraining refuses new internal API requests once the public drain has started,
+// so a late call is not accepted with almost no drain budget left. Because nothing was
+// sent to a provider, the 503 is retryable on another ready pod.
+func rejectWhenDraining(draining func() bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if draining() {
+			apierror.Write(w, r, http.StatusServiceUnavailable, apierror.Error{
+				Message:   "The gateway is shutting down",
+				Type:      apierror.TypeAPI,
+				Code:      apierror.CodeProviderUnavailable,
+				Retryable: true,
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// publicHandler serves the OpenAI-compatible listener. /internal/* is always 404 (even
+// without auth, so a leaked service token cannot be used from outside). Every other
+// request needs an API key; chat serves POST /v1/chat/completions, and any other route is
+// 404. Every request, including a 401 or 404, is counted in m.
 //
 // The listener is public, so an incoming traceparent is linked, not joined: a client must
 // not pick our trace IDs or sampling decision (as in go-api).
 func publicHandler(keys auth.KeyLookup, chat http.Handler, m *metrics.Metrics, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle(chatRoute, chat)
-	h := chatapi.Arrival(requestid.Middleware(auth.Middleware(keys, logger)(mux)))
+	authed := auth.Middleware(keys, logger)(mux)
+	noInternal := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal" || strings.HasPrefix(r.URL.Path, "/internal/") {
+			http.NotFound(w, r)
+			return
+		}
+		authed.ServeHTTP(w, r)
+	})
+	h := chatapi.Arrival(requestid.Middleware(noInternal))
 	h = m.Middleware(metrics.Routes(mux, chatRoute), h)
 	return otelhttp.NewHandler(h, "gateway-public",
 		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }))

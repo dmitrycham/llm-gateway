@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,12 @@ const (
 	// fails: on Kubernetes, the endpoint controller and kube-proxy need a few seconds to
 	// stop routing new connections to a terminating pod (LGW-45).
 	DefaultShutdownDelay = 5 * time.Second
+	// Embedding defaults until per-workspace embedding profiles exist (LGW-54).
+	DefaultMockEmbeddingModel    = "embed"
+	DefaultOllamaEmbeddingModel  = "nomic-embed-text"
+	DefaultEmbeddingDimensions   = 768
+	MaxEmbeddingDimensions       = 16000 // pgvector vector limit (ai.embedding_profiles)
+	DefaultEmbeddingMaxBatchSize = 64    // spec §10: document embeddings batch size
 )
 
 // Config holds the gateway settings.
@@ -57,31 +64,52 @@ type Config struct {
 	// MockChunkDelay is the mock adapter's delay before each chunk
 	// (GATEWAY_MOCK_CHUNK_DELAY, a Go duration such as "20ms"; 0 disables it).
 	MockChunkDelay time.Duration
-	// MaxDeadline bounds every public request (GATEWAY_MAX_DEADLINE, a Go duration). It
-	// applies when X-Request-Deadline-Ms is absent, and a larger header value is clamped
-	// to it (gateway.yaml).
+	// MaxDeadline bounds every request (GATEWAY_MAX_DEADLINE, a Go duration). It applies
+	// when X-Request-Deadline-Ms is absent, and a larger header value is clamped to it
+	// (gateway.yaml).
 	MaxDeadline time.Duration
 	// ShutdownDelay is the pause between readiness failing and the public listener closing
 	// on shutdown (GATEWAY_SHUTDOWN_DELAY, a Go duration; 0 disables it). It adds to the
 	// shutdown time, so it counts toward the grace period.
 	ShutdownDelay time.Duration
+	// ServiceToken is the static bearer token for /internal/v1/* (GATEWAY_SERVICE_TOKEN).
+	// When empty, /internal/v1/* rejects every request with 401.
+	ServiceToken string
+	// EmbeddingModel is the provider model name for /internal/v1/embeddings
+	// (GATEWAY_EMBEDDING_MODEL).
+	EmbeddingModel string
+	// EmbeddingDimensions is the expected vector length for /internal/v1/embeddings
+	// (GATEWAY_EMBEDDING_DIMENSIONS).
+	EmbeddingDimensions int
+	// EmbeddingMaxBatchSize is the maximum number of texts per /internal/v1/embeddings
+	// request (GATEWAY_EMBEDDING_MAX_BATCH_SIZE).
+	EmbeddingMaxBatchSize int
 }
 
 // Load reads the settings through getenv (os.Getenv in production). An unset or empty
 // variable takes its default; an invalid value is an error. All errors are reported
 // together.
 func Load(getenv func(string) string) (Config, error) {
+	llmProvider := or(strings.ToLower(getenv("LLM_PROVIDER")), DefaultLLMProvider)
+	defaultEmbedModel := DefaultOllamaEmbeddingModel
+	if llmProvider == catalog.ProviderMock {
+		defaultEmbedModel = DefaultMockEmbeddingModel
+	}
 	cfg := Config{
-		InternalAddr:   or(getenv("GATEWAY_INTERNAL_ADDR"), DefaultInternalAddr),
-		PublicAddr:     or(getenv("GATEWAY_PUBLIC_ADDR"), DefaultPublicAddr),
-		DatabaseURL:    or(getenv("GATEWAY_DATABASE_URL"), DefaultDatabaseURL),
-		PostgresAddr:   or(getenv("GATEWAY_POSTGRES_ADDR"), DefaultPostgresAddr),
-		LLMProvider:    or(strings.ToLower(getenv("LLM_PROVIDER")), DefaultLLMProvider),
-		ModelCatalog:   getenv("GATEWAY_MODEL_CATALOG"),
-		OllamaBaseURL:  or(getenv("GATEWAY_OLLAMA_BASE_URL"), DefaultOllamaBaseURL),
-		MockChunkDelay: DefaultMockChunkDelay,
-		MaxDeadline:    DefaultMaxDeadline,
-		ShutdownDelay:  DefaultShutdownDelay,
+		InternalAddr:          or(getenv("GATEWAY_INTERNAL_ADDR"), DefaultInternalAddr),
+		PublicAddr:            or(getenv("GATEWAY_PUBLIC_ADDR"), DefaultPublicAddr),
+		DatabaseURL:           or(getenv("GATEWAY_DATABASE_URL"), DefaultDatabaseURL),
+		PostgresAddr:          or(getenv("GATEWAY_POSTGRES_ADDR"), DefaultPostgresAddr),
+		LLMProvider:           llmProvider,
+		ModelCatalog:          getenv("GATEWAY_MODEL_CATALOG"),
+		OllamaBaseURL:         or(getenv("GATEWAY_OLLAMA_BASE_URL"), DefaultOllamaBaseURL),
+		MockChunkDelay:        DefaultMockChunkDelay,
+		MaxDeadline:           DefaultMaxDeadline,
+		ShutdownDelay:         DefaultShutdownDelay,
+		ServiceToken:          getenv("GATEWAY_SERVICE_TOKEN"),
+		EmbeddingModel:        or(getenv("GATEWAY_EMBEDDING_MODEL"), defaultEmbedModel),
+		EmbeddingDimensions:   DefaultEmbeddingDimensions,
+		EmbeddingMaxBatchSize: DefaultEmbeddingMaxBatchSize,
 	}
 	var errs []error
 
@@ -127,6 +155,28 @@ func Load(getenv func(string) string) (Config, error) {
 			errs = append(errs, fmt.Errorf("GATEWAY_SHUTDOWN_DELAY: must not be negative, got %q", v))
 		default:
 			cfg.ShutdownDelay = d
+		}
+	}
+	if v := getenv("GATEWAY_EMBEDDING_DIMENSIONS"); v != "" {
+		n, err := strconv.Atoi(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("GATEWAY_EMBEDDING_DIMENSIONS: %w", err))
+		case n < 1 || n > MaxEmbeddingDimensions:
+			errs = append(errs, fmt.Errorf("GATEWAY_EMBEDDING_DIMENSIONS: must be between 1 and %d, got %q", MaxEmbeddingDimensions, v))
+		default:
+			cfg.EmbeddingDimensions = n
+		}
+	}
+	if v := getenv("GATEWAY_EMBEDDING_MAX_BATCH_SIZE"); v != "" {
+		n, err := strconv.Atoi(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("GATEWAY_EMBEDDING_MAX_BATCH_SIZE: %w", err))
+		case n < 1:
+			errs = append(errs, fmt.Errorf("GATEWAY_EMBEDDING_MAX_BATCH_SIZE: must be at least 1, got %q", v))
+		default:
+			cfg.EmbeddingMaxBatchSize = n
 		}
 	}
 

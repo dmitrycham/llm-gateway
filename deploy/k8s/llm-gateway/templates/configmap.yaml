@@ -20,6 +20,11 @@ data:
   GATEWAY_OLLAMA_BASE_URL: {{ . | quote }}
   {{- end }}
   GATEWAY_MOCK_CHUNK_DELAY: {{ .Values.gateway.mockChunkDelay | quote }}
+  {{- with .Values.gateway.embeddingModel }}
+  GATEWAY_EMBEDDING_MODEL: {{ . | quote }}
+  {{- end }}
+  GATEWAY_EMBEDDING_DIMENSIONS: {{ int .Values.gateway.embeddingDimensions | quote }}
+  GATEWAY_EMBEDDING_MAX_BATCH_SIZE: {{ int .Values.gateway.embeddingMaxBatchSize | quote }}
   GATEWAY_MAX_DEADLINE: {{ printf "%ds" (int .Values.gateway.maxDeadlineSeconds) | quote }}
   GATEWAY_SHUTDOWN_DELAY: {{ printf "%ds" (int .Values.gateway.shutdownDelaySeconds) | quote }}
   OTEL_SERVICE_NAME: gateway

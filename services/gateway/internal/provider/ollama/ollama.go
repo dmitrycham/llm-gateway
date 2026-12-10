@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -22,18 +23,20 @@ import (
 )
 
 const (
-	name         = catalog.ProviderOllama
-	chatPath     = "/v1/chat/completions"
-	dialTimeout  = 5 * time.Second
-	maxBody      = 4 << 20  // a plain response; answers are a few KB
-	maxErrorBody = 64 << 10 // an error response; only the message is kept
-	maxErrorText = 200
+	name           = catalog.ProviderOllama
+	chatPath       = "/v1/chat/completions"
+	embeddingsPath = "/v1/embeddings"
+	dialTimeout    = 5 * time.Second
+	maxBody        = 4 << 20  // a plain chat response; answers are a few KB
+	maxEmbedBody   = 32 << 20 // an embedding batch; covers up to 64 vectors of 16000 dims
+	maxErrorBody   = 64 << 10 // an error response; only the message is kept
+	maxErrorText   = 200
 )
 
-// Adapter is the Ollama chat adapter.
+// Adapter is the Ollama chat and embedding adapter.
 type Adapter struct {
-	url    string
-	client *http.Client
+	baseURL string
+	client  *http.Client
 }
 
 // New returns an adapter for the Ollama server at baseURL (for example
@@ -47,7 +50,7 @@ func New(baseURL string, transport http.RoundTripper) *Adapter {
 		transport = t
 	}
 	return &Adapter{
-		url: strings.TrimRight(baseURL, "/") + chatPath,
+		baseURL: strings.TrimRight(baseURL, "/"),
 		// Client spans make every provider call visible in the request's trace (ADR-011).
 		client: &http.Client{Transport: otelhttp.NewTransport(transport)},
 	}
@@ -107,20 +110,98 @@ func (a *Adapter) Stream(ctx context.Context, req provider.ChatRequest) (provide
 	}, nil
 }
 
-// post sends the request and returns a 200 response; any other outcome is a
+// Embed implements provider.EmbeddingProvider via Ollama's OpenAI-compatible
+// POST /v1/embeddings endpoint. It verifies vector count, index uniqueness/bounds,
+// finiteness and expected dimensions before returning.
+func (a *Adapter) Embed(ctx context.Context, req provider.EmbeddingRequest) (provider.EmbeddingResult, error) {
+	start := time.Now()
+	resp, err := a.postJSON(ctx, embeddingsPath, req.Model, wireEmbedRequest{Model: req.Model, Input: req.Texts}, false)
+	if err != nil {
+		return provider.EmbeddingResult{}, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbedBody+1))
+	if err != nil {
+		return provider.EmbeddingResult{}, readError(ctx, err)
+	}
+	if len(body) > maxEmbedBody {
+		return provider.EmbeddingResult{}, malformed(fmt.Errorf("response larger than %d bytes", maxEmbedBody))
+	}
+	var out wireEmbedResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return provider.EmbeddingResult{}, malformed(fmt.Errorf("decode response: %w", err))
+	}
+	if len(out.Data) != len(req.Texts) {
+		return provider.EmbeddingResult{}, malformed(fmt.Errorf("got %d vectors for %d texts", len(out.Data), len(req.Texts)))
+	}
+
+	vectors := make([][]float64, len(req.Texts))
+	seen := make([]bool, len(req.Texts))
+	dims := req.Dimensions
+	for _, item := range out.Data {
+		if item.Index < 0 || item.Index >= len(req.Texts) {
+			return provider.EmbeddingResult{}, malformed(fmt.Errorf("vector index %d out of range [0, %d)", item.Index, len(req.Texts)))
+		}
+		if seen[item.Index] {
+			return provider.EmbeddingResult{}, malformed(fmt.Errorf("duplicate vector index %d", item.Index))
+		}
+		if len(item.Embedding) == 0 {
+			return provider.EmbeddingResult{}, malformed(fmt.Errorf("vector %d is empty", item.Index))
+		}
+		if dims == 0 {
+			dims = len(item.Embedding)
+		} else if len(item.Embedding) != dims {
+			return provider.EmbeddingResult{}, malformed(fmt.Errorf("vector %d has %d dimensions, want %d", item.Index, len(item.Embedding), dims))
+		}
+		vec := make([]float64, len(item.Embedding))
+		for j, ptr := range item.Embedding {
+			if ptr == nil {
+				return provider.EmbeddingResult{}, malformed(fmt.Errorf("vector %d[%d] is null", item.Index, j))
+			}
+			v := *ptr
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return provider.EmbeddingResult{}, malformed(fmt.Errorf("vector %d contains non-finite value", item.Index))
+			}
+			vec[j] = v
+		}
+		seen[item.Index] = true
+		vectors[item.Index] = vec
+	}
+
+	res := provider.EmbeddingResult{
+		Vectors:     vectors,
+		Provider:    name,
+		Model:       req.Model,
+		Dimensions:  dims,
+		UsageSource: provider.UsageUnknown,
+		Latency:     time.Since(start),
+	}
+	if out.Usage != nil {
+		res.Usage = provider.Usage{InputTokens: out.Usage.PromptTokens}
+		res.UsageSource = provider.UsageFromProvider
+	}
+	return res, nil
+}
+
+// post sends a chat request and returns a 200 response; any other outcome is a
 // normalized error, and the body is already closed.
 func (a *Adapter) post(ctx context.Context, req provider.ChatRequest, stream bool) (*http.Response, error) {
-	payload, err := json.Marshal(toWire(req, stream))
+	return a.postJSON(ctx, chatPath, req.Model, toWire(req, stream), stream)
+}
+
+func (a *Adapter) postJSON(ctx context.Context, path, model string, body any, acceptSSE bool) (*http.Response, error) {
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, &provider.Error{Class: provider.ClassProviderError, Provider: name, Err: err}
 	}
-	// a.url comes from the operator's config (GATEWAY_OLLAMA_BASE_URL), never from a request.
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.url, bytes.NewReader(payload)) //nolint:gosec // G704: see above
+	// a.baseURL comes from the operator's config (GATEWAY_OLLAMA_BASE_URL), never from a request.
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+path, bytes.NewReader(payload)) //nolint:gosec // G704: see above
 	if err != nil {
 		return nil, &provider.Error{Class: provider.ClassProviderError, Provider: name, Err: err}
 	}
 	hreq.Header.Set("Content-Type", "application/json")
-	if stream {
+	if acceptSSE {
 		hreq.Header.Set("Accept", "text/event-stream")
 	}
 
@@ -132,14 +213,14 @@ func (a *Adapter) post(ctx context.Context, req provider.ChatRequest, stream boo
 		return resp, nil
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody)) // best effort: only the message
-	msg := errorText(body)
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody)) // best effort: only the message
+	msg := errorText(errBody)
 	if msg == "" {
 		msg = http.StatusText(resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		// Usually a model that has not been pulled: say which one.
-		msg = fmt.Sprintf("model %q: %s", req.Model, msg)
+		msg = fmt.Sprintf("model %q: %s", model, msg)
 	}
 	return nil, provider.FromStatus(name, resp.StatusCode, resp.Header.Get("Retry-After"), msg)
 }

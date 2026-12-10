@@ -99,3 +99,33 @@ type ChatStream interface {
 	// Close releases the connection. It is safe to call more than once.
 	Close() error
 }
+
+// EmbeddingRequest is an embedding call after routing: Model is the provider's own model
+// name. Dimensions is the expected vector length (mock generates this length; real
+// adapters reject a response that does not match it).
+//
+// The attempt deadline is the deadline of the context passed with the request.
+type EmbeddingRequest struct {
+	Model      string
+	Texts      []string
+	Dimensions int
+	// Operation is the usage label (embed_query or embed_document).
+	Operation string
+}
+
+// EmbeddingResult is the outcome of one successful embedding attempt.
+// Vectors[i] is the embedding of Texts[i], and every vector has length Dimensions.
+type EmbeddingResult struct {
+	Vectors     [][]float64
+	Provider    string
+	Model       string
+	Dimensions  int
+	Usage       Usage
+	UsageSource string
+	Latency     time.Duration
+}
+
+// EmbeddingProvider is implemented by every embedding adapter (spec §6).
+type EmbeddingProvider interface {
+	Embed(ctx context.Context, req EmbeddingRequest) (EmbeddingResult, error)
+}

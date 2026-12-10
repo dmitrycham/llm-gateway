@@ -28,6 +28,7 @@ const (
 	CodePIIDetected           = "pii_detected"
 	CodeUnauthenticated       = "unauthenticated"
 	CodeModelNotFound         = "model_not_found"
+	CodeValidationFailed      = "validation_failed"
 	CodeRateLimited           = "rate_limited"
 	CodeProviderError         = "provider_error"
 	CodeProviderUnavailable   = "provider_unavailable"

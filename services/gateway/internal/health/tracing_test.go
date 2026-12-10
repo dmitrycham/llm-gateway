@@ -109,18 +109,90 @@ func TestTracedSkipsUntracedProbes(t *testing.T) {
 		headers map[string]string
 	}{
 		"ready without traceparent": {path: "/internal/health/ready"},
+		"live without traceparent":  {path: "/internal/health/live"},
 		"live with traceparent": {
 			path: "/internal/health/live", headers: map[string]string{"traceparent": callerTraceparent},
+		},
+		"metrics without traceparent": {path: "/metrics"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			spans := recordSpans(t)
+			h := health.Traced(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/metrics" {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				health.Handler(func(context.Context) bool { return true }, time.Second, func() bool { return false }).ServeHTTP(w, r)
+			}))
+			if code := serve(t, h, tc.path, tc.headers); code != http.StatusOK {
+				t.Errorf("status = %d, want 200", code)
+			}
+			if n := len(spans.Ended()); n != 0 {
+				t.Errorf("got %d spans, want 0", n)
+			}
+		})
+	}
+}
+
+func TestTracedInternalV1AlwaysTraced(t *testing.T) {
+	cases := map[string]struct {
+		headers         map[string]string
+		wantTraceID     string
+		wantRequestID   string
+		wantGeneratedID bool
+	}{
+		"without traceparent starts new trace": {
+			headers:       map[string]string{"X-Request-ID": callerRequestID},
+			wantRequestID: callerRequestID,
+		},
+		"without traceparent or request id generates UUIDv7": {
+			wantGeneratedID: true,
+		},
+		"with traceparent joins caller trace": {
+			headers:       map[string]string{"traceparent": callerTraceparent, "X-Request-ID": callerRequestID},
+			wantTraceID:   callerTraceID,
+			wantRequestID: callerRequestID,
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			spans := recordSpans(t)
-			if code := serve(t, tracedProbe(), tc.path, tc.headers); code != http.StatusOK {
-				t.Errorf("status = %d, want 200", code)
+			h := health.Traced(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/internal/v1/embeddings", http.NoBody)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
 			}
-			if n := len(spans.Ended()); n != 0 {
-				t.Errorf("got %d spans, want 0", n)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			ended := spans.Ended()
+			if len(ended) != 1 {
+				t.Fatalf("got %d spans, want 1", len(ended))
+			}
+			if tc.wantTraceID != "" {
+				if got := ended[0].SpanContext().TraceID().String(); got != tc.wantTraceID {
+					t.Errorf("trace ID = %s, want %s", got, tc.wantTraceID)
+				}
+			} else if !ended[0].SpanContext().TraceID().IsValid() {
+				t.Error("expected a valid new trace ID")
+			}
+			gotID, ok := attr(ended[0], "request_id")
+			if !ok {
+				t.Fatal("span lacks request_id attribute")
+			}
+			if tc.wantRequestID != "" && gotID != tc.wantRequestID {
+				t.Errorf("request_id = %q, want %q", gotID, tc.wantRequestID)
+			}
+			if tc.wantGeneratedID {
+				parsed, err := uuid.Parse(gotID)
+				if err != nil || parsed.Version() != 7 {
+					t.Errorf("request_id = %q, want a generated UUIDv7", gotID)
+				}
 			}
 		})
 	}

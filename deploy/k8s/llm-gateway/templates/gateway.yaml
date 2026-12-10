@@ -48,6 +48,11 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.database.secrets.gatewayService }}
                   key: password
+            - name: GATEWAY_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "gateway.serviceTokenSecret is required" .Values.gateway.serviceTokenSecret }}
+                  key: token
           # Fails at once on SIGTERM (503 shutting_down), and when Postgres is unreachable.
           readinessProbe:
             httpGet:
@@ -86,7 +91,7 @@ spec:
     - name: http
       port: 8080
       targetPort: http
-    # Probes and /metrics; in-cluster only (ai-service readiness, Prometheus later).
+    # Probes, /metrics and /internal/v1/*; in-cluster only, never behind the Ingress.
     - name: internal
       port: 8081
       targetPort: internal

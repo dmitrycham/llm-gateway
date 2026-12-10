@@ -170,6 +170,46 @@ func TestPublicHandler(t *testing.T) {
 	}
 }
 
+func TestPublicHandlerRejectsInternalPaths(t *testing.T) {
+	key, _, hash := apikey.Generate()
+	const serviceToken = "svc-token-secret"
+	paths := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/internal/v1/embeddings"},
+		{http.MethodGet, "/internal/health/live"},
+		{http.MethodGet, "/internal/health/ready"},
+		{http.MethodGet, "/internal"},
+	}
+	authCases := map[string]string{
+		"no key":        "",
+		"service token": "Bearer " + serviceToken,
+		"valid api key": "Bearer " + key,
+	}
+	for _, p := range paths {
+		for authName, authHeader := range authCases {
+			t.Run(p.path+" "+authName, func(t *testing.T) {
+				chat := &chatStub{}
+				h := publicHandler(fakeKeys{hash: hash}, chat, metrics.New(), slog.New(slog.DiscardHandler))
+				req := httptest.NewRequestWithContext(t.Context(), p.method, p.path, http.NoBody)
+				if authHeader != "" {
+					req.Header.Set("Authorization", authHeader)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusNotFound {
+					t.Errorf("status = %d, want 404; body %s", rec.Code, rec.Body.String())
+				}
+				if chat.called {
+					t.Error("chat handler was called for /internal path")
+				}
+			})
+		}
+	}
+}
+
 // nopUsage accepts every usage row and audit event.
 type nopUsage struct{}
 
