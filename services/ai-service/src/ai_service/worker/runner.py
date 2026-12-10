@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 # another 10s to cancel it. Part of the shutdown budget: see compose.yaml and the Helm chart
 # (_helpers.tpl).
 DB_TIMEOUT_S: Final = 10.0
+# How long a cancelled handler may take to clean up. Also part of the shutdown budget.
+CANCEL_TIMEOUT_S: Final = 10.0
 # A reaper pass may wait 2s for each dead job whose version row is locked.
 REAP_TIMEOUT_S: Final = 60.0
 BACKOFF_FIRST_S: Final = 1.0
@@ -86,6 +88,9 @@ class Worker:
         self._stop = stop
         self._health = health
         self._worker_id = f"{socket.gethostname()}:{os.getpid()}"
+        # A cancelled handler that does not end holds the claim loop, and only a restart
+        # helps: the alive file is then left to go stale.
+        self._handler_stuck = False
 
     async def run(self) -> None:
         self._health.start()
@@ -123,7 +128,8 @@ class Worker:
 
     async def _alive_loop(self) -> None:
         while True:
-            self._health.touch_alive()
+            if not self._handler_stuck:
+                self._health.touch_alive()
             await asyncio.sleep(ALIVE_INTERVAL_S)
 
     async def _reap_loop(self) -> None:
@@ -222,15 +228,28 @@ class Worker:
             lease_lost = lease.done()
         finally:
             # The heartbeat stops before the job ends (see ai_service.queue).
-            await _cancel(work, lease, stop)
+            still_running = await _cancel(work, lease, stop)
 
+        if work in still_running:
+            logger.error(
+                "job %s: the handler still runs %.0fs after its cancellation",
+                job.id,
+                CANCEL_TIMEOUT_S,
+            )
         if lease_lost:
             # Raises if the heartbeat task failed on a bug rather than lost the lease.
             lease.result()
-            logger.warning("job %s: lease lost, stopped without writing anything", job.id)
+            logger.warning("job %s: lease lost, its result is dropped", job.id)
+            if work in still_running:
+                await self._wait_for_stuck_handler(work)
             return
 
         fallback = JobErrorCode.WORKER_SHUTDOWN if interrupted else JobErrorCode.INTERNAL_ERROR
+        if work in still_running:
+            # Only on shutdown. Give the job back without waiting: the handler ends with the
+            # process, at the latest when the grace period is over.
+            await self._record_error(job, TimeoutError(), fallback)
+            return
         try:
             activate = work.result()
         except (KeyboardInterrupt, SystemExit):
@@ -241,6 +260,16 @@ class Worker:
             await self._record_error(job, exc, fallback)
         else:
             await self._complete(job, activate)
+
+    async def _wait_for_stuck_handler(self, work: asyncio.Task[Activate]) -> None:
+        """Claim nothing while the old handler runs, and let the liveness probe fail."""
+        stop = asyncio.create_task(self._stop.wait())
+        self._handler_stuck = True
+        try:
+            await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+        self._handler_stuck = not work.done()
 
     async def _process(self, handler: JobHandler, job: Job) -> Activate:
         async with self._connect() as conn:
@@ -328,15 +357,19 @@ class Worker:
             logger.info("job %s: %s", job.id, status)
 
 
-async def _cancel(*tasks: asyncio.Task[Any]) -> None:
-    """Cancel the tasks and wait until they have ended."""
+async def _cancel(*tasks: asyncio.Task[Any]) -> set[asyncio.Task[Any]]:
+    """Cancel the tasks and wait for them; return those still running after the time limit."""
     for task in tasks:
+        task.add_done_callback(_mark_exception_seen)
         task.cancel()
-    await asyncio.wait(tasks)
-    for task in tasks:
-        # Marks the exception as seen. asyncio would otherwise log it with its message.
-        if not task.cancelled():
-            task.exception()
+    _, still_running = await asyncio.wait(tasks, timeout=CANCEL_TIMEOUT_S)
+    return still_running
+
+
+def _mark_exception_seen(task: asyncio.Task[Any]) -> None:
+    """asyncio would otherwise log the exception of a task that nobody awaits."""
+    if not task.cancelled():
+        task.exception()
 
 
 def _is_being_cancelled() -> bool:

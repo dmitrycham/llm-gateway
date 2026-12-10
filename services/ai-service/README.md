@@ -133,7 +133,7 @@ completes the job, after `complete`, so a handler cannot get the lock order wron
 | `process` and `activate` succeed | `completed` |
 | `RetryableJobError`, or any unexpected exception | `retry_wait`, or `dead` at `max_attempts` |
 | `FinalJobError` | `failed` |
-| The lease is lost | `process` is cancelled; nothing is written |
+| The lease is lost | `process` is cancelled; the job and the version are left alone, but what `process` has already committed stays |
 | SIGTERM, and the job does not finish in time | `process` is cancelled; `retry_wait` or `dead` with `worker_shutdown` |
 | The database is down when the job ends | left to the reaper, once the lease expires |
 
@@ -144,7 +144,10 @@ gets only the exception types and code positions (`describe_exception`).
 **Health.** The worker has no HTTP listener. `python -m ai_service.worker.health live`
 passes while the event loop runs, and `... ready` while the last reaper pass reached the
 database. A database outage makes the worker not ready but does not restart it: it
-reconnects with a backoff of 1 to 30 seconds.
+reconnects with a backoff of 1 to 30 seconds. `live` also fails when a handler keeps
+running for more than 10 seconds after its cancellation for a lost lease, because the
+worker claims nothing until that handler ends. Kubernetes then restarts the pod; Compose
+only marks the container unhealthy.
 
 `AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S` is part of the grace period in `compose.yaml`
 (`stop_grace_period`) and in the chart (`aiWorker.shutdownTimeoutSeconds`). Raise them

@@ -40,12 +40,14 @@ class JobHandler(Protocol):
         Raise ``RetryableJobError`` or ``FinalJobError`` for expected errors. Any other
         exception counts as retryable.
 
-        The worker cancels ``process`` when the lease is lost and on shutdown, and waits
-        for it to end: let ``CancelledError`` through. Never block the event loop: that stops
-        the heartbeat, and the job loses its lease. Run CPU-heavy work in short steps in a
-        thread (``asyncio.to_thread``), or in a subprocess that is killed on cancellation. A
-        thread cannot be cancelled: it runs on next to the following job and keeps the
-        process from exiting.
+        The worker cancels ``process`` when the lease is lost and on shutdown, and gives it
+        10 seconds to end: let ``CancelledError`` through. A handler that goes on after a
+        lost lease stops the worker from claiming, until the liveness probe restarts it.
+
+        Never block the event loop: that stops the heartbeat, and the job loses its lease.
+        Run CPU-heavy work in short steps in a thread (``asyncio.to_thread``), or in a
+        subprocess that is killed on cancellation. A thread cannot be cancelled: it runs on
+        next to the following job and keeps the process from exiting.
         """
         ...
 
