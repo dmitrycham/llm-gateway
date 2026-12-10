@@ -388,12 +388,19 @@ def _db_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {' '.join(str(exc).split()) or 'no details'}"
 
 
+_CALLBACK_ERROR: Final = "Exception in callback"
+
+
 def _log_loop_error(_: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
     # The default handler prints the traceback, with the exception's message.
     exc = context.get("exception")
+    message = str(context.get("message", "error"))
+    # In debug mode asyncio adds the callback's arguments, which can hold document text.
+    if message.startswith(_CALLBACK_ERROR):
+        message = _CALLBACK_ERROR
     logger.error(
         "event loop: %s: %s",
-        context.get("message", "error"),
+        message,
         "no exception" if exc is None else describe_exception(exc),
     )
 
