@@ -85,6 +85,7 @@ make smoke                    # scripts/smoke-test.sh
 | `postgres`   | `127.0.0.1:5432`                    | PostgreSQL 18 + pgvector                 |
 | `gateway`    | `http://127.0.0.1:8080`             | OpenAI-compatible API; needs an API key  |
 | `ai-service` | not published                       | Internal API (`internal-ai.yaml`)        |
+| `ai-worker`  | not published                       | Indexing worker; no HTTP listener        |
 | `redis`      | not published                       | Rate limits and cache                    |
 | `api-docs`   | `http://127.0.0.1:8091`             | Swagger UI, `docs` profile only          |
 
@@ -281,8 +282,8 @@ CloudNativePG (ADR-014), and the app chart. The runbook
 
 - `deploy/k8s/postgres`: the image catalog (PostgreSQL 18 + pgvector) and the `Cluster`,
   applied with `kubectl`, outside the chart, so `helm uninstall` never touches the data.
-- `deploy/k8s/llm-gateway`: gateway, go-api, ai-service, and a migrations Job that runs
-  before every install and upgrade (image `deploy/migrations/Dockerfile`).
+- `deploy/k8s/llm-gateway`: gateway, go-api, ai-service, ai-worker, and a migrations Job that
+  runs before every install and upgrade (image `deploy/migrations/Dockerfile`).
 - `deploy/k8s/secrets`: the database role Secrets, encrypted with SOPS for the age key in
   `.sops.yaml` (ADR-018). `scripts/k8s-db-secrets.sh` creates and rotates them,
   `make k8s-secrets` decrypts and applies them, and `make check-sops` (CI) fails on any

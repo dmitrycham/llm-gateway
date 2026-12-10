@@ -17,6 +17,9 @@
 #    AI_SERVICE_TEST_REQUIRE_DB=1 makes a missing variable fail the tests instead of
 #    skipping them, so a renamed variable cannot turn this step into a green no-op.
 #
+# A running ai-worker is stopped first and started again at the end: its reaper would take the
+# expired jobs the queue tests set up, and its queries would fail while the tables are gone.
+#
 # The address, database name and password come from the running stack, not from .env:
 # Compose parses .env with its own rules (not shell), and shell variables override it.
 set -euo pipefail
@@ -43,7 +46,6 @@ migrator_password="$(docker compose exec -T postgres printenv MIGRATOR_PASSWORD)
 # container, which created the role with it.
 ai_service_password="$(docker compose exec -T postgres printenv AI_SERVICE_PASSWORD)" ||
   fail "postgres: could not read AI_SERVICE_PASSWORD"
-# The worker does not exist yet either: the same source for its role's password.
 ai_worker_password="$(docker compose exec -T postgres printenv AI_WORKER_PASSWORD)" ||
   fail "postgres: could not read AI_WORKER_PASSWORD"
 
@@ -59,6 +61,13 @@ migrate_schema() {
     -database "postgres://migrator@postgres:5432?sslmode=disable&search_path=public&x-migrations-table=schema_migrations_$schema" \
     "$@"
 }
+
+if [[ -n "$(docker compose ps --status running --quiet ai-worker)" ]]; then
+  echo "==> stopping ai-worker for the tests"
+  # Set before the stop, so an interrupted stop is undone too. The exit code stays the tests'.
+  trap 'docker compose start ai-worker || echo "could not start ai-worker again" >&2' EXIT
+  docker compose stop ai-worker
+fi
 
 for schema in gateway ai; do
   echo "==> $schema migrations: down -all"

@@ -22,6 +22,7 @@ database:
   secrets:
     migrator: llm-gateway-db-migrator
     gatewayService: llm-gateway-db-gateway-service
+    aiWorker: llm-gateway-db-ai-worker
 
 # OTLP/HTTP endpoint for traces; empty means no export (observability moves into the cluster
 # in a later task).
@@ -73,6 +74,18 @@ goApi:
 
 aiService:
   replicas: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+# The indexing worker, from the ai-service image. One job at a time per replica.
+aiWorker:
+  replicas: 1
+  # AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S: how long a running job may go on after SIGTERM.
+  shutdownTimeoutSeconds: 20
   resources:
     requests:
       cpu: 100m

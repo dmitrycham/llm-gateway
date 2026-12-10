@@ -1,0 +1,80 @@
+{{- $name := include "llm-gateway.fullname" . -}}
+{{- $component := dict "ctx" $ "component" "ai-worker" -}}
+# The indexing worker (ADR-002): the ai-service image with another command. No Service: nothing
+# connects to it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-ai-worker
+  labels:
+    {{- include "llm-gateway.labels" $component | nindent 4 }}
+spec:
+  replicas: {{ .Values.aiWorker.replicas }}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      {{- include "llm-gateway.selectorLabels" $component | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Two workers side by side are safe: a claim skips jobs another worker holds. The old one
+      # stays until the new one has reached the database.
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        {{- include "llm-gateway.labels" $component | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      # The worker finishes or gives back its job on SIGTERM: see _helpers.tpl.
+      terminationGracePeriodSeconds: {{ include "llm-gateway.aiWorkerGracePeriodSeconds" . }}
+      securityContext:
+        {{- include "llm-gateway.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: ai-worker
+          image: {{ include "llm-gateway.image" (dict "ctx" $ "name" "ai-service") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [python, -m, ai_service.worker]
+          envFrom:
+            - configMapRef:
+                name: {{ $name }}-ai-worker
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.secrets.aiWorker }}
+                  key: password
+          # No HTTP listener: the probes read the worker's health files
+          # (ai_service/worker/health.py). Ready: the last reaper pass reached the database, so
+          # `helm upgrade --wait` fails on a wrong password.
+          readinessProbe:
+            exec:
+              command: [python, -m, ai_service.worker.health, ready]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 2
+          # Live: the event loop runs. A database outage does not restart the pod.
+          livenessProbe:
+            exec:
+              command: [python, -m, ai_service.worker.health, live]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.aiWorker.resources | nindent 12 }}
+          securityContext:
+            {{- include "llm-gateway.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            # The root filesystem is read-only; the health files live here.
+            - name: tmp
+              mountPath: /tmp
+            - {{ include "llm-gateway.dbCaVolumeMount" . | nindent 14 | trim }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - {{ include "llm-gateway.dbCaVolume" . | nindent 10 | trim }}

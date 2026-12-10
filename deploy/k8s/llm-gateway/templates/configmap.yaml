@@ -58,3 +58,14 @@ data:
   # AI_SERVICE_REDIS_HOST stays unset: Redis is optional and not deployed yet.
   OTEL_SERVICE_NAME: ai-service
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.otel.endpoint | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-ai-worker
+  labels:
+    {{- include "llm-gateway.labels" (dict "ctx" $ "component" "ai-worker") | nindent 4 }}
+data:
+  # No password in the URL: libpq reads PGPASSWORD.
+  AI_SERVICE_DATABASE_URL: {{ printf "postgres://ai_worker@%s:%v/%s?%s&connect_timeout=3" $db.host $db.port $db.name (include "llm-gateway.dbTlsParams" .) | quote }}
+  AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S: {{ int .Values.aiWorker.shutdownTimeoutSeconds | quote }}

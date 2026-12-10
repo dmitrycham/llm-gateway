@@ -62,6 +62,20 @@ go-api shutdown budget: the preStop sleep (5s, see go-api.yaml), the drain and t
 {{- add 5 $s $s 5 -}}
 {{- end -}}
 
+{{/*
+Worker shutdown budget: a claim in flight (10s), the running job (shutdownTimeoutSeconds), its
+cancellation (10s) and the write of its end (10s; DB_TIMEOUT_S in ai_service/worker/runner.py),
+plus 5s margin: 55s with the default, as stop_grace_period in compose.yaml. The budget is for
+a database that answers; if its queries hang, the pod may be killed and the reaper takes the job.
+*/}}
+{{- define "llm-gateway.aiWorkerGracePeriodSeconds" -}}
+{{- $s := int .Values.aiWorker.shutdownTimeoutSeconds -}}
+{{- if lt $s 0 -}}
+{{- fail "aiWorker.shutdownTimeoutSeconds must be 0 or more" -}}
+{{- end -}}
+{{- add 10 $s 10 10 5 -}}
+{{- end -}}
+
 {{/* Database TLS. CNPG signs its server certificate with its own CA (Secret <cluster>-ca),
 and the default certificate names <cluster>-rw, so verify-full checks both the chain and the
 host. Without a CA, sslmode=require encrypts but accepts any server, which could then ask for

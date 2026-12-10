@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TIMEOUT_S="${SMOKE_TIMEOUT_S:-180}"
-SERVICES=(postgres redis gateway ai-service go-api)
+SERVICES=(postgres redis gateway ai-service ai-worker go-api)
 deadline=$((SECONDS + TIMEOUT_S))
 
 fail() {

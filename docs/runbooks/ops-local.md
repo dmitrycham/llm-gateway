@@ -538,6 +538,13 @@ Logs:
 kubectl -n llm-gateway logs deploy/llm-gateway-gateway --since=10m
 ```
 
+```sh
+kubectl -n llm-gateway logs deploy/llm-gateway-ai-worker --since=10m
+```
+
+The indexing worker has no HTTP endpoint. Its pod is ready while its reaper reaches the
+database; a database outage makes it not ready but does not restart it.
+
 The migrations Job is deleted when it succeeds; after a failure it stays for its log:
 
 ```sh
@@ -586,8 +593,11 @@ the role at once (`cnpg.io/reload` label; for managed roles and the `initdb` own
 Open connections stay up, but new ones fail until the pods that use the role restart and read
 the new password. For the gateway that means `503 dependency_unavailable` (retryable) on every
 request whose key lookup needs a new connection: LGW-51 saw 3 of 59 in the 5 seconds between
-`make k8s-secrets` and the restart. So restart right after applying. In k3s only `gateway_service` (the gateway) and `migrator` (the migrations
-Job, which reads it at the next `helm upgrade`) are in use so far.
+`make k8s-secrets` and the restart. So restart right after applying. In k3s three roles are in
+use so far: `gateway_service` (the gateway), `ai_worker` (the indexing worker) and `migrator`
+(the migrations Job, which reads it at the next `helm upgrade`). For `ai_worker`, restart
+`deployment/llm-gateway-ai-worker` instead: until then the worker cannot open connections and
+turns not ready.
 
 ```sh
 scripts/k8s-db-secrets.sh rotate gateway_service
