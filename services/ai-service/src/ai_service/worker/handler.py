@@ -28,7 +28,10 @@ class JobHandler(Protocol):
 
         ``conn`` is an autocommit connection of this job alone. Use
         ``workspace_transaction(conn, job.workspace_id)`` for the search tables, and keep
-        transactions short. Writes must be idempotent: a job may run again.
+        transactions short. Writes must be idempotent: a job may run again, and for a short
+        time even next to its new attempt, because a worker notices a lost lease only at its
+        next heartbeat. Writes through ``conn`` are not fenced by the lease, so leave every
+        change that must happen once, such as the version's state, to ``activate``.
 
         The returned ``activate`` runs in the transaction that completes the job, after
         the job row is locked, on another connection. Keep it to a few quick statements:
@@ -38,9 +41,11 @@ class JobHandler(Protocol):
         exception counts as retryable.
 
         The worker cancels ``process`` when the lease is lost and on shutdown, and waits
-        for it to end: let ``CancelledError`` through. Run CPU-heavy work in a thread
-        (``asyncio.to_thread``): blocking the event loop stops the heartbeat, and the job
-        loses its lease.
+        for it to end: let ``CancelledError`` through. Never block the event loop: that stops
+        the heartbeat, and the job loses its lease. Run CPU-heavy work in short steps in a
+        thread (``asyncio.to_thread``), or in a subprocess that is killed on cancellation. A
+        thread cannot be cancelled: it runs on next to the following job and keeps the
+        process from exiting.
         """
         ...
 

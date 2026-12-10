@@ -3,7 +3,9 @@
 from datetime import timedelta
 from typing import Annotated, Self
 
-from pydantic import Field, model_validator
+from psycopg import ProgrammingError
+from psycopg.conninfo import conninfo_to_dict
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ai_service.queue import QueueConfig
@@ -34,6 +36,17 @@ class WorkerSettings(BaseSettings):
     # How long a running job may go on after SIGTERM. The grace periods in compose.yaml
     # and the Helm chart (_helpers.tpl) are built on it.
     worker_shutdown_timeout_s: float = Field(default=20.0, ge=0, le=DAY_S, allow_inf_nan=False)
+
+    @field_validator("database_url")
+    @classmethod
+    def _database_url_parses(cls, value: str) -> str:
+        # Here and not at the first connect: libpq quotes the broken part of the URL in its
+        # message, and the loops would log it on every try.
+        try:
+            conninfo_to_dict(value)
+        except ProgrammingError:
+            raise ValueError("not a valid PostgreSQL connection URL") from None
+        return value
 
     @property
     def queue_config(self) -> QueueConfig:

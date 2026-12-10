@@ -168,7 +168,8 @@ services:
       PGPASSWORD: ${AI_WORKER_PASSWORD:?set it in .env}
     # Above the worker's shutdown: a claim in flight (10s), the running job
     # (AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S, 20s), its cancellation (10s) and the write of
-    # its end (10s): 50s. A worker without a job stops at once.
+    # its end (10s): 50s. A worker without a job stops at once. The budget is for a database
+    # that answers; if its queries hang, the worker may be killed and the reaper takes the job.
     stop_grace_period: 55s
     healthcheck:
       # ready: the last reaper pass reached the database (ai_service/worker/health.py).

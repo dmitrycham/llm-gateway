@@ -26,8 +26,9 @@ def main() -> int:
         # No handler until the indexing pipeline exists: the worker then only runs the
         # reaper. Claiming without a handler would fail real jobs.
         asyncio.run(serve(settings, handler=None))
-    except Exception as exc:
+    except BaseException as exc:
         # Not a traceback: it would print exception messages (ai_service.worker.handler).
+        # BaseException: a task group may raise a BaseExceptionGroup.
         logger.critical("worker crashed: %s", describe_exception(exc))
         return 1
     return 0

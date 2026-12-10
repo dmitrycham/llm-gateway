@@ -39,8 +39,9 @@ from ai_service.worker.settings import WorkerSettings
 logger = logging.getLogger(__name__)
 
 # Time limit of one database step (connect, claim, heartbeat, the end of a job), so a dead
-# TCP connection cannot hang a loop. Part of the shutdown budget: see compose.yaml and the
-# Helm chart (_helpers.tpl).
+# TCP connection cannot hang a loop. When it cuts off a running query, psycopg may take
+# another 10s to cancel it. Part of the shutdown budget: see compose.yaml and the Helm chart
+# (_helpers.tpl).
 DB_TIMEOUT_S: Final = 10.0
 # A reaper pass may wait 2s for each dead job whose version row is locked.
 REAP_TIMEOUT_S: Final = 60.0
@@ -101,7 +102,14 @@ class Worker:
                 self._worker_id,
                 "" if claims else "; no job handler, so it only runs the reaper",
             )
-            await self._stop.wait()
+            stopped = group.create_task(self._stop.wait())
+            if claims is not None:
+                await asyncio.wait({claims, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                if not self._stop.is_set():
+                    # The group ignores a task that ends as cancelled. Without this, the
+                    # worker would stay live and ready but never claim again.
+                    raise RuntimeError("the claim loop ended before the shutdown")
+            await stopped
             logger.info("worker %s is stopping", self._worker_id)
             # A cancelled reaper pass rolls back; another worker or the next start repeats it.
             reaper.cancel()
@@ -225,7 +233,11 @@ class Worker:
         fallback = JobErrorCode.WORKER_SHUTDOWN if interrupted else JobErrorCode.INTERNAL_ERROR
         try:
             activate = work.result()
-        except (Exception, asyncio.CancelledError) as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            # CancelledError (ours or the handler's own), and errors outside Exception, such
+            # as the panic of a Rust extension.
             await self._record_error(job, exc, fallback)
         else:
             await self._complete(job, activate)
@@ -274,7 +286,12 @@ class Worker:
                 await activate(conn)
         except _LeaseLostError:
             logger.warning("job %s: lease lost, result rolled back", job.id)
-        except Exception as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError) and _is_being_cancelled():
+                raise
+            # Like the handler, activate may raise anything, its own CancelledError included.
             # If the commit did reach the database before the connection broke, the job is
             # no longer processing, and this changes nothing.
             await self._record_error(job, exc, JobErrorCode.INTERNAL_ERROR)
@@ -320,6 +337,12 @@ async def _cancel(*tasks: asyncio.Task[Any]) -> None:
         # Marks the exception as seen. asyncio would otherwise log it with its message.
         if not task.cancelled():
             task.exception()
+
+
+def _is_being_cancelled() -> bool:
+    """Whether a CancelledError was meant for this task, not raised by code it awaited."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 def _db_error(exc: BaseException) -> str:
