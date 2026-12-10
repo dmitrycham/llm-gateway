@@ -28,7 +28,7 @@ const (
 	embeddingsPath = "/v1/embeddings"
 	dialTimeout    = 5 * time.Second
 	maxBody        = 4 << 20  // a plain chat response; answers are a few KB
-	maxEmbedBody   = 16 << 20 // an embedding batch; 64 vectors of 1536 dims is ~1-2 MB
+	maxEmbedBody   = 32 << 20 // an embedding batch; covers up to 64 vectors of 16000 dims
 	maxErrorBody   = 64 << 10 // an error response; only the message is kept
 	maxErrorText   = 200
 )
@@ -154,13 +154,19 @@ func (a *Adapter) Embed(ctx context.Context, req provider.EmbeddingRequest) (pro
 		} else if len(item.Embedding) != dims {
 			return provider.EmbeddingResult{}, malformed(fmt.Errorf("vector %d has %d dimensions, want %d", item.Index, len(item.Embedding), dims))
 		}
-		for _, v := range item.Embedding {
+		vec := make([]float64, len(item.Embedding))
+		for j, ptr := range item.Embedding {
+			if ptr == nil {
+				return provider.EmbeddingResult{}, malformed(fmt.Errorf("vector %d[%d] is null", item.Index, j))
+			}
+			v := *ptr
 			if math.IsNaN(v) || math.IsInf(v, 0) {
 				return provider.EmbeddingResult{}, malformed(fmt.Errorf("vector %d contains non-finite value", item.Index))
 			}
+			vec[j] = v
 		}
 		seen[item.Index] = true
-		vectors[item.Index] = item.Embedding
+		vectors[item.Index] = vec
 	}
 
 	res := provider.EmbeddingResult{

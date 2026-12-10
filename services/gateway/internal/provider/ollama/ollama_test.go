@@ -558,6 +558,21 @@ func TestEmbedInfersDimensionsWhenUnset(t *testing.T) {
 	}
 }
 
+func TestEmbedZeroCoordinateValid(t *testing.T) {
+	a := fakeEmbed(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":[{"index":0,"embedding":[0,0.2]}]}`)
+	})
+	res, err := a.Embed(t.Context(), provider.EmbeddingRequest{
+		Model: embedModel, Texts: []string{"one"}, Dimensions: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Vectors) != 1 || !slices.Equal(res.Vectors[0], []float64{0, 0.2}) {
+		t.Errorf("vectors = %v, want [[0 0.2]]", res.Vectors)
+	}
+}
+
 func TestEmbedBadResponses(t *testing.T) {
 	cases := map[string]struct {
 		dims int
@@ -573,6 +588,7 @@ func TestEmbedBadResponses(t *testing.T) {
 		"inconsistent dims":  {dims: 0, body: `{"data":[{"index":0,"embedding":[1,2,3]},{"index":1,"embedding":[4,5]}]}`},
 		"empty vector":       {dims: 3, body: `{"data":[{"index":0,"embedding":[]},{"index":1,"embedding":[4,5,6]}]}`},
 		"empty vector unset": {dims: 0, body: `{"data":[{"index":0,"embedding":[]},{"index":1,"embedding":[4,5,6]}]}`},
+		"null coordinate":    {dims: 3, body: `{"data":[{"index":0,"embedding":[null,0.2,0.3]},{"index":1,"embedding":[0.4,0.5,0.6]}]}`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -633,23 +649,47 @@ func TestEmbedTransportAndTimeoutErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("deadline exceeded", func(t *testing.T) {
-		gone := make(chan struct{}, 1)
+	t.Run("cancelled in flight", func(t *testing.T) {
+		entered := make(chan struct{})
+		gone := make(chan struct{})
 		a := fakeEmbed(t, func(_ http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
+			close(entered)
 			<-r.Context().Done()
-			gone <- struct{}{}
+			close(gone)
 		})
-		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		_, err := a.Embed(ctx, embedReq("hello"))
-		if e := asErr(t, err); e.Class != provider.ClassTimeout || !e.Retryable {
-			t.Errorf("error = %+v, want retryable timeout", e)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := a.Embed(ctx, embedReq("hello"))
+			errCh <- err
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the provider never received the embedding request")
+		}
+		cancel()
+		if e := asErr(t, <-errCh); e.Class != provider.ClassCancelled || e.Retryable {
+			t.Errorf("error = %+v, want non-retryable cancelled", e)
 		}
 		select {
 		case <-gone:
 		case <-time.After(5 * time.Second):
 			t.Fatal("the provider never saw the embedding request cancelled")
+		}
+	})
+
+	t.Run("deadline exceeded", func(t *testing.T) {
+		a := fakeEmbed(t, func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		})
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		_, err := a.Embed(ctx, embedReq("hello"))
+		if e := asErr(t, err); e.Class != provider.ClassTimeout || !e.Retryable {
+			t.Errorf("error = %+v, want retryable timeout", e)
 		}
 	})
 }

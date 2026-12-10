@@ -65,8 +65,9 @@ type wireEmbedRequest struct {
 }
 
 type wireEmbedItem struct {
-	Index     int       `json:"index"`
-	Embedding []float64 `json:"embedding"`
+	Index int `json:"index"`
+	// Pointer elements keep JSON null distinguishable from numeric 0 during validation.
+	Embedding []*float64 `json:"embedding"`
 }
 
 type wireEmbedUsage struct {

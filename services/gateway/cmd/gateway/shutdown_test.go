@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -14,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
 )
 
 // drainEnv is the pair of servers run builds, each on an in-memory listener. The internal
@@ -897,5 +900,180 @@ func TestShutdownDrainsInFlightInternalEmbeddingsWhenPublicIdle(t *testing.T) {
 		}
 	case <-time.After(waitLimit):
 		t.Fatal("internal Serve did not return")
+	}
+}
+
+// LGW-54: once pause returns and public draining begins, new authenticated
+// /internal/v1/embeddings calls get 503 provider_unavailable (retryable: true,
+// x-should-retry: true, X-Request-ID) while /metrics and /internal/health/live keep
+// returning 200.
+func TestShutdownRejectsNewInternalEmbeddingsWhilePublicDrains(t *testing.T) {
+	const serviceToken = "drain-reject-token"
+	publicStarted := make(chan struct{})
+	releasePublic := make(chan struct{})
+	var releaseOnce sync.Once
+	letPublicGo := func() { releaseOnce.Do(func() { close(releasePublic) }) }
+
+	m := metrics.New()
+	var shuttingDown, draining, embCalled atomic.Bool
+	embHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		embCalled.Store(true)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	internalLn, publicLn := newPipeListener(), newPipeListener()
+	internalSrv := newServer(internalHandlerWithDrain(
+		func(context.Context) bool { return true }, embHandler, serviceToken, m,
+		shuttingDown.Load, draining.Load,
+	), slog.New(slog.DiscardHandler))
+	publicMux := http.NewServeMux()
+	publicMux.HandleFunc(chatRoute, func(w http.ResponseWriter, _ *http.Request) {
+		close(publicStarted)
+		<-releasePublic
+		w.WriteHeader(http.StatusOK)
+	})
+	publicSrv := newServer(publicMux, slog.New(slog.DiscardHandler))
+
+	internalServed, publicServed := make(chan error, 1), make(chan error, 1)
+	go func() { internalServed <- internalSrv.Serve(internalLn) }()
+	go func() { publicServed <- publicSrv.Serve(publicLn) }()
+
+	internalTr := &http.Transport{DialContext: internalLn.dial}
+	publicTr := &http.Transport{DialContext: publicLn.dial}
+	internalClient := &http.Client{Transport: internalTr}
+	publicClient := &http.Client{Transport: publicTr}
+	t.Cleanup(func() {
+		letPublicGo()
+		internalTr.CloseIdleConnections()
+		publicTr.CloseIdleConnections()
+		_ = internalSrv.Close()
+		_ = publicSrv.Close()
+	})
+
+	// Hold one public request so public draining stays active while we probe internal.
+	publicStatus := make(chan int, 1)
+	go func() {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway/v1/chat/completions", http.NoBody)
+		if err != nil {
+			publicStatus <- -1
+			return
+		}
+		resp, err := publicClient.Do(req)
+		if err != nil {
+			publicStatus <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		publicStatus <- resp.StatusCode
+	}()
+	select {
+	case <-publicStarted:
+	case <-time.After(waitLimit):
+		t.Fatal("public request did not reach handler")
+	}
+
+	shuttingDown.Store(true)
+	shutdownErr := make(chan error, 1)
+	go func() {
+		shutdownErr <- shutdownServers(t.Context(),
+			gatewayServers{internal: internalSrv, public: publicSrv, draining: &draining},
+			func() {}, waitLimit)
+	}()
+
+	// public.Shutdown closes publicLn right after shutdownServers flips draining to true.
+	select {
+	case <-publicLn.done:
+	case <-time.After(waitLimit):
+		t.Fatal("public listener did not close after pause returned")
+	}
+
+	// New authenticated /internal/v1/embeddings gets 503 retryable provider_unavailable.
+	embReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway/internal/v1/embeddings",
+		strings.NewReader(`{"operation":"embed_query","texts":["hello"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	embReq.Header.Set("Authorization", "Bearer "+serviceToken)
+	embResp, err := internalClient.Do(embReq)
+	if err != nil {
+		t.Fatalf("POST /internal/v1/embeddings during drain: %v", err)
+	}
+	embBody, err := io.ReadAll(embResp.Body)
+	_ = embResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read embeddings error body: %v", err)
+	}
+	if embResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body %s", embResp.StatusCode, string(embBody))
+	}
+	if got := embResp.Header.Get(apierror.ShouldRetryHeader); got != "true" {
+		t.Errorf("%s = %q, want true", apierror.ShouldRetryHeader, got)
+	}
+	rid := embResp.Header.Get(requestid.Header)
+	if !requestid.Valid(rid) {
+		t.Errorf("X-Request-ID = %q, want a valid ID", rid)
+	}
+	var errEnv struct {
+		Error struct {
+			Code      string `json:"code"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(embBody, &errEnv); err != nil {
+		t.Fatalf("decode error body %q: %v", string(embBody), err)
+	}
+	if errEnv.Error.Code != apierror.CodeProviderUnavailable || !errEnv.Error.Retryable || errEnv.RequestID != rid {
+		t.Errorf("error body = %+v, want code=%q retryable=true request_id=%q",
+			errEnv, apierror.CodeProviderUnavailable, rid)
+	}
+	if embCalled.Load() {
+		t.Error("embeddings handler was called while draining")
+	}
+
+	// /metrics and /internal/health/live keep returning 200 during the public drain.
+	for _, path := range []string{"/metrics", "/internal/health/live"} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://gateway"+path, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := internalClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s during drain: %v", path, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s during drain = %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	letPublicGo()
+	select {
+	case code := <-publicStatus:
+		if code != http.StatusOK {
+			t.Errorf("public request status = %d, want 200", code)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("public request did not finish")
+	}
+	select {
+	case err := <-shutdownErr:
+		if err != nil {
+			t.Fatalf("shutdownServers() = %v, want nil", err)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("shutdownServers did not finish")
+	}
+	for name, ch := range map[string]chan error{"public": publicServed, "internal": internalServed} {
+		select {
+		case err := <-ch:
+			if !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("%s Serve = %v, want ErrServerClosed", name, err)
+			}
+		case <-time.After(waitLimit):
+			t.Fatalf("%s Serve did not return", name)
+		}
 	}
 }
