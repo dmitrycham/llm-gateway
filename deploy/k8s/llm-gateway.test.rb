@@ -153,6 +153,8 @@ end
    "goApi.shutdownTimeoutSeconds must be 1 or more"],
   ["empty database CA Secret", { "image.tag" => TAG, "database.caSecret" => "" },
    "database.caSecret is required"],
+  ["empty gateway service token Secret", { "image.tag" => TAG, "gateway.serviceTokenSecret" => "" },
+   "gateway.serviceTokenSecret is required"],
 ].each do |name, sets, message|
   test("render fails: #{name}") do
     _, err, status = helm_template(sets)
@@ -294,7 +296,13 @@ test("gateway: replicas, rollout, probes and database secret") do
             "livenessProbe")
   assert_eq(env_var(c, "PGPASSWORD")["valueFrom"],
             { "secretKeyRef" => { "name" => "llm-gateway-db-gateway-service", "key" => "password" } }, "PGPASSWORD")
+  assert_eq(env_var(c, "GATEWAY_SERVICE_TOKEN")["valueFrom"],
+            { "secretKeyRef" => { "name" => "llm-gateway-service-token", "key" => "token" } }, "GATEWAY_SERVICE_TOKEN")
   assert_eq(c.dig("envFrom", 0, "configMapRef", "name"), "llm-gateway-gateway", "envFrom ConfigMap")
+  cm = m.config("llm-gateway-gateway")
+  assert_eq(cm["GATEWAY_EMBEDDING_DIMENSIONS"], "768", "GATEWAY_EMBEDDING_DIMENSIONS")
+  assert_eq(cm["GATEWAY_EMBEDDING_MAX_BATCH_SIZE"], "64", "GATEWAY_EMBEDDING_MAX_BATCH_SIZE")
+  assert(!cm.key?("GATEWAY_EMBEDDING_MODEL"), "GATEWAY_EMBEDDING_MODEL set when value is empty")
 end
 
 DB_CASES.each do |name, sets, host, port, db, sslmode, _|

@@ -11,9 +11,12 @@ package mock
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -204,4 +207,74 @@ func sleep(ctx context.Context, d time.Duration) error {
 		return e
 	}
 	return nil
+}
+
+// Embed implements provider.EmbeddingProvider. It returns one deterministic unit vector
+// per input text, in input order, of length req.Dimensions. ModelError fails as an
+// unavailable provider before any work is done.
+func (a *Adapter) Embed(ctx context.Context, req provider.EmbeddingRequest) (provider.EmbeddingResult, error) {
+	start := time.Now()
+	if e := provider.FromContext(ctx, name); e != nil {
+		return provider.EmbeddingResult{}, e
+	}
+	if req.Model == ModelError {
+		return provider.EmbeddingResult{}, &provider.Error{
+			Class: provider.ClassProviderUnavailable, Retryable: true, Provider: name,
+			NotSent: true, Err: errors.New("simulated outage"),
+		}
+	}
+	if req.Dimensions < 1 {
+		return provider.EmbeddingResult{}, &provider.Error{
+			Class: provider.ClassProviderError, Provider: name,
+			Err: fmt.Errorf("invalid embedding dimensions %d", req.Dimensions),
+		}
+	}
+	if err := sleep(ctx, a.chunkDelay); err != nil {
+		return provider.EmbeddingResult{}, err
+	}
+
+	vectors := make([][]float64, len(req.Texts))
+	inputTokens := 0
+	for i, text := range req.Texts {
+		vectors[i] = deterministicVector(text, req.Dimensions)
+		inputTokens += len(strings.Fields(text))
+	}
+	return provider.EmbeddingResult{
+		Vectors:     vectors,
+		Provider:    name,
+		Model:       req.Model,
+		Dimensions:  req.Dimensions,
+		Usage:       provider.Usage{InputTokens: inputTokens},
+		UsageSource: provider.UsageEstimated,
+		Latency:     time.Since(start),
+	}, nil
+}
+
+// deterministicVector builds a unit-length vector of length dims from SHA-256 blocks of
+// text, so identical texts always produce the same vector and distinct texts diverge.
+func deterministicVector(text string, dims int) []float64 {
+	vec := make([]float64, dims)
+	var sumSq float64
+	var counter [4]byte
+	for i := 0; i < dims; {
+		binary.BigEndian.PutUint32(counter[:], uint32(i/8)) //nolint:gosec // i >= 0
+		h := sha256.New()
+		h.Write(counter[:])
+		h.Write([]byte(text))
+		sum := h.Sum(nil)
+		for off := 0; off < len(sum) && i < dims; off += 4 {
+			u := binary.BigEndian.Uint32(sum[off : off+4])
+			// Map [0, 2^32-1] to [-1, 1].
+			v := (float64(u)/math.MaxUint32)*2 - 1
+			vec[i] = v
+			sumSq += v * v
+			i++
+		}
+	}
+	if norm := math.Sqrt(sumSq); norm > 0 {
+		for i := range vec {
+			vec[i] /= norm
+		}
+	}
+	return vec
 }

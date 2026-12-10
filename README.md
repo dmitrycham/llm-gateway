@@ -132,6 +132,23 @@ make smoke                    # scripts/smoke-test.sh
   least 80, and more if you raise either setting. The Helm chart computes it from the same
   values (`deploy/k8s/llm-gateway/templates/_helpers.tpl`). `Idempotency-Key` is
   rejected with `400 unsupported_parameter` until idempotent replay is built (ADR-009).
+- Internal listener (`:8081`, private network only — never published in Compose or the
+  Ingress; the public `:8080` answers `404` for `/internal/*`):
+  - `/internal/health/live`, `/internal/health/ready`, and `/metrics` require no token.
+  - `/internal/v1/*` requires `Authorization: Bearer <GATEWAY_SERVICE_TOKEN>` (constant-time
+    check; missing or wrong token → `401 unauthenticated`).
+  - `POST /internal/v1/embeddings` serves `embed_query` and `embed_document` for `ai-service`
+    and the indexing worker (ADR-003). Required headers: `X-Workspace-ID`, `X-Request-ID`,
+    `X-Request-Deadline-Ms` (`0` returns `504 timeout` immediately without a provider call).
+    No fallback to another embedding model (`503 provider_unavailable` on outage).
+  - Gateway env vars for the internal listener and embeddings:
+    - `GATEWAY_SERVICE_TOKEN`: static bearer token for `/internal/v1/*` (required in Compose;
+      in k3s, mounted from Secret `llm-gateway-service-token`, key `token`).
+    - `GATEWAY_EMBEDDING_MODEL`: provider model name (default `nomic-embed-text` for `ollama`,
+      `embed` for `mock`).
+    - `GATEWAY_EMBEDDING_DIMENSIONS`: expected vector dimension (default `768`, range `1..16000`).
+    - `GATEWAY_EMBEDDING_MAX_BATCH_SIZE`: maximum texts per request (default `64`; above it
+      returns `422 validation_failed`).
 - Personal data (ADR-016): for catalog entries with `"locality": "cloud"`, the
   application's `pii_mode` applies to message text. `redact` replaces email addresses,
   phone numbers, card numbers and IBANs with placeholders such as `[EMAIL_1]` before the

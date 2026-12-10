@@ -16,15 +16,19 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Config{
-		InternalAddr:   DefaultInternalAddr,
-		PublicAddr:     DefaultPublicAddr,
-		DatabaseURL:    DefaultDatabaseURL,
-		PostgresAddr:   DefaultPostgresAddr,
-		LLMProvider:    "ollama",
-		OllamaBaseURL:  DefaultOllamaBaseURL,
-		MockChunkDelay: DefaultMockChunkDelay,
-		MaxDeadline:    DefaultMaxDeadline,
-		ShutdownDelay:  DefaultShutdownDelay,
+		InternalAddr:          DefaultInternalAddr,
+		PublicAddr:            DefaultPublicAddr,
+		DatabaseURL:           DefaultDatabaseURL,
+		PostgresAddr:          DefaultPostgresAddr,
+		LLMProvider:           "ollama",
+		OllamaBaseURL:         DefaultOllamaBaseURL,
+		MockChunkDelay:        DefaultMockChunkDelay,
+		MaxDeadline:           DefaultMaxDeadline,
+		ShutdownDelay:         DefaultShutdownDelay,
+		ServiceToken:          "",
+		EmbeddingModel:        DefaultOllamaEmbeddingModel,
+		EmbeddingDimensions:   DefaultEmbeddingDimensions,
+		EmbeddingMaxBatchSize: DefaultEmbeddingMaxBatchSize,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -33,31 +37,39 @@ func TestDefaults(t *testing.T) {
 
 func TestOverrides(t *testing.T) {
 	cfg, err := Load(env(map[string]string{
-		"GATEWAY_INTERNAL_ADDR":    ":9999",
-		"GATEWAY_PUBLIC_ADDR":      ":7777",
-		"GATEWAY_DATABASE_URL":     "postgres://gateway_service@db:5433/test?sslmode=disable",
-		"GATEWAY_POSTGRES_ADDR":    "db:5433",
-		"LLM_PROVIDER":             "MOCK",
-		"GATEWAY_MODEL_CATALOG":    "/etc/gateway/models.json",
-		"GATEWAY_OLLAMA_BASE_URL":  "http://127.0.0.1:11434",
-		"GATEWAY_MOCK_CHUNK_DELAY": "0",
-		"GATEWAY_MAX_DEADLINE":     "30s",
-		"GATEWAY_SHUTDOWN_DELAY":   "2s",
+		"GATEWAY_INTERNAL_ADDR":            ":9999",
+		"GATEWAY_PUBLIC_ADDR":              ":7777",
+		"GATEWAY_DATABASE_URL":             "postgres://gateway_service@db:5433/test?sslmode=disable",
+		"GATEWAY_POSTGRES_ADDR":            "db:5433",
+		"LLM_PROVIDER":                     "MOCK",
+		"GATEWAY_MODEL_CATALOG":            "/etc/gateway/models.json",
+		"GATEWAY_OLLAMA_BASE_URL":          "http://127.0.0.1:11434",
+		"GATEWAY_MOCK_CHUNK_DELAY":         "0",
+		"GATEWAY_MAX_DEADLINE":             "30s",
+		"GATEWAY_SHUTDOWN_DELAY":           "2s",
+		"GATEWAY_SERVICE_TOKEN":            "test-svc-token",
+		"GATEWAY_EMBEDDING_MODEL":          "custom-embed",
+		"GATEWAY_EMBEDDING_DIMENSIONS":     "1536",
+		"GATEWAY_EMBEDDING_MAX_BATCH_SIZE": "32",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := Config{
-		InternalAddr:   ":9999",
-		PublicAddr:     ":7777",
-		DatabaseURL:    "postgres://gateway_service@db:5433/test?sslmode=disable",
-		PostgresAddr:   "db:5433",
-		LLMProvider:    "mock",
-		ModelCatalog:   "/etc/gateway/models.json",
-		OllamaBaseURL:  "http://127.0.0.1:11434",
-		MockChunkDelay: 0,
-		MaxDeadline:    30 * time.Second,
-		ShutdownDelay:  2 * time.Second,
+		InternalAddr:          ":9999",
+		PublicAddr:            ":7777",
+		DatabaseURL:           "postgres://gateway_service@db:5433/test?sslmode=disable",
+		PostgresAddr:          "db:5433",
+		LLMProvider:           "mock",
+		ModelCatalog:          "/etc/gateway/models.json",
+		OllamaBaseURL:         "http://127.0.0.1:11434",
+		MockChunkDelay:        0,
+		MaxDeadline:           30 * time.Second,
+		ShutdownDelay:         2 * time.Second,
+		ServiceToken:          "test-svc-token",
+		EmbeddingModel:        "custom-embed",
+		EmbeddingDimensions:   1536,
+		EmbeddingMaxBatchSize: 32,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -66,11 +78,13 @@ func TestOverrides(t *testing.T) {
 
 func TestInvalidValues(t *testing.T) {
 	_, err := Load(env(map[string]string{
-		"LLM_PROVIDER":             "openai",
-		"GATEWAY_OLLAMA_BASE_URL":  "host.docker.internal:11434",
-		"GATEWAY_MOCK_CHUNK_DELAY": "-1s",
-		"GATEWAY_DATABASE_URL":     "postgres://u:secretpw@h:bad-port/db",
-		"GATEWAY_SHUTDOWN_DELAY":   "-1s",
+		"LLM_PROVIDER":                     "openai",
+		"GATEWAY_OLLAMA_BASE_URL":          "host.docker.internal:11434",
+		"GATEWAY_MOCK_CHUNK_DELAY":         "-1s",
+		"GATEWAY_DATABASE_URL":             "postgres://u:secretpw@h:bad-port/db",
+		"GATEWAY_SHUTDOWN_DELAY":           "-1s",
+		"GATEWAY_EMBEDDING_DIMENSIONS":     "0",
+		"GATEWAY_EMBEDDING_MAX_BATCH_SIZE": "0",
 	}))
 	if err == nil {
 		t.Fatal("Load accepted invalid values")
@@ -78,7 +92,7 @@ func TestInvalidValues(t *testing.T) {
 	// Every bad variable is reported at once.
 	for _, name := range []string{
 		"LLM_PROVIDER", "GATEWAY_OLLAMA_BASE_URL", "GATEWAY_MOCK_CHUNK_DELAY", "GATEWAY_DATABASE_URL",
-		"GATEWAY_SHUTDOWN_DELAY",
+		"GATEWAY_SHUTDOWN_DELAY", "GATEWAY_EMBEDDING_DIMENSIONS", "GATEWAY_EMBEDDING_MAX_BATCH_SIZE",
 	} {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error lacks %s: %v", name, err)
@@ -222,4 +236,111 @@ func TestShutdownDelay(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEmbeddingDefaultsByProvider(t *testing.T) {
+	cases := map[string]struct {
+		provider  string
+		wantModel string
+	}{
+		"default (ollama)": {"", DefaultOllamaEmbeddingModel},
+		"explicit ollama":  {"ollama", DefaultOllamaEmbeddingModel},
+		"mock":             {"mock", DefaultMockEmbeddingModel},
+		"mock upper case":  {"MOCK", DefaultMockEmbeddingModel},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Load(env(map[string]string{"LLM_PROVIDER": tc.provider}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.EmbeddingModel != tc.wantModel {
+				t.Errorf("EmbeddingModel = %q, want %q", cfg.EmbeddingModel, tc.wantModel)
+			}
+			if cfg.EmbeddingDimensions != 768 {
+				t.Errorf("EmbeddingDimensions = %d, want 768", cfg.EmbeddingDimensions)
+			}
+			if cfg.EmbeddingMaxBatchSize != 64 {
+				t.Errorf("EmbeddingMaxBatchSize = %d, want 64", cfg.EmbeddingMaxBatchSize)
+			}
+			if cfg.ServiceToken != "" {
+				t.Errorf("ServiceToken = %q, want empty", cfg.ServiceToken)
+			}
+		})
+	}
+}
+
+func TestEmbeddingConfigValidation(t *testing.T) {
+	t.Run("valid dimensions", func(t *testing.T) {
+		for _, tc := range []struct {
+			val  string
+			want int
+		}{
+			{"1", 1},
+			{"768", 768},
+			{"1536", 1536},
+			{"16000", MaxEmbeddingDimensions},
+		} {
+			cfg, err := Load(env(map[string]string{"GATEWAY_EMBEDDING_DIMENSIONS": tc.val}))
+			if err != nil || cfg.EmbeddingDimensions != tc.want {
+				t.Errorf("GATEWAY_EMBEDDING_DIMENSIONS=%q: Load() = %d, %v; want %d", tc.val, cfg.EmbeddingDimensions, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("invalid dimensions", func(t *testing.T) {
+		for name, val := range map[string]string{
+			"zero":      "0",
+			"negative":  "-1",
+			"above max": "16001",
+			"non-int":   "abc",
+			"float":     "768.5",
+			"overflow":  "99999999999999999999999",
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, err := Load(env(map[string]string{"GATEWAY_EMBEDDING_DIMENSIONS": val}))
+				if err == nil {
+					t.Fatalf("GATEWAY_EMBEDDING_DIMENSIONS=%q accepted", val)
+				}
+				if !strings.Contains(err.Error(), "GATEWAY_EMBEDDING_DIMENSIONS") {
+					t.Errorf("error lacks variable name: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("valid max batch size", func(t *testing.T) {
+		for _, tc := range []struct {
+			val  string
+			want int
+		}{
+			{"1", 1},
+			{"64", 64},
+			{"512", 512},
+		} {
+			cfg, err := Load(env(map[string]string{"GATEWAY_EMBEDDING_MAX_BATCH_SIZE": tc.val}))
+			if err != nil || cfg.EmbeddingMaxBatchSize != tc.want {
+				t.Errorf("GATEWAY_EMBEDDING_MAX_BATCH_SIZE=%q: Load() = %d, %v; want %d", tc.val, cfg.EmbeddingMaxBatchSize, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("invalid max batch size", func(t *testing.T) {
+		for name, val := range map[string]string{
+			"zero":     "0",
+			"negative": "-1",
+			"non-int":  "many",
+			"float":    "64.5",
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, err := Load(env(map[string]string{"GATEWAY_EMBEDDING_MAX_BATCH_SIZE": val}))
+				if err == nil {
+					t.Fatalf("GATEWAY_EMBEDDING_MAX_BATCH_SIZE=%q accepted", val)
+				}
+				if !strings.Contains(err.Error(), "GATEWAY_EMBEDDING_MAX_BATCH_SIZE") {
+					t.Errorf("error lacks variable name: %v", err)
+				}
+			})
+		}
+	})
 }

@@ -58,3 +58,22 @@ type wireChunk struct {
 	Usage *wireUsage      `json:"usage"`
 	Error json.RawMessage `json:"error"`
 }
+
+type wireEmbedRequest struct {
+	Model string   `json:"model"`
+	Input []string `json:"input"`
+}
+
+type wireEmbedItem struct {
+	Index     int       `json:"index"`
+	Embedding []float64 `json:"embedding"`
+}
+
+type wireEmbedUsage struct {
+	PromptTokens int `json:"prompt_tokens"`
+}
+
+type wireEmbedResponse struct {
+	Data  []wireEmbedItem `json:"data"`
+	Usage *wireEmbedUsage `json:"usage"`
+}

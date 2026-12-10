@@ -788,3 +788,114 @@ func TestCloseWhenShuttingDownKeptAliveConnection(t *testing.T) {
 	}
 	c.checkClosedByServer(t)
 }
+
+// LGW-54: when the public listener is idle, shutdownServers gives the remaining drain
+// budget to the internal listener so an in-flight /internal/v1/embeddings call finishes
+// cleanly.
+func TestShutdownDrainsInFlightInternalEmbeddingsWhenPublicIdle(t *testing.T) {
+	const serviceToken = "drain-test-token"
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	letGo := func() { releaseOnce.Do(func() { close(release) }) }
+
+	m := metrics.New()
+	var shuttingDown atomic.Bool
+	embHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	internalLn, publicLn := newPipeListener(), newPipeListener()
+	internalSrv := newServer(internalHandlerWithAPI(
+		func(context.Context) bool { return true }, embHandler, serviceToken, m, shuttingDown.Load,
+	), slog.New(slog.DiscardHandler))
+	publicSrv := newServer(http.NewServeMux(), slog.New(slog.DiscardHandler))
+
+	internalServed, publicServed := make(chan error, 1), make(chan error, 1)
+	go func() { internalServed <- internalSrv.Serve(internalLn) }()
+	go func() { publicServed <- publicSrv.Serve(publicLn) }()
+
+	tr := &http.Transport{DialContext: internalLn.dial}
+	client := &http.Client{Transport: tr}
+	t.Cleanup(func() {
+		letGo()
+		tr.CloseIdleConnections()
+		_ = internalSrv.Close()
+		_ = publicSrv.Close()
+	})
+
+	reqStatus := make(chan int, 1)
+	go func() {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway/internal/v1/embeddings",
+			strings.NewReader(`{"operation":"embed_query","texts":["hello"]}`))
+		if err != nil {
+			reqStatus <- -1
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+serviceToken)
+		resp, err := client.Do(req)
+		if err != nil {
+			reqStatus <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		reqStatus <- resp.StatusCode
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(waitLimit):
+		t.Fatal("in-flight /internal/v1/embeddings request did not reach handler")
+	}
+
+	shuttingDown.Store(true)
+	shutdownErr := make(chan error, 1)
+	go func() {
+		shutdownErr <- shutdownServers(t.Context(),
+			gatewayServers{internal: internalSrv, public: publicSrv}, func() {}, 3*time.Second)
+	}()
+
+	// Public is idle and shuts down immediately; internal must wait for the in-flight request.
+	select {
+	case err := <-publicServed:
+		if !errors.Is(err, http.ErrServerClosed) {
+			t.Fatalf("public Serve = %v, want ErrServerClosed", err)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("idle public server did not shut down promptly")
+	}
+	select {
+	case err := <-shutdownErr:
+		t.Fatalf("shutdownServers returned early (%v) while /internal/v1/embeddings was in flight", err)
+	default:
+	}
+
+	letGo()
+	select {
+	case code := <-reqStatus:
+		if code != http.StatusOK {
+			t.Errorf("in-flight /internal/v1/embeddings status = %d, want 200", code)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("in-flight /internal/v1/embeddings did not finish")
+	}
+	select {
+	case err := <-shutdownErr:
+		if err != nil {
+			t.Fatalf("shutdownServers() = %v, want nil", err)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("shutdownServers did not finish after releasing internal request")
+	}
+	select {
+	case err := <-internalServed:
+		if !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("internal Serve = %v, want ErrServerClosed", err)
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("internal Serve did not return")
+	}
+}

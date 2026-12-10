@@ -81,9 +81,9 @@ services:
             up
         done
 
-  # Internal listener :8081 (probes; Compose network only) and the OpenAI-compatible
-  # public listener :8080, published on 127.0.0.1 and authenticated with API keys
-  # (`make dev-key` issues one).
+  # Internal listener :8081 (probes, /metrics, and service-token /internal/v1/*; Compose
+  # network only) and the OpenAI-compatible public listener :8080, published on 127.0.0.1
+  # and authenticated with API keys (`make dev-key` issues one).
   gateway:
     build: services/gateway
     depends_on:
@@ -98,9 +98,13 @@ services:
       # No password in the URL: pgx reads PGPASSWORD (as lib/pq does in migrate).
       GATEWAY_DATABASE_URL: postgres://gateway_service@postgres:5432/${POSTGRES_DB:-llm_gateway}?sslmode=disable&connect_timeout=3
       PGPASSWORD: ${GATEWAY_SERVICE_PASSWORD:?set it in .env}
+      GATEWAY_SERVICE_TOKEN: ${GATEWAY_SERVICE_TOKEN:?set it in .env}
       # ollama (default) or mock: picks the embedded model catalog. CI uses mock.
       LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
       GATEWAY_OLLAMA_BASE_URL: http://host.docker.internal:11434
+      GATEWAY_EMBEDDING_MODEL: ${GATEWAY_EMBEDDING_MODEL:-}
+      GATEWAY_EMBEDDING_DIMENSIONS: ${GATEWAY_EMBEDDING_DIMENSIONS:-}
+      GATEWAY_EMBEDDING_MAX_BATCH_SIZE: ${GATEWAY_EMBEDDING_MAX_BATCH_SIZE:-}
       # No pause between readiness failing and the public listener closing (default 5s):
       # nothing in Compose routes traffic by readiness.
       GATEWAY_SHUTDOWN_DELAY: 0s

@@ -35,6 +35,14 @@ gateway:
   llmProvider: mock
   ollamaBaseUrl: ""
   mockChunkDelay: 20ms
+  # Secret holding the static bearer token for /internal/v1/* (key: token), managed with SOPS
+  # in deploy/k8s/secrets/llm-gateway-service-token.sops.yaml.
+  serviceTokenSecret: llm-gateway-service-token
+  # Embedding defaults until per-workspace profiles exist (LGW-54). Empty model lets the
+  # gateway pick its per-provider default (embed for mock, nomic-embed-text for ollama).
+  embeddingModel: ""
+  embeddingDimensions: 768
+  embeddingMaxBatchSize: 64
   # Whole seconds, so the chart can add them up into the grace period
   # (llm-gateway.gatewayGracePeriodSeconds in _helpers.tpl).
   # Traefik's entry point readTimeout is 60s by default; a 59s stream passed through the

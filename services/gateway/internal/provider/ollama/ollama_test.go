@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -443,4 +444,212 @@ func TestCloseMidStream(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the provider never saw the request cancelled")
 	}
+}
+
+const embedModel = "nomic-embed-text"
+
+// fakeEmbed serves h as the Ollama embeddings endpoint; it fails the test on any other path.
+func fakeEmbed(t *testing.T, h http.HandlerFunc) *Adapter {
+	t.Helper()
+	l := newMemListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != embeddingsPath {
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			h(w, r)
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return New("http://ollama.test/", &http.Transport{DialContext: l.dial})
+}
+
+func embedReq(texts ...string) provider.EmbeddingRequest {
+	return provider.EmbeddingRequest{
+		Model:      embedModel,
+		Texts:      texts,
+		Dimensions: 3,
+		Operation:  "embed_document",
+	}
+}
+
+func TestEmbedRequestAndHappyPath(t *testing.T) {
+	var gotBody map[string]any
+	var gotContentType, gotAccept string
+	a := fakeEmbed(t, func(w http.ResponseWriter, r *http.Request) {
+		gotContentType = r.Header.Get("Content-Type")
+		gotAccept = r.Header.Get("Accept")
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		fmt.Fprint(w, `{"object":"list","model":"nomic-embed-text","data":[`+
+			`{"object":"embedding","index":0,"embedding":[0.1,0.2,0.3]},`+
+			`{"object":"embedding","index":1,"embedding":[0.4,0.5,0.6]}`+
+			`],"usage":{"prompt_tokens":14,"total_tokens":14}}`)
+	})
+
+	res, err := a.Embed(t.Context(), embedReq("hello", "world"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotContentType != "application/json" || gotAccept != "" {
+		t.Errorf("headers Content-Type=%q Accept=%q, want application/json and empty", gotContentType, gotAccept)
+	}
+	if gotBody["model"] != embedModel {
+		t.Errorf("request model = %v, want %q", gotBody["model"], embedModel)
+	}
+	if inputs, ok := gotBody["input"].([]any); !ok || len(inputs) != 2 || inputs[0] != "hello" || inputs[1] != "world" {
+		t.Errorf("request input = %#v, want [hello world]", gotBody["input"])
+	}
+	if res.Provider != "ollama" || res.Model != embedModel || res.Dimensions != 3 {
+		t.Errorf("result metadata = %+v", res)
+	}
+	if res.UsageSource != provider.UsageFromProvider || res.Usage.InputTokens != 14 || res.Usage.OutputTokens != 0 {
+		t.Errorf("usage = %+v (%s), want input=14 output=0 provider", res.Usage, res.UsageSource)
+	}
+	if len(res.Vectors) != 2 || !slices.Equal(res.Vectors[0], []float64{0.1, 0.2, 0.3}) || !slices.Equal(res.Vectors[1], []float64{0.4, 0.5, 0.6}) {
+		t.Errorf("vectors = %v", res.Vectors)
+	}
+}
+
+func TestEmbedReordersOutOfOrderIndices(t *testing.T) {
+	a := fakeEmbed(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":[`+
+			`{"index":2,"embedding":[7,8,9]},`+
+			`{"index":0,"embedding":[1,2,3]},`+
+			`{"index":1,"embedding":[4,5,6]}`+
+			`]}`)
+	})
+
+	res, err := a.Embed(t.Context(), embedReq("a", "b", "c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]float64{{1, 2, 3}, {4, 5, 6}, {7, 8, 9}}
+	if len(res.Vectors) != len(want) {
+		t.Fatalf("got %d vectors, want %d", len(res.Vectors), len(want))
+	}
+	for i := range want {
+		if !slices.Equal(res.Vectors[i], want[i]) {
+			t.Errorf("vector[%d] = %v, want %v", i, res.Vectors[i], want[i])
+		}
+	}
+	if res.UsageSource != provider.UsageUnknown || res.Usage != (provider.Usage{}) {
+		t.Errorf("usage = %+v (%s), want zero/unknown when omitted", res.Usage, res.UsageSource)
+	}
+}
+
+func TestEmbedInfersDimensionsWhenUnset(t *testing.T) {
+	a := fakeEmbed(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":[{"index":0,"embedding":[0.5,-0.5]}]}`)
+	})
+	res, err := a.Embed(t.Context(), provider.EmbeddingRequest{
+		Model: embedModel, Texts: []string{"one"}, Dimensions: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Dimensions != 2 {
+		t.Errorf("Dimensions = %d, want 2", res.Dimensions)
+	}
+}
+
+func TestEmbedBadResponses(t *testing.T) {
+	cases := map[string]struct {
+		dims int
+		body string
+	}{
+		"not json":           {dims: 3, body: `<html>`},
+		"too few vectors":    {dims: 3, body: `{"data":[{"index":0,"embedding":[1,2,3]}]}`},
+		"too many vectors":   {dims: 3, body: `{"data":[{"index":0,"embedding":[1,2,3]},{"index":1,"embedding":[4,5,6]},{"index":2,"embedding":[7,8,9]}]}`},
+		"duplicate index":    {dims: 3, body: `{"data":[{"index":0,"embedding":[1,2,3]},{"index":0,"embedding":[4,5,6]}]}`},
+		"negative index":     {dims: 3, body: `{"data":[{"index":-1,"embedding":[1,2,3]},{"index":1,"embedding":[4,5,6]}]}`},
+		"index out of range": {dims: 3, body: `{"data":[{"index":0,"embedding":[1,2,3]},{"index":2,"embedding":[4,5,6]}]}`},
+		"dimension mismatch": {dims: 3, body: `{"data":[{"index":0,"embedding":[1,2]},{"index":1,"embedding":[4,5,6]}]}`},
+		"inconsistent dims":  {dims: 0, body: `{"data":[{"index":0,"embedding":[1,2,3]},{"index":1,"embedding":[4,5]}]}`},
+		"empty vector":       {dims: 3, body: `{"data":[{"index":0,"embedding":[]},{"index":1,"embedding":[4,5,6]}]}`},
+		"empty vector unset": {dims: 0, body: `{"data":[{"index":0,"embedding":[]},{"index":1,"embedding":[4,5,6]}]}`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := fakeEmbed(t, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, tc.body) })
+			req := embedReq("a", "b")
+			req.Dimensions = tc.dims
+			_, err := a.Embed(t.Context(), req)
+			if e := asErr(t, err); e.Class != provider.ClassProviderError || e.Retryable {
+				t.Errorf("error = %+v, want non-retryable provider_error", e)
+			}
+		})
+	}
+}
+
+func TestEmbedStatusMapping(t *testing.T) {
+	cases := []struct {
+		status     int
+		body       string
+		header     string
+		class      provider.Class
+		retryable  bool
+		retryAfter time.Duration
+		text       string
+	}{
+		{404, `{"error":{"message":"model not found"}}`, "", provider.ClassProviderError, false, 0, `model "nomic-embed-text": model not found`},
+		{429, `{"error":"busy"}`, "3", provider.ClassRateLimited, true, 3 * time.Second, "busy"},
+		{500, `oops`, "", provider.ClassProviderError, true, 0, "Internal Server Error"},
+		{503, `{"error":"loading model"}`, "", provider.ClassProviderError, true, 0, "loading model"},
+	}
+	for _, c := range cases {
+		t.Run(fmt.Sprint(c.status), func(t *testing.T) {
+			a := fakeEmbed(t, func(w http.ResponseWriter, _ *http.Request) {
+				if c.header != "" {
+					w.Header().Set("Retry-After", c.header)
+				}
+				w.WriteHeader(c.status)
+				fmt.Fprint(w, c.body)
+			})
+			_, err := a.Embed(t.Context(), embedReq("hello"))
+			e := asErr(t, err)
+			if e.Class != c.class || e.Retryable != c.retryable || e.Status != c.status || !strings.Contains(e.Error(), c.text) {
+				t.Errorf("error = %+v (%q)", e, e.Error())
+			}
+			if e.RetryAfter != c.retryAfter {
+				t.Errorf("RetryAfter = %v, want %v", e.RetryAfter, c.retryAfter)
+			}
+		})
+	}
+}
+
+func TestEmbedTransportAndTimeoutErrors(t *testing.T) {
+	t.Run("connection refused", func(t *testing.T) {
+		l := newMemListener()
+		l.Close()
+		_, err := New("http://ollama.test", &http.Transport{DialContext: l.dial}).Embed(t.Context(), embedReq("hello"))
+		if e := asErr(t, err); e.Class != provider.ClassProviderUnavailable || !e.Retryable {
+			t.Errorf("error = %+v, want retryable provider_unavailable", e)
+		}
+	})
+
+	t.Run("deadline exceeded", func(t *testing.T) {
+		gone := make(chan struct{}, 1)
+		a := fakeEmbed(t, func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			gone <- struct{}{}
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		_, err := a.Embed(ctx, embedReq("hello"))
+		if e := asErr(t, err); e.Class != provider.ClassTimeout || !e.Retryable {
+			t.Errorf("error = %+v, want retryable timeout", e)
+		}
+		select {
+		case <-gone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the provider never saw the embedding request cancelled")
+		}
+	})
 }

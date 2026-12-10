@@ -357,6 +357,85 @@ func TestFromContextWithoutPrincipal(t *testing.T) {
 	}
 }
 
+func serveServiceToken(t *testing.T, expected string, authorization []string) (rec *httptest.ResponseRecorder, nextCalled bool) {
+	t.Helper()
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusNoContent)
+	})
+	h := requestid.Middleware(auth.ServiceTokenMiddleware(expected)(next))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/internal/v1/embeddings", http.NoBody)
+	for _, v := range authorization {
+		req.Header.Add("Authorization", v)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec, nextCalled
+}
+
+func TestServiceTokenMiddlewareRejectsInvalid(t *testing.T) {
+	const secret = "test-service-token-value-12345"
+	cases := map[string]struct {
+		expected string
+		headers  []string
+	}{
+		"missing header":              {expected: secret},
+		"empty header":                {expected: secret, headers: []string{""}},
+		"basic scheme":                {expected: secret, headers: []string{"Basic dXNlcjpwYXNz"}},
+		"basic scheme with token":     {expected: secret, headers: []string{"Basic " + secret}},
+		"token without scheme":        {expected: secret, headers: []string{secret}},
+		"bearer without space":        {expected: secret, headers: []string{"Bearer"}},
+		"bearer empty token":          {expected: secret, headers: []string{"Bearer "}},
+		"bearer whitespace only":      {expected: secret, headers: []string{"Bearer    "}},
+		"bearer tab separator":        {expected: secret, headers: []string{"Bearer\t" + secret}},
+		"wrong token":                 {expected: secret, headers: []string{"Bearer wrong-token"}},
+		"wrong token same length":     {expected: secret, headers: []string{"Bearer test-service-token-value-99999"}},
+		"token truncated by one":      {expected: secret, headers: []string{"Bearer " + secret[:len(secret)-1]}},
+		"token with trailing junk":    {expected: secret, headers: []string{"Bearer " + secret + " extra"}},
+		"multiple headers first bad":  {expected: secret, headers: []string{"Bearer wrong", "Bearer " + secret}},
+		"empty configured with token": {expected: "", headers: []string{"Bearer " + secret}},
+		"empty configured no header":  {expected: ""},
+		"empty configured empty":      {expected: "", headers: []string{"Bearer "}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec, nextCalled := serveServiceToken(t, tc.expected, tc.headers)
+			if nextCalled {
+				t.Error("next was called")
+			}
+			assertError(t, rec, http.StatusUnauthorized, apierror.TypeAuthentication, apierror.CodeUnauthenticated, false)
+			if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+				t.Errorf("WWW-Authenticate = %q, want Bearer", got)
+			}
+			if strings.Contains(rec.Body.String(), secret) {
+				t.Error("response body leaks the service token")
+			}
+		})
+	}
+}
+
+func TestServiceTokenMiddlewareAcceptsValid(t *testing.T) {
+	const secret = "test-service-token-value-12345"
+	cases := map[string]string{
+		"canonical":         "Bearer " + secret,
+		"lower case scheme": "bearer " + secret,
+		"mixed case scheme": "bEaReR " + secret,
+		"extra spaces":      "Bearer   " + secret + "  ",
+		"trailing tab":      "Bearer " + secret + "\t",
+	}
+	for name, header := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec, nextCalled := serveServiceToken(t, secret, []string{header})
+			if !nextCalled {
+				t.Fatalf("next was not called: status %d, body %s", rec.Code, rec.Body)
+			}
+			if rec.Code != http.StatusNoContent {
+				t.Errorf("status = %d, want next's 204", rec.Code)
+			}
+		})
+	}
+}
+
 func assertError(t *testing.T, rec *httptest.ResponseRecorder, status int, typ, code string, retryable bool) {
 	t.Helper()
 	if rec.Code != status {

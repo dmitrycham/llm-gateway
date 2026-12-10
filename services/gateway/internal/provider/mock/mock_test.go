@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -178,4 +180,121 @@ func TestDeadlineAndCancel(t *testing.T) {
 	if classOf(t, err) != provider.ClassCancelled || !errors.Is(err, provider.ErrStreamBroken) {
 		t.Errorf("Recv after cancel = %v, want a cancelled broken stream", err)
 	}
+}
+
+func TestEmbedDeterministicOrderAndUnitLength(t *testing.T) {
+	a := New(0)
+	texts := []string{"first document", "second document here", "first document"}
+	const dims = 10 // non-multiple of 8 exercises the SHA-256 block loop boundary
+	res, err := a.Embed(t.Context(), provider.EmbeddingRequest{
+		Model:      "embed",
+		Texts:      texts,
+		Dimensions: dims,
+		Operation:  "embed_document",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Provider != "mock" || res.Model != "embed" || res.Dimensions != dims {
+		t.Errorf("result metadata = %+v", res)
+	}
+	if res.UsageSource != provider.UsageEstimated || res.Usage.InputTokens != 7 || res.Usage.OutputTokens != 0 {
+		t.Errorf("usage = %+v (%s), want input=7 output=0 estimated", res.Usage, res.UsageSource)
+	}
+	if len(res.Vectors) != len(texts) {
+		t.Fatalf("got %d vectors, want %d", len(res.Vectors), len(texts))
+	}
+	for i, vec := range res.Vectors {
+		if len(vec) != dims {
+			t.Fatalf("vector %d length = %d, want %d", i, len(vec), dims)
+		}
+		var sumSq float64
+		for _, v := range vec {
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				t.Fatalf("vector %d has non-finite value %v", i, v)
+			}
+			sumSq += v * v
+		}
+		if norm := math.Sqrt(sumSq); math.Abs(norm-1) > 1e-9 {
+			t.Errorf("vector %d L2 norm = %v, want 1", i, norm)
+		}
+	}
+	if !slices.Equal(res.Vectors[0], res.Vectors[2]) {
+		t.Error("identical texts produced different vectors")
+	}
+	if slices.Equal(res.Vectors[0], res.Vectors[1]) {
+		t.Error("distinct texts produced identical vectors")
+	}
+
+	// Reversing input order reverses output vector order deterministically.
+	rev, err := a.Embed(t.Context(), provider.EmbeddingRequest{
+		Model:      "embed",
+		Texts:      []string{"second document here", "first document"},
+		Dimensions: dims,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rev.Vectors[0], res.Vectors[1]) || !slices.Equal(rev.Vectors[1], res.Vectors[0]) {
+		t.Error("reversing input order did not preserve text-to-vector mapping")
+	}
+
+	// Dimension 768 (default) also produces exact length and unit norm.
+	res768, err := a.Embed(t.Context(), provider.EmbeddingRequest{
+		Model:      "embed",
+		Texts:      []string{"query"},
+		Dimensions: 768,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res768.Vectors) != 1 || len(res768.Vectors[0]) != 768 {
+		t.Fatalf("768-dim result = %d vectors of len %d", len(res768.Vectors), len(res768.Vectors[0]))
+	}
+}
+
+func TestEmbedErrors(t *testing.T) {
+	t.Run("error model is retryable NotSent", func(t *testing.T) {
+		_, err := New(0).Embed(t.Context(), provider.EmbeddingRequest{
+			Model: ModelError, Texts: []string{"hello"}, Dimensions: 8,
+		})
+		var pe *provider.Error
+		if !errors.As(err, &pe) || pe.Class != provider.ClassProviderUnavailable || !pe.Retryable || !pe.NotSent {
+			t.Errorf("Embed(error) = %+v, want retryable provider_unavailable with NotSent", err)
+		}
+	})
+
+	for name, dims := range map[string]int{"zero": 0, "negative": -5} {
+		t.Run("invalid dimensions "+name, func(t *testing.T) {
+			_, err := New(0).Embed(t.Context(), provider.EmbeddingRequest{
+				Model: "embed", Texts: []string{"hello"}, Dimensions: dims,
+			})
+			var pe *provider.Error
+			if !errors.As(err, &pe) || pe.Class != provider.ClassProviderError || pe.Retryable {
+				t.Errorf("Embed(dims=%d) = %+v, want non-retryable provider_error", dims, err)
+			}
+		})
+	}
+
+	t.Run("cancelled context before call", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := New(0).Embed(ctx, provider.EmbeddingRequest{
+			Model: "embed", Texts: []string{"hello"}, Dimensions: 8,
+		})
+		if classOf(t, err) != provider.ClassCancelled {
+			t.Errorf("Embed(cancelled) = %v, want cancelled", err)
+		}
+	})
+
+	t.Run("deadline exceeded during delay", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		_, err := New(time.Hour).Embed(ctx, provider.EmbeddingRequest{
+			Model: "embed", Texts: []string{"hello"}, Dimensions: 8,
+		})
+		if classOf(t, err) != provider.ClassTimeout {
+			t.Errorf("Embed(timeout) = %v, want timeout", err)
+		}
+	})
 }
