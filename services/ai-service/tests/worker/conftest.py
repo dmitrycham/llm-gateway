@@ -13,7 +13,7 @@ from ai_service.worker.health import ENV_DIR, HealthFiles
 from ai_service.worker.runner import Worker
 from ai_service.worker.settings import WorkerSettings
 
-from .fakes import FakeDatabase
+from .fakes import FakeDatabase, StuckHandler
 from .virtual_time import VirtualTimeLoop
 
 # Virtual seconds: far more than any test needs, so reaching it means a hang.
@@ -50,6 +50,35 @@ def db(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeDatabase]:
     database.install(monkeypatch)
     yield database
     assert database.open_connections == [], "the worker left connections open"
+
+
+@pytest.fixture
+async def stuck_handler(db: FakeDatabase) -> AsyncIterator[StuckHandler]:
+    handler = StuckHandler(db)
+    yield handler
+    handler.release.set()
+    # Before db checks that every connection is closed.
+    if tasks := asyncio.all_tasks() - {asyncio.current_task()}:
+        _, pending = await asyncio.wait(tasks, timeout=LIMIT_S)
+        assert not pending
+
+
+@pytest.fixture
+def touches(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The virtual times at which the worker touched its alive file.
+
+    The file's own age is real time: on the virtual clock, is_live only tells that the file
+    exists.
+    """
+    times: list[float] = []
+    touch_alive = HealthFiles.touch_alive
+
+    def record_and_touch(files: HealthFiles) -> None:
+        times.append(asyncio.get_running_loop().time())
+        touch_alive(files)
+
+    monkeypatch.setattr(HealthFiles, "touch_alive", record_and_touch)
+    return times
 
 
 def make_settings(**overrides: float) -> WorkerSettings:

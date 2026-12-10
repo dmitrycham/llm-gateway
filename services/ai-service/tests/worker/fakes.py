@@ -285,6 +285,36 @@ class FakeHandler:
             raise
 
 
+class StuckHandler(FakeHandler):
+    """Ignores every cancellation of its first job until ``release``; later jobs succeed.
+
+    Released, the first job raises ``error``, or succeeds if there is none. Use it through
+    the ``stuck_handler`` fixture, which releases it: it would outlive its test.
+    """
+
+    def __init__(self, database: FakeDatabase) -> None:
+        super().__init__(self._ignore_cancellation)
+        self._database = database
+        self.error: BaseException | None = None
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.ended = asyncio.Event()
+
+    async def _ignore_cancellation(self, job: Job) -> Activate:
+        if job != self.jobs[0]:
+            return self._database.activate
+        self.started.set()
+        while not self.release.is_set():
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled_at.append(asyncio.get_running_loop().time())
+        self.ended.set()
+        if self.error is not None:
+            raise self.error
+        return self._database.activate
+
+
 def gaps(times: list[float]) -> list[float]:
     """The time between successive calls."""
     return [later - earlier for earlier, later in itertools.pairwise(times)]

@@ -1,6 +1,7 @@
 """The claim and reaper loops: recovery from database errors, backoff and readiness."""
 
 import asyncio
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -231,20 +232,23 @@ async def test_worker_stays_live_while_the_database_is_down(
     db: FakeDatabase,
     run_worker: RunWorker,
     health: HealthFiles,
-    monkeypatch: pytest.MonkeyPatch,
+    health_dir: Path,
+    touches: list[float],
 ) -> None:
-    db.connects.default = DB_DOWN
-    touched: list[float] = []
-
-    def record_touch(_: HealthFiles) -> None:
-        touched.append(asyncio.get_running_loop().time())
-
-    monkeypatch.setattr(HealthFiles, "touch_alive", record_touch)
+    ready_file = health_dir / "ready"
 
     async with run_worker(handler_for(db)):
+        await db.until("reap")
+        await asyncio.sleep(1)
+        assert ready_file.exists()
+        db.connects.default = DB_DOWN
+        db.claims.default = DB_DOWN
         await asyncio.sleep(600)
 
-    assert touched[-1] - touched[0] >= 600 - ALIVE_MAX_AGE_S
+        # The file itself: is_ready is also false without a live worker.
+        assert not ready_file.exists()
+        assert health.is_live()
+
+    assert touches[-1] - touches[0] >= 600 - ALIVE_MAX_AGE_S
     # Several missed touches fit into the age at which the probe gives up.
-    assert max(gaps(touched)) <= ALIVE_MAX_AGE_S / 3
-    assert not health.is_ready()
+    assert max(gaps(touches)) <= ALIVE_MAX_AGE_S / 3
