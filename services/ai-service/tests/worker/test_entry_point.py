@@ -4,6 +4,7 @@ The process as a whole runs in tests/test_worker_process.py.
 """
 
 import asyncio
+import functools
 import gc
 import logging
 import signal
@@ -79,23 +80,37 @@ async def test_forgotten_task_of_a_handler_is_logged_without_its_message(
     assert SECRET not in caplog.text
 
 
+def failing_callback(text: str) -> None:
+    raise ValueError(text)
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["normal", "asyncio-debug"])
+@pytest.mark.parametrize(
+    ("callback", "args"),
+    [(failing_callback, (SECRET,)), (functools.partial(failing_callback, SECRET), ())],
+    ids=["argument", "partial"],
+)
 async def test_failed_callback_is_logged_without_its_message_or_arguments(
-    db: FakeDatabase, caplog: pytest.LogCaptureFixture
+    db: FakeDatabase,
+    caplog: pytest.LogCaptureFixture,
+    callback: Callable[..., None],
+    args: tuple[str, ...],
+    debug: bool,
 ) -> None:
     caplog.set_level(logging.DEBUG)
 
-    def fails(text: str) -> None:
-        raise ValueError(text)
-
     async def process(_: Job) -> Activate:
-        asyncio.get_running_loop().call_soon(fails, SECRET)
+        loop = asyncio.get_running_loop()
+        # In debug mode asyncio puts the arguments into its message. The loop is this test's
+        # own, so nothing is restored.
+        loop.set_debug(debug)
+        loop.call_soon(callback, *args)
         await asyncio.sleep(1)
         return db.activate
 
     await serve_one_job(db, FakeHandler(process))
 
-    assert "event loop: Exception in callback" in caplog.text
-    assert "ValueError at" in caplog.text
+    assert "event loop: Exception in callback: ValueError at" in caplog.text
     assert SECRET not in caplog.text
 
 
