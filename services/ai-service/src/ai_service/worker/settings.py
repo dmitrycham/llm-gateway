@@ -43,9 +43,13 @@ class WorkerSettings(BaseSettings):
         # Here and not at the first connect: libpq quotes the broken part of the URL in its
         # message, and the loops would log it on every try.
         try:
-            conninfo_to_dict(value)
+            host = conninfo_to_dict(value).get("host")
         except ProgrammingError:
             raise ValueError("not a valid PostgreSQL connection URL") from None
+        # libpq ends the password at its first unescaped "@" and takes the rest for the host,
+        # which connection errors do quote.
+        if "@" in str(host):
+            raise ValueError("the host contains '@': percent-encode the user and the password")
         return value
 
     @property
