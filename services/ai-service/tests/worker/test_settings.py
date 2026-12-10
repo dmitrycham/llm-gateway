@@ -79,8 +79,22 @@ def test_rejects_an_empty_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
         f"host=db.test user=ai_worker password={PASSWORD} no_such_option=1",
         # It parses, with the host SECOND@db.invalid: connection errors would quote that.
         "postgres://ai_worker:FIRST@SECOND@db.invalid:5432/llm",
+        # These parse too: the host is SECOND or ai_worker, the rest is the port or the database.
+        "postgres://ai_worker:FIRST@SECOND/THIRD@db.invalid:5432/llm",
+        "postgres://ai_worker:FIRST@SECOND:THIRD@db.invalid:5432/llm",
+        "postgres://ai_worker:FIRST/SECOND@db.invalid:5432/llm",
+        "postgres://ai_worker:FIRST/@SECOND@db.invalid:5432/llm",
     ],
-    ids=["percent-encoding", "unknown-option", "unknown-keyword", "unescaped-at"],
+    ids=[
+        "percent-encoding",
+        "unknown-option",
+        "unknown-keyword",
+        "unescaped-at",
+        "unescaped-at-slash",
+        "unescaped-at-colon",
+        "unescaped-slash",
+        "unescaped-slash-at",
+    ],
 )
 def test_rejects_a_malformed_database_url_without_showing_it(
     monkeypatch: pytest.MonkeyPatch, url: str
@@ -91,7 +105,7 @@ def test_rejects_a_malformed_database_url_without_showing_it(
     # libpq quotes the part it cannot parse.
     parts = (PASSWORD, "%zz", "no_such_option", "ai_worker", "db.test", "5432")
     for text in (str(caught.value), repr(caught.value)):
-        for part in (*parts, "FIRST", "SECOND", "db.invalid"):
+        for part in (*parts, "FIRST", "SECOND", "THIRD", "db.invalid"):
             assert part not in text
 
 
@@ -103,9 +117,22 @@ def test_rejects_a_malformed_database_url_without_showing_it(
         # A password with its special characters encoded.
         "postgres://ai_worker:p%40ss%25@db.test/llm",
         "postgres://ai_worker:FIRST%40SECOND@db.invalid:5432/llm",
+        "postgres://ai_worker:FIRST%2FSECOND@db.invalid:5432/llm",
+        # libpq reads these two as part of the password without an escape.
+        "postgres://ai_worker:FIRST:SECOND@db.invalid:5432/llm",
+        "postgres://ai_worker:FIRST?SECOND@db.invalid:5432/llm",
         "host=db.test user=ai_worker dbname=llm",
     ],
-    ids=["chart", "compose", "encoded-password", "encoded-at", "keywords"],
+    ids=[
+        "chart",
+        "compose",
+        "encoded-password",
+        "encoded-at",
+        "encoded-slash",
+        "colon",
+        "question-mark",
+        "keywords",
+    ],
 )
 def test_accepts_a_valid_database_url(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
     assert load(monkeypatch, **{URL_VARIABLE: url}).database_url == url
