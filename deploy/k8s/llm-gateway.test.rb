@@ -151,6 +151,8 @@ end
    "gateway.maxDeadlineSeconds must be 1 or more"],
   ["zero go-api shutdown timeout", { "image.tag" => TAG, "goApi.shutdownTimeoutSeconds" => 0 },
    "goApi.shutdownTimeoutSeconds must be 1 or more"],
+  ["negative worker shutdown timeout", { "image.tag" => TAG, "aiWorker.shutdownTimeoutSeconds" => -1 },
+   "aiWorker.shutdownTimeoutSeconds must be 0 or more"],
   ["empty database CA Secret", { "image.tag" => TAG, "database.caSecret" => "" },
    "database.caSecret is required"],
   ["empty gateway service token Secret", { "image.tag" => TAG, "gateway.serviceTokenSecret" => "" },
@@ -233,8 +235,8 @@ test("every pod and container is hardened, with a memory limit and no CPU limit"
   m = render
   workloads = m.workloads
   assert_eq(workloads.map { |d, _| "#{d['kind']}/#{d.dig('metadata', 'name')}" }.sort,
-            %w[Deployment/llm-gateway-ai-service Deployment/llm-gateway-gateway Deployment/llm-gateway-go-api
-               Job/llm-gateway-migrations], "workloads")
+            %w[Deployment/llm-gateway-ai-service Deployment/llm-gateway-ai-worker Deployment/llm-gateway-gateway
+               Deployment/llm-gateway-go-api Job/llm-gateway-migrations], "workloads")
   workloads.each do |d, spec|
     where = "#{d['kind']}/#{d.dig('metadata', 'name')}"
     sc = spec["securityContext"] || {}
@@ -271,6 +273,7 @@ end
       %w[Deployment llm-gateway-gateway gateway] => "gateway",
       %w[Deployment llm-gateway-go-api go-api] => "go-api",
       %w[Deployment llm-gateway-ai-service ai-service] => "ai-service",
+      %w[Deployment llm-gateway-ai-worker ai-worker] => "ai-service",
       %w[Job llm-gateway-migrations migrate] => "migrations",
     }.each do |(kind, obj, cname), svc|
       c = container(pod_spec(m, kind, obj), cname)
@@ -327,7 +330,8 @@ end
 ].each do |name, sets, ca_secret|
   test("database CA volume: #{name}") do
     m = render(sets)
-    sql = { "Deployment/llm-gateway-gateway" => "gateway", "Job/llm-gateway-migrations" => "migrate" }
+    sql = { "Deployment/llm-gateway-gateway" => "gateway", "Deployment/llm-gateway-ai-worker" => "ai-worker",
+            "Job/llm-gateway-migrations" => "migrate" }
     seen = []
     m.workloads.each do |d, spec|
       where = "#{d['kind']}/#{d.dig('metadata', 'name')}"
@@ -392,12 +396,89 @@ test("go-api and ai-service sleep 5s in preStop") do
   end
 end
 
-test("ai-service mounts an emptyDir at /tmp") do
-  spec = pod_spec(render, "Deployment", "llm-gateway-ai-service")
-  mount = (container(spec, "ai-service")["volumeMounts"] || []).find { |v| v["mountPath"] == "/tmp" }
-  assert(mount, "no volumeMount at /tmp")
-  volume = (spec["volumes"] || []).find { |v| v["name"] == mount["name"] }
-  assert(volume&.key?("emptyDir"), "volume #{mount['name']} is not an emptyDir: #{volume.inspect}")
+%w[ai-service ai-worker].each do |cname|
+  test("#{cname} mounts an emptyDir at /tmp") do
+    spec = pod_spec(render, "Deployment", "llm-gateway-#{cname}")
+    mount = (container(spec, cname)["volumeMounts"] || []).find { |v| v["mountPath"] == "/tmp" }
+    assert(mount, "no volumeMount at /tmp")
+    volume = (spec["volumes"] || []).find { |v| v["name"] == mount["name"] }
+    assert(volume&.key?("emptyDir"), "volume #{mount['name']} is not an emptyDir: #{volume.inspect}")
+  end
+end
+
+# ai-worker: the ai-service image with another command. It has no HTTP listener, so its probes
+# run a command that reads the health files in /tmp.
+test("ai-worker: command, rollout, probes, database secret and no Service") do
+  m = render
+  dep = m.find("Deployment", "llm-gateway-ai-worker")
+  assert_eq(dep.dig("spec", "replicas"), 1, "replicas")
+  assert_eq(dep.dig("spec", "strategy", "rollingUpdate"), { "maxSurge" => 1, "maxUnavailable" => 0 },
+            "rollingUpdate")
+  labels = dep.dig("spec", "template", "metadata", "labels")
+  selector = dep.dig("spec", "selector", "matchLabels")
+  assert(selector.all? { |k, v| labels[k] == v }, "selector #{selector} does not match #{labels}")
+  c = container(dep.dig("spec", "template", "spec"), "ai-worker")
+  assert_eq(c["image"], "llm-gateway-ai-service:#{TAG}", "image")
+  assert_eq(c["command"], %w[python -m ai_service.worker], "command")
+  assert_eq(c.dig("envFrom", 0, "configMapRef", "name"), "llm-gateway-ai-worker", "envFrom ConfigMap")
+  assert_eq(env_var(c, "PGPASSWORD")["valueFrom"],
+            { "secretKeyRef" => { "name" => "llm-gateway-db-ai-worker", "key" => "password" } }, "PGPASSWORD")
+  { "readinessProbe" => "ready", "livenessProbe" => "live" }.each do |probe, check|
+    assert_eq(c.dig(probe, "exec", "command"), ["python", "-m", "ai_service.worker.health", check], probe)
+  end
+  assert((c["ports"] || []).empty?, "ai-worker has ports: #{c['ports'].inspect}")
+  # Neither by name nor by selector: no Service may send traffic to these pods.
+  m.all("Service").each do |svc|
+    sel = svc.dig("spec", "selector")
+    assert(!sel.all? { |k, v| labels[k] == v }, "Service #{svc.dig('metadata', 'name')} selects ai-worker")
+  end
+end
+
+DB_CASES.each do |name, sets, host, port, db, sslmode, _|
+  test("ai-worker database URL: #{name}") do
+    url = URI.parse(render(sets).config("llm-gateway-ai-worker")["AI_SERVICE_DATABASE_URL"])
+    assert_eq([url.scheme, url.user, url.host, url.port, url.path],
+              ["postgres", "ai_worker", host, port, "/#{db}"], "AI_SERVICE_DATABASE_URL")
+    assert(url.password.nil?, "URL carries a password")
+    query = URI.decode_www_form(url.query).to_h
+    assert_eq(query["sslmode"], sslmode, "URL sslmode")
+    assert_eq(query["sslrootcert"], CA_FILE, "URL sslrootcert")
+  end
+end
+
+# Added: the Secret's name follows its value.
+test("ai-worker: custom password Secret") do
+  c = container(pod_spec(render({ "database.secrets.aiWorker" => "my-worker" }), "Deployment", "llm-gateway-ai-worker"),
+                "ai-worker")
+  assert_eq(env_var(c, "PGPASSWORD").dig("valueFrom", "secretKeyRef", "name"), "my-worker", "PGPASSWORD secret")
+end
+
+# Grace period = claim in flight 10 + shutdownTimeoutSeconds + cancellation 10 + last write 10 + 5.
+[
+  ["defaults", {}, 55, "20"],
+  ["timeout 120", { "aiWorker.shutdownTimeoutSeconds" => 120 }, 155, "120"],
+  ["smallest allowed timeout", { "aiWorker.shutdownTimeoutSeconds" => 0 }, 35, "0"],
+].each do |name, sets, grace, timeout|
+  test("ai-worker grace period: #{name}") do
+    m = render(sets)
+    spec = pod_spec(m, "Deployment", "llm-gateway-ai-worker")
+    assert_eq(spec["terminationGracePeriodSeconds"], grace, "terminationGracePeriodSeconds")
+    assert_eq(m.config("llm-gateway-ai-worker")["AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S"], timeout,
+              "AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S")
+  end
+end
+
+# Both run the worker with its default shutdown timeout, so they need the same time to stop it.
+test("ai-worker grace period: the Compose service has the chart's default") do
+  # Only this service's lines: the YAML parser of Ruby 2.6 on macOS rejects another part of the file.
+  block = File.read(File.join(ROOT, "compose.yaml"))[/^  ai-worker:\n(?:(?:    .*)?\n)+/]
+  raise Failure, "compose.yaml: no service ai-worker" unless block
+
+  worker = YAML.safe_load(block)["ai-worker"]
+  grace = pod_spec(render, "Deployment", "llm-gateway-ai-worker")["terminationGracePeriodSeconds"]
+  assert_eq(worker["stop_grace_period"], "#{grace}s", "stop_grace_period")
+  assert(!(worker["environment"] || {}).key?("AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S"),
+         "compose.yaml sets its own shutdown timeout: compare the grace period with it")
 end
 
 # Added: a release name without the chart name gets the "<release>-llm-gateway" prefix.
@@ -440,8 +521,10 @@ end
 # Object names: Kubernetes allows 63 characters (a DNS label) for Services and Jobs, and the
 # chart appends up to 11 ("-ai-service", "-migrations") to the release-scoped base name.
 DEFAULT_NAMES = %w[
-  ConfigMap/llm-gateway-ai-service ConfigMap/llm-gateway-gateway ConfigMap/llm-gateway-go-api
-  Deployment/llm-gateway-ai-service Deployment/llm-gateway-gateway Deployment/llm-gateway-go-api
+  ConfigMap/llm-gateway-ai-service ConfigMap/llm-gateway-ai-worker ConfigMap/llm-gateway-gateway
+  ConfigMap/llm-gateway-go-api
+  Deployment/llm-gateway-ai-service Deployment/llm-gateway-ai-worker Deployment/llm-gateway-gateway
+  Deployment/llm-gateway-go-api
   Ingress/llm-gateway Job/llm-gateway-migrations PodDisruptionBudget/llm-gateway-gateway
   Service/llm-gateway-ai-service Service/llm-gateway-gateway Service/llm-gateway-go-api
 ].freeze
@@ -604,7 +687,7 @@ end
 
 test("checksum/config is stable for the same values") do
   a = checksums(render)
-  assert_eq(a.length, 3, "Deployments")
+  assert_eq(a.length, 4, "Deployments")
   assert(a.values.all? { |v| v.to_s.match?(/\A\h{64}\z/) }, "not sha256 checksums: #{a}")
   assert_eq(checksums(render), a, "checksums of a second render")
 end
@@ -612,6 +695,7 @@ end
 [
   ["gateway.llmProvider", { "gateway.llmProvider" => "ollama" }],
   ["goApi.logLevel", { "goApi.logLevel" => "debug" }],
+  ["aiWorker.shutdownTimeoutSeconds", { "aiWorker.shutdownTimeoutSeconds" => 30 }],
   ["database.host", { "database.host" => "pg.example" }],
 ].each do |name, sets|
   test("changing #{name} changes every Deployment's checksum/config") do
@@ -668,6 +752,8 @@ test("cluster: migrator owns the database and the chart points at this cluster")
   gw = cluster.dig("spec", "managed", "roles").find { |r| r["name"] == "gateway_service" }
   assert_eq(db.dig("secrets", "gatewayService"), gw.dig("passwordSecret", "name"),
             "values database.secrets.gatewayService")
+  worker = cluster.dig("spec", "managed", "roles").find { |r| r["name"] == "ai_worker" }
+  assert_eq(db.dig("secrets", "aiWorker"), worker.dig("passwordSecret", "name"), "values database.secrets.aiWorker")
 end
 
 test("cluster: bootstrap SQL closes the database to PUBLIC and opens it to db_connect only") do
