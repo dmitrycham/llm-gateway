@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test of the local Compose stack: migrations applied, every service healthy,
-# health endpoints answer. Run after `docker compose up --build -d`.
+# health endpoints answer, and (with LLM_PROVIDER=mock) the worker indexes a document through
+# the gateway. Run after `docker compose up --build -d`.
 #
 # Env: SMOKE_TIMEOUT_S (180). The go-api address comes from `docker compose port`,
 # so a GO_API_HOST_PORT override in .env is picked up.
@@ -30,6 +31,41 @@ expect() { # name, body, expected substring
   [[ "$2" == *"$3"* ]] || fail "$1: response lacks $3: $2"
   ok "$1"
 }
+
+# Runs the SQL on stdin as the superuser, whom RLS does not bind. Prints the rows alone, columns
+# separated by "|". The arguments go to psql.
+# Single quotes on purpose: $POSTGRES_* and $@ expand inside the container, not here.
+# shellcheck disable=SC2016
+psql_admin() {
+  docker compose exec -T postgres \
+    sh -c 'exec psql -v ON_ERROR_STOP=1 -qAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"' psql "$@"
+}
+
+headers=""
+# Set once the indexing step (5) has something to clean up.
+workspace_id=""
+document_path=""
+
+# Runs on every exit and keeps the exit code. The gateway's usage rows stay: audit events
+# reference them.
+cleanup() {
+  [[ -z "$headers" ]] || rm -f "$headers"
+  [[ -n "$workspace_id" ]] || return 0
+  docker compose exec -T ai-service rm -f "$document_path" ||
+    echo "could not delete $document_path in ai-service" >&2
+  psql_admin -v workspace="$workspace_id" <<'SQL' ||
+BEGIN;
+DELETE FROM ai.ingestion_jobs WHERE workspace_id = :'workspace';
+UPDATE ai.documents SET active_version_id = NULL WHERE workspace_id = :'workspace';
+DELETE FROM ai.chunk_embeddings WHERE workspace_id = :'workspace';
+DELETE FROM ai.chunks WHERE workspace_id = :'workspace';
+DELETE FROM ai.document_versions WHERE workspace_id = :'workspace';
+DELETE FROM ai.documents WHERE workspace_id = :'workspace';
+COMMIT;
+SQL
+    echo "could not delete the ai.* rows of workspace $workspace_id" >&2
+}
+trap cleanup EXIT
 
 # 1. migrate is a one-shot service: wait for it to exit, then check the exit code.
 while :; do
@@ -65,7 +101,6 @@ go_api_addr="$(docker compose port go-api 8090)" ||
   fail "go-api: could not resolve the published port"
 GO_API_URL="http://$go_api_addr"
 headers="$(mktemp)"
-trap 'rm -f "$headers"' EXIT
 body="$(curl -fsS --max-time 5 -D "$headers" "$GO_API_URL/health/live")" ||
   fail "go-api: GET $GO_API_URL/health/live failed"
 expect "go-api /health/live" "$body" '"status":"ok"'
@@ -120,5 +155,105 @@ SQL
 [[ "$schemas" == $'ai,app,gateway\n0' ]] ||
   fail "postgres: want schemas ai,app,gateway and 0 dirty migrations, got: $schemas"
 ok "postgres schemas ai, app, gateway; no dirty migrations"
+
+# 5. The worker indexes a document: file -> chunks -> embeddings from the gateway -> active
+#    version. Only with the mock provider: Ollama may not run or may not have the model.
+index_document() {
+  local ids document_id version_id job_id sha256 row state error_code active chunks embedded
+  local usage step_deadline
+
+  ids="$(docker compose exec -T ai-service python -c \
+    'import uuid; print(*(uuid.uuid4() for _ in range(4)))')" ||
+    fail "indexing: could not create ids"
+  # From here on, cleanup deletes the file and the rows.
+  read -r workspace_id document_id version_id job_id <<<"$ids"
+  document_path="/data/documents/smoke-$version_id.md"
+
+  # About 1200 estimated tokens, so more than one chunk of at most 500.
+  sha256="$(docker compose exec -T ai-service python -c '
+import hashlib, pathlib, sys
+lines = ["Paragraph %d of the smoke test document, long enough for several chunks." % n for n in range(66)]
+data = ("# Smoke test\n\n" + "\n\n".join(lines) + "\n").encode()
+pathlib.Path(sys.argv[1]).write_bytes(data)
+print(hashlib.sha256(data).hexdigest())
+' "$document_path")" || fail "indexing: could not write $document_path in ai-service"
+
+  psql_admin -v workspace="$workspace_id" -v document="$document_id" -v version="$version_id" \
+    -v job="$job_id" -v sha256="$sha256" -v path="${document_path##*/}" <<'SQL' ||
+BEGIN;
+INSERT INTO ai.documents (id, workspace_id, title, fts_config)
+VALUES (:'document', :'workspace', 'Smoke test', 'english');
+INSERT INTO ai.document_versions (id, document_id, workspace_id, version, content_hash, storage_path)
+VALUES (:'version', :'document', :'workspace', 1, decode(:'sha256', 'hex'), :'path');
+INSERT INTO ai.ingestion_jobs (id, workspace_id, document_id, version_id, max_attempts)
+VALUES (:'job', :'workspace', :'document', :'version', 5);
+COMMIT;
+SQL
+    fail "indexing: could not enqueue the document"
+
+  step_deadline=$((SECONDS + TIMEOUT_S))
+  while :; do
+    row="$(psql_admin -v job="$job_id" \
+      <<<"SELECT status, coalesce(error_code, '') FROM ai.ingestion_jobs WHERE id = :'job';")" ||
+      fail "indexing: could not read the job"
+    IFS='|' read -r state error_code <<<"$row"
+    case "$state" in
+    completed) break ;;
+    failed | dead)
+      fail "indexing: the job is $state with error_code $error_code (docker compose logs ai-worker)"
+      ;;
+    esac
+    ((SECONDS < step_deadline)) ||
+      fail "indexing: the job is '${state:-missing}' (error_code '$error_code') after ${TIMEOUT_S}s"
+    sleep 1
+  done
+
+  # embedded: the chunks with exactly one embedding, of 768 dimensions.
+  row="$(
+    psql_admin -v version="$version_id" <<'SQL'
+SELECT v.state, d.active_version_id IS NOT DISTINCT FROM v.id,
+       (SELECT count(*) FROM ai.chunks c WHERE c.version_id = v.id),
+       (SELECT count(*) FROM ai.chunks c
+        WHERE c.version_id = v.id
+          AND (SELECT array_agg(public.vector_dims(e.embedding))
+               FROM ai.chunk_embeddings e WHERE e.chunk_id = c.id) = ARRAY[768])
+FROM ai.document_versions v
+JOIN ai.documents d ON d.id = v.document_id
+WHERE v.id = :'version';
+SQL
+  )" || fail "indexing: could not read the version"
+  IFS='|' read -r state active chunks embedded <<<"$row"
+  [[ "$state" == indexed && "$active" == t ]] ||
+    fail "indexing: want an indexed and active version, got state '$state', active '$active'"
+  ((chunks >= 2)) || fail "indexing: want at least 2 chunks, got $chunks"
+  [[ "$embedded" == "$chunks" ]] ||
+    fail "indexing: $embedded of $chunks chunks have exactly one embedding of 768 dimensions"
+  ok "ai-worker indexed a document: $chunks chunks, each with an embedding"
+
+  # The gateway writes the usage row after its answer, so the job can be done before it.
+  step_deadline=$((SECONDS + 15))
+  while :; do
+    usage="$(
+      psql_admin -v workspace="$workspace_id" <<'SQL'
+SELECT count(*) FROM gateway.llm_usage_events
+WHERE workspace_id = :'workspace' AND operation = 'embed_document' AND outcome = 'success';
+SQL
+    )" || fail "indexing: could not read gateway.llm_usage_events"
+    ((usage == 0)) || break
+    ((SECONDS < step_deadline)) ||
+      fail "indexing: no embed_document row in gateway.llm_usage_events"
+    sleep 1
+  done
+  ok "gateway recorded the embed_document calls"
+}
+
+# Lower-cased, as the gateway does. With tr: macOS Bash 3.2 has no ${provider,,}.
+provider="$(docker compose exec -T gateway printenv LLM_PROVIDER | tr '[:upper:]' '[:lower:]')" ||
+  fail "gateway: could not read LLM_PROVIDER"
+if [[ "$provider" == mock ]]; then
+  index_document
+else
+  echo "skip  indexing: needs LLM_PROVIDER=mock, the gateway runs with '$provider'"
+fi
 
 echo "smoke test passed"

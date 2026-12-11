@@ -6,22 +6,40 @@ The process as a whole runs in tests/test_worker_process.py.
 import asyncio
 import functools
 import gc
+import hashlib
 import logging
 import signal
 from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import replace
+from pathlib import Path
+from typing import cast
 
+import httpx
 import pytest
+from opentelemetry.trace import TracerProvider
 
+from ai_service.gateway.http import new_http_client
 from ai_service.queue import Job
 from ai_service.worker import __main__ as entry_point
-from ai_service.worker.handler import Activate, JobHandler
+from ai_service.worker.handler import Activate, Conn, JobHandler
 from ai_service.worker.runner import serve
 from ai_service.worker.settings import WorkerSettings
+from indexing.fakes import PROFILE, STORAGE_PATH, FakeStore
 
 from .conftest import LIMIT_S, make_settings
-from .fakes import FakeDatabase, FakeHandler, make_job
+from .fakes import FakeConnection, FakeDatabase, FakeHandler, make_job
 
 SECRET = "secret-marker"  # noqa: S105
+DOCUMENT = b"# One short document"
+
+
+@pytest.fixture(autouse=True)
+def restored_httpx_log_level() -> Iterator[None]:
+    """main raises the level of the httpx logger for the whole process."""
+    httpx_logger = logging.getLogger("httpx")
+    before = httpx_logger.level
+    yield
+    httpx_logger.setLevel(before)
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +158,7 @@ def test_main_exits_1_on_a_crash_and_hides_the_message(
     monkeypatch.setenv("AI_SERVICE_DATABASE_URL", "postgres://ai_worker@db.test/llm")
 
     async def crash(_: WorkerSettings, handler: JobHandler | None) -> None:
-        # No pipeline yet: the process must not claim jobs it cannot process.
+        # No documents directory: the process must not claim jobs it cannot process.
         assert handler is None
         raise ExceptionGroup(SECRET, [ValueError(SECRET)])
 
@@ -148,4 +166,93 @@ def test_main_exits_1_on_a_crash_and_hides_the_message(
 
     assert entry_point.main() == 1
     assert "worker crashed: ExceptionGroup(ValueError" in caplog.text
+    assert SECRET not in caplog.text
+
+
+# --- main with the indexing pipeline ---------------------------------------------------
+
+
+@pytest.fixture
+def indexing_environ(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Every setting a worker with a job handler needs, and a document in its directory."""
+    (tmp_path / "ws").mkdir()
+    (tmp_path / STORAGE_PATH).write_bytes(DOCUMENT)
+    for name, value in {
+        "DATABASE_URL": "postgres://ai_worker@db.test/llm",
+        "DOCUMENTS_DIR": str(tmp_path),
+        "GATEWAY_HOST": "gateway.test",
+        "GATEWAY_SERVICE_TOKEN": SECRET,
+        "EMBEDDING_PROVIDER": "mock",
+    }.items():
+        monkeypatch.setenv(f"AI_SERVICE_{name}", value)
+
+
+@pytest.mark.usefixtures("indexing_environ")
+@pytest.mark.parametrize("empty", [False, True], ids=["missing", "empty"])
+@pytest.mark.parametrize("field", ["gateway_service_token", "embedding_provider"])
+def test_main_exits_2_without_a_setting_the_pipeline_needs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, field: str, empty: bool
+) -> None:
+    variable = f"AI_SERVICE_{field.upper()}"
+    if empty:
+        monkeypatch.setenv(variable, "")
+    else:
+        monkeypatch.delenv(variable)
+
+    assert entry_point.main() == 2
+    assert f"{field} is required" in caplog.text
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.usefixtures("indexing_environ")
+def test_main_serves_with_a_handler_that_reads_the_directory_and_calls_the_gateway(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    store = FakeStore()
+    store.version = replace(store.version, content_hash=hashlib.sha256(DOCUMENT).digest())
+    store.install(monkeypatch)
+    requests: list[httpx.Request] = []
+    clients: list[httpx.AsyncClient] = []
+
+    def gateway(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        answer = {
+            "vectors": [[0.0, 0.0, 0.0, 1.0]],
+            "provider": PROFILE.provider,
+            "model": PROFILE.model,
+            "dimensions": PROFILE.dimensions,
+            "usage": {"input_tokens": 1, "output_tokens": 0},
+            "usage_source": "estimated",
+            "request_id": request.headers["X-Request-ID"],
+        }
+        return httpx.Response(200, json=answer)
+
+    def client_of_the_fake_gateway(
+        timeout_s: float, tracer_provider: TracerProvider
+    ) -> httpx.AsyncClient:
+        client = new_http_client(timeout_s, tracer_provider, transport=httpx.MockTransport(gateway))
+        clients.append(client)
+        return client
+
+    async def process_one_job(_: WorkerSettings, handler: JobHandler | None) -> None:
+        assert handler is not None
+        await handler.process(cast(Conn, FakeConnection(FakeDatabase())), make_job())
+        assert not clients[0].is_closed
+
+    monkeypatch.setattr(entry_point, "new_http_client", client_of_the_fake_gateway)
+    monkeypatch.setattr(entry_point, "serve", process_one_job)
+
+    assert entry_point.main() == 0, caplog.text
+
+    assert store.providers == ["mock"]
+    assert [chunk.content for chunk in store.chunks] == [DOCUMENT.decode()]
+    assert list(store.vectors.values()) == [[0.0, 0.0, 0.0, 1.0]]
+    (sent,) = requests
+    assert str(sent.url) == "http://gateway.test:8081/internal/v1/embeddings"
+    assert sent.headers["Authorization"] == f"Bearer {SECRET}"
+    (client,) = clients
+    assert client.is_closed
+    # httpx logs a line per request at INFO: the handler has its own.
+    assert "HTTP Request" not in caplog.text
     assert SECRET not in caplog.text

@@ -453,6 +453,39 @@ test("ai-worker: custom password Secret") do
   assert_eq(env_var(c, "PGPASSWORD").dig("valueFrom", "secretKeyRef", "name"), "my-worker", "PGPASSWORD secret")
 end
 
+# The worker calls the gateway's internal listener with the gateway's own token, and its embedding
+# profile follows the gateway's provider.
+[
+  ["defaults", {}, "llm-gateway-service-token", "mock"],
+  ["custom token Secret and provider",
+   { "gateway.serviceTokenSecret" => "my-token", "gateway.llmProvider" => "ollama" }, "my-token", "ollama"],
+].each do |name, sets, secret, provider|
+  test("ai-worker gateway settings: #{name}") do
+    m = render(sets)
+    c = container(pod_spec(m, "Deployment", "llm-gateway-ai-worker"), "ai-worker")
+    token = env_var(c, "AI_SERVICE_GATEWAY_SERVICE_TOKEN")
+    assert_eq(token["valueFrom"], { "secretKeyRef" => { "name" => secret, "key" => "token" } },
+              "AI_SERVICE_GATEWAY_SERVICE_TOKEN")
+    gateway = container(pod_spec(m, "Deployment", "llm-gateway-gateway"), "gateway")
+    assert_eq(token["valueFrom"], env_var(gateway, "GATEWAY_SERVICE_TOKEN")["valueFrom"], "the gateway's token")
+    config = m.config("llm-gateway-ai-worker")
+    assert_eq(config["AI_SERVICE_GATEWAY_HOST"], "llm-gateway-gateway", "AI_SERVICE_GATEWAY_HOST")
+    m.find("Service", config["AI_SERVICE_GATEWAY_HOST"])
+    assert_eq(config["AI_SERVICE_GATEWAY_PORT"], "8081", "AI_SERVICE_GATEWAY_PORT")
+    assert_eq(config["AI_SERVICE_EMBEDDING_PROVIDER"], provider, "AI_SERVICE_EMBEDDING_PROVIDER")
+    assert_eq(m.config("llm-gateway-gateway")["LLM_PROVIDER"], provider, "the gateway's LLM_PROVIDER")
+  end
+end
+
+# The pods share no document storage yet. With a documents directory the worker would claim jobs
+# whose files it cannot read.
+test("ai-worker: no documents directory, so it claims no jobs") do
+  m = render
+  c = container(pod_spec(m, "Deployment", "llm-gateway-ai-worker"), "ai-worker")
+  names = m.config("llm-gateway-ai-worker").keys + (c["env"] || []).map { |e| e["name"] }
+  assert(!names.include?("AI_SERVICE_DOCUMENTS_DIR"), "AI_SERVICE_DOCUMENTS_DIR is set")
+end
+
 # Grace period = claim in flight 10 + shutdownTimeoutSeconds + cancellation 10 + last write 10 + 5.
 [
   ["defaults", {}, 55, "20"],

@@ -10,6 +10,7 @@ from ai_service.gateway import (
     ChatMessage,
     ChatRequest,
     ChatResult,
+    EmbeddingClient,
     EmbeddingResult,
     EmbedRequest,
     FakeGatewayClient,
@@ -43,6 +44,9 @@ async def _call(
 def test_fake_satisfies_protocol() -> None:
     client: GatewayClient = FakeGatewayClient()
     assert client is not None
+    # The narrow interface of the indexing worker.
+    embedder: EmbeddingClient = client
+    assert embedder is not None
 
 
 def test_fake_vector_golden_value() -> None:

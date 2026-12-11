@@ -24,6 +24,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && python -m pip uninstall -y pip \
  && useradd --system --uid 10001 --no-create-home app
+# The mount point of the documents volume (compose.yaml). A new named volume takes the owner
+# of this directory; without it, the volume belongs to root and ai-service cannot write there.
+RUN install -d -o 10001 -g 10001 /data/documents
 # Only the venv: --no-editable installed the package into it, the source is not needed.
 COPY --from=build /app/.venv /app/.venv
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1

@@ -545,6 +545,10 @@ kubectl -n llm-gateway logs deploy/llm-gateway-ai-worker --since=10m
 The indexing worker has no HTTP endpoint. Its pod is ready while its reaper reaches the
 database; a database outage makes it not ready but does not restart it.
 
+It indexes nothing in k3s yet: the pods have no shared document storage (ADR-015), so the chart
+leaves `AI_SERVICE_DOCUMENTS_DIR` unset, and the worker claims no jobs and only runs the reaper
+("no job handler" in its log). Indexing runs in Compose.
+
 The migrations Job is deleted when it succeeds; after a failure it stays for its log:
 
 ```sh
@@ -613,6 +617,15 @@ kubectl -n llm-gateway rollout restart deployment/llm-gateway-gateway
 
 Commit the changed file.
 
+**After a change of the service token** (Secret `llm-gateway-service-token`), restart both
+Deployments that read it at their start: the gateway, which checks it, and the indexing worker,
+which sends it. Between the two restarts the gateway answers the worker with `401`; the job
+queue tries such jobs again later (`embedding_rejected`).
+
+```sh
+kubectl -n llm-gateway rollout restart deployment/llm-gateway-gateway deployment/llm-gateway-ai-worker
+```
+
 **Lost age key.** The files in git cannot be decrypted without it, but the cluster still
 holds the plain Secrets. Make a new key (step 0), put its public key into `.sops.yaml`, delete
 the old files, and run `scripts/k8s-db-secrets.sh init`: it encrypts the live passwords for
@@ -653,6 +666,7 @@ orb delete k3s
   the last gateway pod, and its replacement cannot schedule on a cordoned node, so the drain
   never finishes. A k3s upgrade on one node restarts in place without a drain.
 - One PostgreSQL instance and no backups yet: losing the volume loses the data.
+- No indexing: the pods have no shared document storage yet (ADR-015).
 - OrbStack machines share OrbStack's Linux kernel; the kernel itself is not administered here.
 - TLS ends at Traefik; traffic from Traefik to the pods is plain HTTP inside the cluster.
 - `make k8s-secrets` is manual: a changed file does nothing until it runs, and nothing

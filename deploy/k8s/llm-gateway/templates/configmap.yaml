@@ -69,3 +69,10 @@ data:
   # No password in the URL: libpq reads PGPASSWORD.
   AI_SERVICE_DATABASE_URL: {{ printf "postgres://ai_worker@%s:%v/%s?%s&connect_timeout=3" $db.host $db.port $db.name (include "llm-gateway.dbTlsParams" .) | quote }}
   AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S: {{ int .Values.aiWorker.shutdownTimeoutSeconds | quote }}
+  # AI_SERVICE_DOCUMENTS_DIR stays unset: the pods have no shared document storage yet (ADR-015),
+  # and without it the worker claims no jobs and only runs the queue's reaper. The settings
+  # below are ready for that storage.
+  AI_SERVICE_GATEWAY_HOST: {{ printf "%s-gateway" $name | quote }}
+  AI_SERVICE_GATEWAY_PORT: "8081"
+  # The gateway's LLM_PROVIDER: it picks the embedding profile.
+  AI_SERVICE_EMBEDDING_PROVIDER: {{ .Values.gateway.llmProvider | quote }}

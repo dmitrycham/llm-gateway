@@ -1,5 +1,7 @@
 """WorkerSettings: defaults, limits, and no URL or password in an error or a repr."""
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -21,6 +23,15 @@ POSITIVE = (
     "AI_SERVICE_WORKER_REAP_INTERVAL_S",
 )
 SHUTDOWN_TIMEOUT = "AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S"
+
+TOKEN = "token-marker"  # noqa: S105
+DOCUMENTS_DIR = "AI_SERVICE_DOCUMENTS_DIR"
+GATEWAY_TOKEN = "AI_SERVICE_GATEWAY_SERVICE_TOKEN"  # noqa: S105
+PROVIDER = "AI_SERVICE_EMBEDDING_PROVIDER"
+CHUNK_MAX = "AI_SERVICE_CHUNK_MAX_TOKENS"
+CHUNK_OVERLAP = "AI_SERVICE_CHUNK_OVERLAP_TOKENS"
+# Everything a worker with a job handler needs.
+INDEXING = {DOCUMENTS_DIR: "/data/documents", GATEWAY_TOKEN: TOKEN, PROVIDER: "mock"}
 
 
 def load(monkeypatch: pytest.MonkeyPatch, **environ: str) -> WorkerSettings:
@@ -202,3 +213,136 @@ def test_repr_never_shows_the_url(monkeypatch: pytest.MonkeyPatch) -> None:
         assert "queue_lease_s" in text
         assert PASSWORD not in text
         assert "db.test" not in text
+
+
+# --- The indexing pipeline -------------------------------------------------------------
+
+
+def test_indexing_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = load(monkeypatch)
+
+    assert settings.documents_dir is None
+    assert settings.gateway_service_token is None
+    assert settings.embedding_provider is None
+    assert settings.gateway_url == "http://gateway:8081"
+    assert settings.embedding_batch_size == 64
+    assert settings.embedding_timeout_s == 60
+    assert settings.chunk_max_tokens == 500
+    assert settings.chunk_overlap_tokens == 80
+
+
+def test_reads_the_indexing_settings_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    environ = {
+        "AI_SERVICE_GATEWAY_HOST": "gateway.test",
+        "AI_SERVICE_GATEWAY_PORT": "9000",
+        "AI_SERVICE_EMBEDDING_BATCH_SIZE": "8",
+        "AI_SERVICE_EMBEDDING_TIMEOUT_S": "2.5",
+        CHUNK_MAX: "200",
+        CHUNK_OVERLAP: "0",
+    }
+
+    settings = load(monkeypatch, **INDEXING, **environ)
+
+    assert settings.documents_dir == Path("/data/documents")
+    assert settings.gateway_service_token is not None
+    assert settings.gateway_service_token.get_secret_value() == TOKEN
+    assert settings.embedding_provider == "mock"
+    assert settings.gateway_url == "http://gateway.test:9000"
+    assert settings.embedding_batch_size == 8
+    assert settings.embedding_timeout_s == 2.5
+    assert settings.chunk_max_tokens == 200
+    assert settings.chunk_overlap_tokens == 0
+
+
+def test_embedding_provider_is_lower_cased(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The gateway accepts LLM_PROVIDER=MOCK, and Compose passes the same value to the worker.
+    settings = load(monkeypatch, **{**INDEXING, PROVIDER: "MOCK"})
+
+    assert settings.embedding_provider == "mock"
+
+
+def test_empty_documents_dir_is_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Not the working directory, and nothing else is required then.
+    assert load(monkeypatch, **{DOCUMENTS_DIR: ""}).documents_dir is None
+
+
+@pytest.mark.parametrize("variable", [GATEWAY_TOKEN, PROVIDER])
+@pytest.mark.parametrize("empty", [False, True], ids=["missing", "empty"])
+def test_documents_dir_requires_the_token_and_the_provider(
+    monkeypatch: pytest.MonkeyPatch, variable: str, empty: bool
+) -> None:
+    environ = {name: value for name, value in INDEXING.items() if name != variable}
+    if empty:
+        environ[variable] = ""
+
+    with pytest.raises(ValidationError, match=f"{field_of(variable)} is required") as caught:
+        load(monkeypatch, **environ)
+
+    assert TOKEN not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [f"{TOKEN} x", f"{TOKEN}\n", f"{TOKEN}\tx", f"{TOKEN}ж"],
+    ids=["space", "newline", "tab", "non-ascii"],
+)
+def test_rejects_a_token_that_no_header_can_carry_without_showing_it(
+    monkeypatch: pytest.MonkeyPatch, token: str
+) -> None:
+    with pytest.raises(ValidationError, match="gateway_service_token must be") as caught:
+        load(monkeypatch, **{**INDEXING, GATEWAY_TOKEN: token})
+
+    for text in (str(caught.value), repr(caught.value)):
+        assert TOKEN not in text
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [
+        {CHUNK_MAX: "100", CHUNK_OVERLAP: "100"},
+        {CHUNK_MAX: "100", CHUNK_OVERLAP: "101"},
+        # The default overlap is 80.
+        {CHUNK_MAX: "80"},
+    ],
+    ids=["equal", "above", "default-overlap"],
+)
+def test_rejects_an_overlap_that_is_not_below_the_maximum(
+    monkeypatch: pytest.MonkeyPatch, environ: dict[str, str]
+) -> None:
+    with pytest.raises(ValidationError, match="chunk_overlap_tokens must be below"):
+        load(monkeypatch, **environ)
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("AI_SERVICE_GATEWAY_PORT", "0"),
+        ("AI_SERVICE_GATEWAY_PORT", "65536"),
+        ("AI_SERVICE_EMBEDDING_BATCH_SIZE", "0"),
+        # The margin alone takes 2s: the gateway would get no time.
+        ("AI_SERVICE_EMBEDDING_TIMEOUT_S", "2"),
+        ("AI_SERVICE_EMBEDDING_TIMEOUT_S", "inf"),
+        ("AI_SERVICE_EMBEDDING_TIMEOUT_S", "nan"),
+        (CHUNK_MAX, "0"),
+        (CHUNK_OVERLAP, "-1"),
+    ],
+)
+def test_rejects_an_unusable_indexing_value(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    with pytest.raises(ValidationError, match=field_of(variable)):
+        load(monkeypatch, **{variable: value})
+
+
+def test_token_is_never_shown(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = load(monkeypatch, **INDEXING)
+
+    for text in (str(settings), repr(settings)):
+        assert "gateway_service_token" in text
+        assert TOKEN not in text
+
+    # The error of a model validator, whose input is the whole model.
+    with pytest.raises(ValidationError) as caught:
+        load(monkeypatch, **INDEXING, **{CHUNK_MAX: "80"})
+    for text in (str(caught.value), repr(caught.value)):
+        assert TOKEN not in text

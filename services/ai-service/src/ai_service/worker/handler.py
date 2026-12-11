@@ -57,6 +57,15 @@ class JobErrorCode(StrEnum):
 
     INTERNAL_ERROR = "internal_error"
     WORKER_SHUTDOWN = "worker_shutdown"
+    # The indexing pipeline (ai_service.indexing).
+    SOURCE_UNAVAILABLE = "source_unavailable"
+    SOURCE_CORRUPTED = "source_corrupted"
+    INVALID_ENCODING = "invalid_encoding"
+    EMPTY_DOCUMENT = "empty_document"
+    EMBEDDING_UNAVAILABLE = "embedding_unavailable"
+    EMBEDDING_REJECTED = "embedding_rejected"
+    EMBEDDING_PROFILE_MISMATCH = "embedding_profile_mismatch"
+    BUDGET_EXCEEDED = "budget_exceeded"
 
     @property
     def message(self) -> str:
@@ -66,6 +75,18 @@ class JobErrorCode(StrEnum):
 _MESSAGES: Final = {
     JobErrorCode.INTERNAL_ERROR: "unexpected error while processing the job; see the worker log",
     JobErrorCode.WORKER_SHUTDOWN: "the worker stopped before the job finished",
+    JobErrorCode.SOURCE_UNAVAILABLE: "the source file is missing or cannot be read",
+    JobErrorCode.SOURCE_CORRUPTED: "the source file differs from the uploaded one",
+    JobErrorCode.INVALID_ENCODING: "the source file is not valid UTF-8 text",
+    JobErrorCode.EMPTY_DOCUMENT: "the source file has no text",
+    JobErrorCode.EMBEDDING_UNAVAILABLE: "the gateway did not return embeddings",
+    JobErrorCode.EMBEDDING_REJECTED: (
+        "the gateway rejected the embedding request; check the service token and the batch size"
+    ),
+    JobErrorCode.EMBEDDING_PROFILE_MISMATCH: (
+        "the gateway's embedding model does not match an embedding profile"
+    ),
+    JobErrorCode.BUDGET_EXCEEDED: "the workspace has no budget left for embeddings",
 }
 
 
