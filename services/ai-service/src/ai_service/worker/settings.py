@@ -63,6 +63,12 @@ class WorkerSettings(BaseSettings):
         # Path("") would be the working directory.
         return None if value == "" else value
 
+    @field_validator("embedding_provider")
+    @classmethod
+    def _embedding_provider_is_lower_case(cls, value: str | None) -> str | None:
+        # The gateway lower-cases LLM_PROVIDER too, and Compose passes one value to both.
+        return None if value is None else value.lower()
+
     @field_validator("database_url")
     @classmethod
     def _database_url_parses(cls, value: str) -> str:

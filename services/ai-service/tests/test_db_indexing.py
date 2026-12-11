@@ -57,7 +57,6 @@ MOCK = EmbeddingProfile(id=1, provider="mock", model="embed", dimensions=768)
 PARAGRAPHS = [f"paragraph {i:02d}" for i in range(5)]
 TEXT = "\n\n".join(PARAGRAPHS)
 ONE_ATTEMPT = QueueConfig(max_attempts=1)
-WAIT_S = 0.5
 
 
 @pytest.fixture
@@ -208,6 +207,23 @@ async def index(service: Conn, worker: Conn, root: Path, v: Version) -> None:
     job = await claim_job(worker, v)
     handler = new_handler(FilesystemSourceReader(root), FakeEmbedder(MOCK))
     await finish(worker, job, await handler.process(worker, job))
+
+
+async def wait_until_blocked(
+    db: Conn, waiting: asyncio.Task[None], *, blocked: Conn, blocker: Conn
+) -> None:
+    """Poll until ``waiting``, which uses ``blocked``, waits for a lock of ``blocker``."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + NO_HANG_S
+    while True:
+        cur = await db.execute("SELECT pg_blocking_pids(%s)", (blocked.info.backend_pid,))
+        row = await cur.fetchone()
+        assert row is not None
+        if blocker.info.backend_pid in row[0]:
+            return
+        assert not waiting.done(), "it ended without waiting for the other transaction"
+        assert loop.time() < deadline, f"still not blocked by the other transaction: {row[0]}"
+        await asyncio.sleep(0.05)
 
 
 @pytest.fixture
@@ -525,7 +541,7 @@ async def test_older_version_that_finishes_last_is_superseded(
 
 @pytest.mark.parametrize("first_active", [False, True], ids=["none-active", "one-active"])
 async def test_older_version_that_waits_for_the_newer_activation_is_superseded(
-    service: Conn, connect_worker: ConnectFactory, root: Path, first_active: bool
+    service: Conn, connect_worker: ConnectFactory, db: Conn, root: Path, first_active: bool
 ) -> None:
     a, b = await connect_worker(), await connect_worker()
     first = await upload(service, root)
@@ -541,14 +557,17 @@ async def test_older_version_that_waits_for_the_newer_activation_is_superseded(
     newer_job = await claim_job(a, newer)
     activate_newer = await handler.process(a, newer_job)
 
-    async with workspace_transaction(a, newer_job.workspace_id):
+    # Left from the last to the first: the newer activation commits, then the group waits for
+    # the older one.
+    async with (
+        asyncio.timeout(2 * NO_HANG_S),
+        asyncio.TaskGroup() as group,
+        workspace_transaction(a, newer_job.workspace_id),
+    ):
         assert await queue.complete(a, newer_job)
         await activate_newer(a)
-        waiting = asyncio.create_task(finish(b, older_job, activate_older))
-        # A sleep: the older activation must reach the document's row lock.
-        await asyncio.sleep(WAIT_S)
-        assert not waiting.done(), "the older activation did not wait for the newer one"
-    await asyncio.wait_for(waiting, NO_HANG_S)
+        waiting = group.create_task(finish(b, older_job, activate_older))
+        await wait_until_blocked(db, waiting, blocked=b, blocker=a)
 
     await assert_indexed(service, newer, ["newer text"])
     assert await version_state(service, older) == "superseded"

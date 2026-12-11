@@ -254,6 +254,13 @@ def test_reads_the_indexing_settings_from_the_environment(monkeypatch: pytest.Mo
     assert settings.chunk_overlap_tokens == 0
 
 
+def test_embedding_provider_is_lower_cased(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The gateway accepts LLM_PROVIDER=MOCK, and Compose passes the same value to the worker.
+    settings = load(monkeypatch, **{**INDEXING, PROVIDER: "MOCK"})
+
+    assert settings.embedding_provider == "mock"
+
+
 def test_empty_documents_dir_is_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     # Not the working directory, and nothing else is required then.
     assert load(monkeypatch, **{DOCUMENTS_DIR: ""}).documents_dir is None

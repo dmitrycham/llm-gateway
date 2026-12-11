@@ -247,7 +247,8 @@ SQL
   ok "gateway recorded the embed_document calls"
 }
 
-provider="$(docker compose exec -T gateway printenv LLM_PROVIDER)" ||
+# Lower-cased, as the gateway does. With tr: macOS Bash 3.2 has no ${provider,,}.
+provider="$(docker compose exec -T gateway printenv LLM_PROVIDER | tr '[:upper:]' '[:lower:]')" ||
   fail "gateway: could not read LLM_PROVIDER"
 if [[ "$provider" == mock ]]; then
   index_document
