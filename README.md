@@ -85,7 +85,7 @@ make smoke                    # scripts/smoke-test.sh
 | `postgres`   | `127.0.0.1:5432`                    | PostgreSQL 18 + pgvector                 |
 | `gateway`    | `http://127.0.0.1:8080`             | OpenAI-compatible API; needs an API key  |
 | `ai-service` | not published                       | Internal API (`internal-ai.yaml`)        |
-| `ai-worker`  | not published                       | Indexing worker; no HTTP listener        |
+| `ai-worker`  | not published                       | Indexes documents; no HTTP listener      |
 | `redis`      | not published                       | Rate limits and cache                    |
 | `api-docs`   | `http://127.0.0.1:8091`             | Swagger UI, `docs` profile only          |
 
@@ -111,6 +111,11 @@ make smoke                    # scripts/smoke-test.sh
     model, for the personal-data policy). The gateway logs a warning while it is active.
 
   `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead.
+- Indexing: `ai-worker` takes jobs from the queue in PostgreSQL, reads the source files from
+  the `documents` volume (`ai-service` writes them there), and embeds the chunks through the
+  gateway. `LLM_PROVIDER` also picks its embedding profile; with `ollama`, pull the model once
+  with `ollama pull nomic-embed-text`. `make smoke` indexes a document when the provider is
+  `mock`. Details: [`services/ai-service/README.md`](services/ai-service/README.md#indexing-pipeline).
 - Chat: `POST /v1/chat/completions` on the gateway, plain or streaming (SSE). Any OpenAI
   client works with base URL `http://127.0.0.1:8080/v1` and a dev key:
 
@@ -166,8 +171,8 @@ make smoke                    # scripts/smoke-test.sh
 
   The echoed answer contains `[EMAIL_1]` instead of the address.
 - `docker compose down` keeps the data. `docker compose down -v` is **destructive**: it
-  deletes the database volume. Roles and their passwords are created only on the first
-  start of an empty volume.
+  deletes the database volume and the `documents` volume with the source files. Roles and
+  their passwords are created only on the first start of an empty database volume.
 - The `events` profile is reserved for Stage 7.
 
 ### API docs (Swagger UI, dev only)

@@ -16,6 +16,7 @@ class GatewayError(Exception):
         retryable: bool,
         request_id: str | None = None,
         retry_after: float | None = None,
+        status: int | None = None,
     ) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
@@ -23,6 +24,8 @@ class GatewayError(Exception):
         self.retryable = retryable
         self.request_id = request_id
         self.retry_after = retry_after
+        # The HTTP status of the answer; None when there was no usable answer.
+        self.status = status
 
 
 class GatewayTimeoutError(GatewayError):
@@ -86,6 +89,7 @@ def error_from_response(
             f"gateway returned HTTP {status} without a valid error body",
             retryable=status >= 500,
             retry_after=retry_after_s,
+            status=status,
         )
 
     err = envelope.error
@@ -96,4 +100,5 @@ def error_from_response(
         retryable=err.retryable,
         request_id=envelope.request_id,
         retry_after=retry_after_s,
+        status=status,
     )

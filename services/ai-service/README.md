@@ -109,8 +109,10 @@ To end a job, the worker:
 `ai_worker`, processes one job at a time (run more replicas for more), and reaps expired
 leases.
 
-**No job handler exists yet.** Until the indexing pipeline adds one, the worker only runs
-the reaper and claims nothing, because claiming without a handler would fail real jobs.
+Its job handler is the [indexing pipeline](#indexing-pipeline), which needs
+`AI_SERVICE_DOCUMENTS_DIR`. Without that variable there is no handler: the worker only runs
+the reaper and claims nothing, because claiming without a handler would fail real jobs. The
+chart leaves it unset, because the pods in k3s have no shared document storage yet.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -152,3 +154,63 @@ only marks the container unhealthy.
 `AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S` is part of the grace period in `compose.yaml`
 (`stop_grace_period`) and in the chart (`aiWorker.shutdownTimeoutSeconds`). Raise them
 together.
+
+## Indexing pipeline
+
+`ai_service.indexing` turns a queued document version into searchable chunks:
+
+1. **Read.** `storage_path` is a key relative to `AI_SERVICE_DOCUMENTS_DIR`; a path outside of
+   it is refused. The file must match the version's SHA-256 and be UTF-8 (a byte order mark is
+   allowed).
+2. **Chunk.** Whole paragraphs are packed up to `AI_SERVICE_CHUNK_MAX_TOKENS`. A longer
+   paragraph is split at line ends, then between words, then between characters. Each chunk
+   starts with the last words of the one before it, up to `AI_SERVICE_CHUNK_OVERLAP_TOKENS`;
+   the maximum includes this overlap. All chunks of a version are saved in one transaction.
+3. **Embed.** The chunks go to the gateway in batches (`POST /internal/v1/embeddings`,
+   operation `embed_document`). Every batch is saved in a transaction of its own.
+4. **Activate.** In the transaction that completes the job, the version becomes `indexed` and
+   the document's active version, and the one before it `superseded`. If a newer version is
+   already active, or the document was deleted, this version becomes `superseded` instead.
+   Until then, and after a failure, the previous version stays active.
+
+**Retries.** A retry goes on where the last attempt stopped: it keeps the saved chunks, and
+embeds only those without an embedding. At most the batch that failed is sent again. So a change
+of the chunk settings does not affect a version that has its chunks already.
+
+**Token estimate.** Token counts are estimates: 4 bytes of UTF-8 are one token, which is about
+4 letters of English or 2 of Russian. The real count depends on the model's tokenizer.
+
+**Embedding profile.** `AI_SERVICE_EMBEDDING_PROVIDER` picks the row of
+`ai.embedding_profiles`, and must be the gateway's `LLM_PROVIDER` (Compose passes the same
+variable to both). Migration 000004 registers one profile per provider: `mock`/`embed` and
+`ollama`/`nomic-embed-text`, both with 768 dimensions. The provider, model and dimensions of
+every gateway answer must match the profile, or nothing of it is saved. Another
+`GATEWAY_EMBEDDING_MODEL` or `GATEWAY_EMBEDDING_DIMENSIONS` therefore needs a matching profile,
+and the provider must still have exactly one.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AI_SERVICE_DOCUMENTS_DIR` | unset | Root of the source files; unset turns the pipeline off |
+| `AI_SERVICE_GATEWAY_HOST` | `gateway` | Go Gateway internal listener host |
+| `AI_SERVICE_GATEWAY_PORT` | `8081` | Go Gateway internal listener port |
+| `AI_SERVICE_GATEWAY_SERVICE_TOKEN` | unset | The gateway's `GATEWAY_SERVICE_TOKEN`; required with the directory |
+| `AI_SERVICE_EMBEDDING_PROVIDER` | unset | `mock` or `ollama`; required with the directory |
+| `AI_SERVICE_EMBEDDING_BATCH_SIZE` | `64` | Chunks per gateway call; at most the gateway's `GATEWAY_EMBEDDING_MAX_BATCH_SIZE` |
+| `AI_SERVICE_EMBEDDING_TIMEOUT_S` | `60` | Time for one batch; above the 2 seconds kept back for the answer |
+| `AI_SERVICE_CHUNK_MAX_TOKENS` | `500` | Largest chunk, in estimated tokens |
+| `AI_SERVICE_CHUNK_OVERLAP_TOKENS` | `80` | Largest overlap; below the maximum |
+
+| `error_code` | Retried | When |
+| --- | --- | --- |
+| `source_unavailable` | yes | The file is missing, unreadable or outside the directory |
+| `source_corrupted` | no | The file's SHA-256 differs from the version's |
+| `invalid_encoding` | no | The file is not UTF-8 |
+| `empty_document` | no | The file has no text |
+| `embedding_unavailable` | yes | Timeout, connection error, 429, 5xx or an invalid answer |
+| `embedding_rejected` | yes | Any other 4xx: a wrong token, or a batch above the gateway's limit |
+| `embedding_profile_mismatch` | yes | The provider has no single profile, or the answer does not match it |
+| `budget_exceeded` | no | The gateway answered 402 |
+
+`embedding_rejected` and `embedding_profile_mismatch` are configuration errors. They are retried
+so that a quick fix of the configuration saves the job. The worker logs the job id, the request
+id and the gateway's error code, never the text, title or path of a document.

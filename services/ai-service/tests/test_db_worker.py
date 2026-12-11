@@ -3,10 +3,8 @@
 Marked `db`, like test_db_queue.py, whose fixtures and rules it shares: the upload side
 runs as ai_service, the worker as ai_worker, and migrator reads and adjusts job rows.
 
-Workers run in this process, or as tests/blocking_worker.py where a signal ends them.
-Leases are short (2s, a heartbeat every 0.5s) and real: the tests about an expired lease
-wait for it. A retried job gets a long backoff where the test looks at its row, so the
-worker does not claim it again.
+Workers run in this process (db_worker.py), or as tests/blocking_worker.py where a signal
+ends them. The tests about an expired lease wait for it.
 """
 
 import asyncio
@@ -16,11 +14,9 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 
 import psycopg
 import pytest
-from psycopg.conninfo import make_conninfo
 
 import blocking_worker
 from ai_service import queue
@@ -31,39 +27,28 @@ from ai_service.worker.handler import (
     Conn,
     FinalJobError,
     JobErrorCode,
-    JobHandler,
     RetryableJobError,
 )
-from ai_service.worker.health import ENV_DIR, HealthFiles
-from ai_service.worker.runner import Worker
-from ai_service.worker.settings import WorkerSettings
+from ai_service.worker.health import ENV_DIR
 from db_rows import JOB_CONFIG, job_row, seed_job, version_state
 from db_settings import DatabaseSettings
+from db_worker import (
+    LEASE_S,
+    LONG_BACKOFF_S,
+    NO_HANG_S,
+    SHORT_BACKOFF_S,
+    running_worker,
+    timings,
+    wait_for_status,
+)
 from worker_process import WorkerProcess, clean_environment, python_process
 
 pytestmark = [pytest.mark.db, pytest.mark.usefixtures("empty_queue")]
 
-LEASE_S = 2.0
-NO_HANG_S = 20.0
-# A retried job stays in retry_wait for the rest of the test.
-LONG_BACKOFF_S = 600.0
-SHORT_BACKOFF_S = 0.2
 SECRET = "secret-marker"  # noqa: S105
 ONE_ATTEMPT = QueueConfig(max_attempts=1)
 
 type Process = Callable[[Conn, Job], Awaitable[Activate]]
-
-
-def timings(*, backoff_s: float, shutdown_timeout_s: float = 5.0) -> dict[str, float]:
-    return {
-        "queue_lease_s": LEASE_S,
-        "queue_heartbeat_s": LEASE_S / 4,
-        "queue_backoff_base_s": backoff_s,
-        "queue_backoff_cap_s": backoff_s,
-        "worker_poll_interval_s": 0.05,
-        "worker_reap_interval_s": 0.2,
-        "worker_shutdown_timeout_s": shutdown_timeout_s,
-    }
 
 
 class FunctionHandler:
@@ -76,33 +61,6 @@ class FunctionHandler:
     async def process(self, conn: Conn, job: Job) -> Activate:
         self.jobs.append(job)
         return await self._process(conn, job)
-
-
-@asynccontextmanager
-async def running_worker(
-    database: DatabaseSettings,
-    handler: JobHandler | None,
-    health_dir: Path,
-    *,
-    backoff_s: float = LONG_BACKOFF_S,
-) -> AsyncIterator[HealthFiles]:
-    """Run a Worker in this process for the length of the block, then stop it."""
-    settings = WorkerSettings.model_validate(
-        {
-            # PGPASSWORD holds the ai_service password (scripts/test-db.sh).
-            "database_url": make_conninfo(database.worker_url, password=database.worker_password),
-            **timings(backoff_s=backoff_s),
-        }
-    )
-    stop = asyncio.Event()
-    health = HealthFiles(health_dir)
-    worker = Worker(settings, handler, stop=stop, health=health)
-    async with asyncio.timeout(2 * NO_HANG_S), asyncio.TaskGroup() as group:
-        group.create_task(worker.run())
-        try:
-            yield health
-        finally:
-            stop.set()
 
 
 @asynccontextmanager
@@ -120,18 +78,6 @@ async def blocking_process(
     async with python_process(blocking_worker.__file__, env=env) as process:
         await process.wait_for_line(f"{blocking_worker.CLAIMED} {job_id}")
         yield process
-
-
-async def wait_for_status(db: Conn, job_id: uuid.UUID, status: str) -> dict[str, Any]:
-    """Poll the job row until it has the status, and return it."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + NO_HANG_S
-    while True:
-        row = await job_row(db, job_id)
-        if row["status"] == status:
-            return row
-        assert loop.time() < deadline, f"still not {status}: {row}"
-        await asyncio.sleep(0.05)
 
 
 async def set_version_state(conn: Conn, job: Job, state: str) -> None:

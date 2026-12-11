@@ -47,6 +47,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.database.secrets.aiWorker }}
                   key: password
+            # The same Secret as the gateway's GATEWAY_SERVICE_TOKEN.
+            - name: AI_SERVICE_GATEWAY_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "gateway.serviceTokenSecret is required" .Values.gateway.serviceTokenSecret }}
+                  key: token
           # No HTTP listener: the probes read the worker's health files
           # (ai_service/worker/health.py). Ready: the last reaper pass reached the database, so
           # `helm upgrade --wait` fails on a wrong password.

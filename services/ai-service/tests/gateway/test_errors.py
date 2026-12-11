@@ -104,6 +104,7 @@ def test_error_from_response(
     err = error_from_response(status, body, retry_after)
 
     assert type(err) is want_cls
+    assert err.status == status
     assert err.code == want_code
     assert err.retryable is want_retryable
     assert err.retry_after == want_after

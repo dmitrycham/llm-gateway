@@ -142,6 +142,9 @@ services:
       AI_SERVICE_GATEWAY_HOST: gateway
       AI_SERVICE_GATEWAY_PORT: "8081"
       AI_SERVICE_REDIS_HOST: redis
+    volumes:
+      # Source files of the documents (ADR-015). Uploads write them here; ai-worker reads them.
+      - documents:/data/documents
     healthcheck:
       # No curl or wget in python:slim; urlopen raises on a 503, so the check fails.
       test:
@@ -154,11 +157,12 @@ services:
       retries: 12
       start_period: 10s
 
-  # The indexing worker (ADR-002), from the ai-service image. No port: it only polls
-  # PostgreSQL. Until the indexing pipeline exists it only runs the queue's reaper.
+  # The indexing worker (ADR-002), from the ai-service image: it takes jobs from the queue in
+  # PostgreSQL, reads the source files and embeds them through the gateway. No port.
   ai-worker:
     build: services/ai-service
     command: [python, -m, ai_service.worker]
+    # No depends_on gateway: the queue tries a job again after a gateway outage.
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -166,6 +170,15 @@ services:
       # No password in the URL: libpq reads PGPASSWORD.
       AI_SERVICE_DATABASE_URL: postgres://ai_worker@postgres:5432/${POSTGRES_DB:-llm_gateway}?sslmode=disable&connect_timeout=3
       PGPASSWORD: ${AI_WORKER_PASSWORD:?set it in .env}
+      AI_SERVICE_DOCUMENTS_DIR: /data/documents
+      AI_SERVICE_GATEWAY_HOST: gateway
+      AI_SERVICE_GATEWAY_PORT: "8081"
+      AI_SERVICE_GATEWAY_SERVICE_TOKEN: ${GATEWAY_SERVICE_TOKEN:?set it in .env}
+      # The same variable and default as the gateway's LLM_PROVIDER: it picks the embedding
+      # profile, which must be the one of the model that the gateway embeds with.
+      AI_SERVICE_EMBEDDING_PROVIDER: ${LLM_PROVIDER:-ollama}
+    volumes:
+      - documents:/data/documents:ro
     # Above the worker's shutdown: a claim in flight (10s), the running job
     # (AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S, 20s), its cancellation (10s) and the write of
     # its end (10s): 50s. A worker without a job stops at once. The budget is for a database
@@ -282,5 +295,6 @@ services:
       - 127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000
 
 volumes:
-  # `docker compose down` keeps it; `docker compose down -v` deletes all data.
+  # `docker compose down` keeps both; `docker compose down -v` deletes all data.
   postgres-data:
+  documents:
