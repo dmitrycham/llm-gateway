@@ -366,6 +366,10 @@ func isInteger(s string) bool {
 		if shift, err = strconv.Atoi(exponent); err != nil {
 			return false
 		}
+		// ParseFloat stops reading longer exponents, so its range check means nothing for them.
+		if shift >= 10000 || shift <= -10000 {
+			return false
+		}
 	}
 	whole, fraction, _ := strings.Cut(mantissa, ".")
 	digits := whole + fraction

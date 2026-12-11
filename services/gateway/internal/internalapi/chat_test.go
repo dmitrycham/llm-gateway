@@ -756,6 +756,7 @@ func TestInternalChatBodyRejected(t *testing.T) {
 		"max_output_tokens exponent 1.55e1":  {tokens(`1.55e1`), "max_output_tokens"},
 		"max_output_tokens exponent 5e-1":    {tokens(`5e-1`), "max_output_tokens"},
 		"max_output_tokens huge exponent":    {tokens(`1e99999999999999999999`), "max_output_tokens"},
+		"max_output_tokens long exponent":    {tokens(`0.` + strings.Repeat("0", 9999) + `1e100000`), "max_output_tokens"}, // ParseFloat reads it as 1
 		"temperature null":                   {temperature(`null`), "temperature"},
 		"temperature -0.1":                   {temperature(`-0.1`), "temperature"},
 		"temperature 2.1":                    {temperature(`2.1`), "temperature"},

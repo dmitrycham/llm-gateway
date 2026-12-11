@@ -313,7 +313,7 @@ test("gateway: internal chat models are set only when their values are not empty
   assert(!cm.key?("GATEWAY_CONDENSE_MODEL"), "GATEWAY_CONDENSE_MODEL set when value is empty")
   assert(!cm.key?("GATEWAY_GENERATE_MODEL"), "GATEWAY_GENERATE_MODEL set when value is empty")
 
-  cm = render("gateway.condenseModel" => "small", "gateway.generateModel" => "large").config("llm-gateway-gateway")
+  cm = render({ "gateway.condenseModel" => "small", "gateway.generateModel" => "large" }).config("llm-gateway-gateway")
   assert_eq(cm["GATEWAY_CONDENSE_MODEL"], "small", "GATEWAY_CONDENSE_MODEL")
   assert_eq(cm["GATEWAY_GENERATE_MODEL"], "large", "GATEWAY_GENERATE_MODEL")
 end
