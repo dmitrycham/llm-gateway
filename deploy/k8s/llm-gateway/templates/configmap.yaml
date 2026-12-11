@@ -25,6 +25,12 @@ data:
   {{- end }}
   GATEWAY_EMBEDDING_DIMENSIONS: {{ int .Values.gateway.embeddingDimensions | quote }}
   GATEWAY_EMBEDDING_MAX_BATCH_SIZE: {{ int .Values.gateway.embeddingMaxBatchSize | quote }}
+  {{- with .Values.gateway.condenseModel }}
+  GATEWAY_CONDENSE_MODEL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.gateway.generateModel }}
+  GATEWAY_GENERATE_MODEL: {{ . | quote }}
+  {{- end }}
   GATEWAY_MAX_DEADLINE: {{ printf "%ds" (int .Values.gateway.maxDeadlineSeconds) | quote }}
   GATEWAY_SHUTDOWN_DELAY: {{ printf "%ds" (int .Values.gateway.shutdownDelaySeconds) | quote }}
   OTEL_SERVICE_NAME: gateway

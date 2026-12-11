@@ -29,6 +29,10 @@ need no change when the cloud adapter arrives.
   `block`. The default is `redact`, so an application created without a choice never sends
   detected values to a cloud provider. Operators set it with
   `gateway issue-key --pii-mode` (`make dev-key PII_MODE=...`).
+- **Internal calls always redact.** The RAG service's `condense` and `generate` calls
+  (`/internal/v1/chat/completions`) have no application and so no `pii_mode`. They always use
+  `redact`, and the audit event records that mode. There is no `off` or `block` for them; a
+  policy per workspace can come with the workspace policies (LGW-58).
 - **Cloud routes only.** A catalog entry declares `"locality": "cloud"`; an entry without it
   is local. Local models get the text unchanged in every mode, because nothing leaves the
   deployment. The locality belongs to the entry, not to the adapter, so the mock adapter
@@ -64,7 +68,7 @@ need no change when the cloud adapter arrives.
   never inside parentheses, and a `(` after a complete phone starts the next phone's area
   code (`+1 2125 550 (495) 123-45-67` is two phones). The scan resumes right after the
   prefix, so a second phone in a row is found too.
-- **Placement.** The policy runs once per request in the chat handler: after validation,
+- **Placement.** The policy runs once per request in each chat handler: after validation,
   model resolution and the capability check, and before the budget, the deadline and any
   provider call. Every attempt of the request uses the redacted request, including retries
   and fallbacks when they arrive; they must reuse it and never re-read the client's
@@ -135,6 +139,9 @@ Negative, known limitations:
   model repeats a value.
 - Redaction changes the prompt, so a question about the value itself ("is this IBAN
   valid?") cannot be answered by a cloud model.
+- Internal calls redact contact details in the source documents too, even public ones. An
+  answer from a cloud model may say `[PHONE_1]` instead of the support number, and a query
+  condensed by a cloud model may hold a placeholder, which search cannot match.
 
 ## Alternatives considered
 

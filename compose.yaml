@@ -105,6 +105,8 @@ services:
       GATEWAY_EMBEDDING_MODEL: ${GATEWAY_EMBEDDING_MODEL:-}
       GATEWAY_EMBEDDING_DIMENSIONS: ${GATEWAY_EMBEDDING_DIMENSIONS:-}
       GATEWAY_EMBEDDING_MAX_BATCH_SIZE: ${GATEWAY_EMBEDDING_MAX_BATCH_SIZE:-}
+      GATEWAY_CONDENSE_MODEL: ${GATEWAY_CONDENSE_MODEL:-}
+      GATEWAY_GENERATE_MODEL: ${GATEWAY_GENERATE_MODEL:-}
       # No pause between readiness failing and the public listener closing (default 5s):
       # nothing in Compose routes traffic by readiness.
       GATEWAY_SHUTDOWN_DELAY: 0s

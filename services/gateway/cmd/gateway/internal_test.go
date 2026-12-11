@@ -36,7 +36,8 @@ func TestInternalHandlerWithAPIAuthAndRoutes(t *testing.T) {
 			MaxBatchSize: 64,
 			MaxDeadline:  10 * time.Second,
 		}, usage, m, logger)
-		return internalHandlerWithAPI(func(context.Context) bool { return true }, emb, token, m, func() bool { return false })
+		return internalHandlerWithAPI(func(context.Context) bool { return true },
+			map[string]http.Handler{embeddingsRoute: emb}, token, m, func() bool { return false })
 	}
 
 	t.Run("probes and metrics work without a token", func(t *testing.T) {

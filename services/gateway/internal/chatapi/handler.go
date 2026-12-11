@@ -185,7 +185,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	a := attempt{
 		principal: principal, requestID: reqID, route: route, redactions: redactions,
-		promptHash: promptHash(req.Messages),
+		promptHash: provider.PromptHash(req.Messages),
 	}
 	if in.stream {
 		h.serveStream(callCtx, w, r, a, in, req, arrived)

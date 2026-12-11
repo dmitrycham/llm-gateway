@@ -38,6 +38,9 @@ const (
 	DefaultEmbeddingDimensions   = 768
 	MaxEmbeddingDimensions       = 16000 // pgvector vector limit (ai.embedding_profiles)
 	DefaultEmbeddingMaxBatchSize = 64    // spec §10: document embeddings batch size
+	// DefaultChatModel is the catalog alias of the internal operations condense and
+	// generate. Both embedded catalogs have it; a custom one may not.
+	DefaultChatModel = "default-chat"
 )
 
 // Config holds the gateway settings.
@@ -84,6 +87,11 @@ type Config struct {
 	// EmbeddingMaxBatchSize is the maximum number of texts per /internal/v1/embeddings
 	// request (GATEWAY_EMBEDDING_MAX_BATCH_SIZE).
 	EmbeddingMaxBatchSize int
+	// CondenseModel and GenerateModel are the catalog aliases for the condense and generate
+	// operations of /internal/v1/chat/completions (GATEWAY_CONDENSE_MODEL,
+	// GATEWAY_GENERATE_MODEL). They are checked against the catalog at startup.
+	CondenseModel string
+	GenerateModel string
 }
 
 // Load reads the settings through getenv (os.Getenv in production). An unset or empty
@@ -110,6 +118,8 @@ func Load(getenv func(string) string) (Config, error) {
 		EmbeddingModel:        or(getenv("GATEWAY_EMBEDDING_MODEL"), defaultEmbedModel),
 		EmbeddingDimensions:   DefaultEmbeddingDimensions,
 		EmbeddingMaxBatchSize: DefaultEmbeddingMaxBatchSize,
+		CondenseModel:         or(getenv("GATEWAY_CONDENSE_MODEL"), DefaultChatModel),
+		GenerateModel:         or(getenv("GATEWAY_GENERATE_MODEL"), DefaultChatModel),
 	}
 	var errs []error
 

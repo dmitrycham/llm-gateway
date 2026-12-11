@@ -69,6 +69,14 @@ func (e Entry) Cloud() bool {
 	return e.Locality == LocalityCloud
 }
 
+// LocalityName returns the entry's locality, with the empty default spelled out.
+func (e Entry) LocalityName() string {
+	if e.Cloud() {
+		return LocalityCloud
+	}
+	return LocalityLocal
+}
+
 // Supports reports whether the model honours the optional request field.
 func (e Entry) Supports(field string) bool {
 	return slices.Contains(e.Capabilities, field)

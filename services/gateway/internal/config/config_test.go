@@ -29,6 +29,8 @@ func TestDefaults(t *testing.T) {
 		EmbeddingModel:        DefaultOllamaEmbeddingModel,
 		EmbeddingDimensions:   DefaultEmbeddingDimensions,
 		EmbeddingMaxBatchSize: DefaultEmbeddingMaxBatchSize,
+		CondenseModel:         "default-chat",
+		GenerateModel:         "default-chat",
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -51,6 +53,8 @@ func TestOverrides(t *testing.T) {
 		"GATEWAY_EMBEDDING_MODEL":          "custom-embed",
 		"GATEWAY_EMBEDDING_DIMENSIONS":     "1536",
 		"GATEWAY_EMBEDDING_MAX_BATCH_SIZE": "32",
+		"GATEWAY_CONDENSE_MODEL":           "small-chat",
+		"GATEWAY_GENERATE_MODEL":           "large-chat",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -70,9 +74,38 @@ func TestOverrides(t *testing.T) {
 		EmbeddingModel:        "custom-embed",
 		EmbeddingDimensions:   1536,
 		EmbeddingMaxBatchSize: 32,
+		CondenseModel:         "small-chat",
+		GenerateModel:         "large-chat",
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
+	}
+}
+
+// LGW-55: each operation has its own variable, and an unset or empty one (Compose passes
+// empty strings) means default-chat for either provider.
+func TestInternalChatModels(t *testing.T) {
+	cases := map[string]struct {
+		env                map[string]string
+		condense, generate string
+	}{
+		"unset":         {nil, "default-chat", "default-chat"},
+		"unset, mock":   {map[string]string{"LLM_PROVIDER": "mock"}, "default-chat", "default-chat"},
+		"empty":         {map[string]string{"GATEWAY_CONDENSE_MODEL": "", "GATEWAY_GENERATE_MODEL": ""}, "default-chat", "default-chat"},
+		"only condense": {map[string]string{"GATEWAY_CONDENSE_MODEL": "small-chat"}, "small-chat", "default-chat"},
+		"only generate": {map[string]string{"GATEWAY_GENERATE_MODEL": "large-chat"}, "default-chat", "large-chat"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Load(env(tc.env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.CondenseModel != tc.condense || cfg.GenerateModel != tc.generate {
+				t.Errorf("CondenseModel %q, GenerateModel %q; want %q, %q",
+					cfg.CondenseModel, cfg.GenerateModel, tc.condense, tc.generate)
+			}
+		})
 	}
 }
 

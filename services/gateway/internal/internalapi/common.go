@@ -1,0 +1,318 @@
+package internalapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
+)
+
+// Required internal request headers (gateway.yaml).
+const (
+	WorkspaceIDHeader = "X-Workspace-ID"
+	DeadlineHeader    = "X-Request-Deadline-Ms"
+)
+
+const (
+	// maxEcho bounds the client strings that error messages repeat.
+	maxEcho = 64
+	// Together these stay within the 5s that shutdown drains beyond GATEWAY_MAX_DEADLINE
+	// (cmd/gateway).
+	usageWriteTimeout = 2 * time.Second
+	replyWriteTimeout = 2 * time.Second
+)
+
+type arrivalKey struct{}
+
+type arrivalInfo struct {
+	at                  time.Time
+	incomingRequestIDOK bool
+}
+
+// Arrival records when the request reached the internal listener and whether the caller
+// sent a valid X-Request-ID. It must run before requestid.Middleware so the handler can
+// still reject a missing or malformed X-Request-ID with 400 while every response (401 and
+// 400 included) carries a valid X-Request-ID.
+func Arrival(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info := arrivalInfo{
+			at:                  time.Now(),
+			incomingRequestIDOK: requestid.Valid(r.Header.Get(requestid.Header)),
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), arrivalKey{}, info)))
+	})
+}
+
+func arrivalFromContext(ctx context.Context, r *http.Request) arrivalInfo {
+	if info, ok := ctx.Value(arrivalKey{}).(arrivalInfo); ok {
+		return info
+	}
+	return arrivalInfo{
+		at:                  time.Now(),
+		incomingRequestIDOK: requestid.Valid(r.Header.Get(requestid.Header)),
+	}
+}
+
+// AttemptRecorder stores the usage row and the audit event of one provider attempt
+// (*store.Store).
+type AttemptRecorder interface {
+	RecordAttempt(ctx context.Context, u store.UsageEvent, a store.AuditEvent) error
+}
+
+// AttemptObserver records the metrics of one provider attempt (*metrics.Metrics).
+type AttemptObserver interface {
+	ObserveAttempt(model, adapter, result string, d time.Duration)
+}
+
+type tokenUsageResponse struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+}
+
+// requiredHeaders are the checked headers that every internal operation needs.
+type requiredHeaders struct {
+	workspaceID uuid.UUID
+	// budget counts from arrival and is capped by GATEWAY_MAX_DEADLINE.
+	budget time.Duration
+	// zeroBudget reports a deadline of 0: no time is left after the caller's margin, so
+	// the request gets 504 at once (gateway.yaml).
+	zeroBudget bool
+}
+
+// checkHeaders checks X-Request-ID, X-Workspace-ID and X-Request-Deadline-Ms, in this
+// order. Every error is a 400.
+func checkHeaders(r *http.Request, arrived arrivalInfo, maxDeadline time.Duration) (requiredHeaders, *apierror.Error) {
+	if !arrived.incomingRequestIDOK {
+		return requiredHeaders{}, invalid(requestid.Header, "Header "+requestid.Header+" must be a valid UUID or ULID")
+	}
+	workspaceID, e := parseWorkspaceID(r.Header.Get(WorkspaceIDHeader))
+	if e != nil {
+		return requiredHeaders{}, e
+	}
+	budget, zero, e := parseDeadline(r.Header.Get(DeadlineHeader), maxDeadline)
+	if e != nil {
+		return requiredHeaders{}, e
+	}
+	return requiredHeaders{workspaceID: workspaceID, budget: budget, zeroBudget: zero}, nil
+}
+
+func parseWorkspaceID(v string) (uuid.UUID, *apierror.Error) {
+	if v == "" {
+		return uuid.Nil, invalid(WorkspaceIDHeader, "Header "+WorkspaceIDHeader+" is required")
+	}
+	// OpenAPI format: uuid requires the canonical 36-character hyphenated form.
+	if len(v) != 36 {
+		return uuid.Nil, invalid(WorkspaceIDHeader, "Header "+WorkspaceIDHeader+" must be a valid UUID")
+	}
+	id, err := uuid.Parse(v)
+	if err != nil {
+		return uuid.Nil, invalid(WorkspaceIDHeader, "Header "+WorkspaceIDHeader+" must be a valid UUID")
+	}
+	return id, nil
+}
+
+func parseDeadline(v string, maxDeadline time.Duration) (budget time.Duration, zero bool, e *apierror.Error) {
+	if v == "" {
+		return 0, false, invalid(DeadlineHeader, "Header "+DeadlineHeader+" is required")
+	}
+	ms, err := strconv.ParseInt(v, 10, 64)
+	if errors.Is(err, strconv.ErrRange) && ms > 0 && allDigits(strings.TrimPrefix(v, "+")) {
+		return maxDeadline, false, nil
+	}
+	if err != nil || ms < 0 {
+		return 0, false, invalid(DeadlineHeader, DeadlineHeader+" must be a non-negative integer")
+	}
+	if ms == 0 {
+		return 0, true, nil
+	}
+	if ms > maxDeadline.Milliseconds() {
+		return maxDeadline, false, nil
+	}
+	return min(time.Duration(ms)*time.Millisecond, maxDeadline), false, nil
+}
+
+// readObject reads a body of at most limit bytes that must be a JSON object. Every error
+// is a 400.
+func readObject(w http.ResponseWriter, r *http.Request, limit int64) (map[string]json.RawMessage, *apierror.Error) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return nil, invalid("", fmt.Sprintf("Request body exceeds %d bytes", limit))
+		}
+		return nil, invalid("", "Request body could not be read")
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
+		return nil, invalid("", "Request body must be a JSON object")
+	}
+	return raw, nil
+}
+
+// beforeCall answers a request whose context ended before the provider call. A client
+// that left gets no reply, only the log line goneMsg.
+func beforeCall(w http.ResponseWriter, r *http.Request, logger *slog.Logger, goneMsg string) {
+	if r.Context().Err() != nil {
+		logger.DebugContext(r.Context(), goneMsg, "request_id", requestid.FromContext(r.Context()))
+		return
+	}
+	writeExpired(w, r)
+}
+
+// writeExpired answers a request whose time ran out before the provider call. Nothing was
+// sent, so it is retryable.
+func writeExpired(w http.ResponseWriter, r *http.Request) {
+	apierror.Write(w, r, http.StatusGatewayTimeout, apierror.Error{
+		Message: "The request deadline expired", Type: apierror.TypeTimeout,
+		Code: apierror.CodeTimeout, Retryable: true,
+	})
+}
+
+// mapped is the reply to a failed attempt and its usage error code.
+type mapped struct {
+	status     int
+	body       apierror.Error
+	code       provider.Class
+	retryAfter time.Duration
+}
+
+func mapError(pe *provider.Error, deadlineHit bool) mapped {
+	switch {
+	case (deadlineHit && pe.Status == 0) || pe.Class == provider.ClassTimeout:
+		return mapped{
+			status: http.StatusGatewayTimeout, code: provider.ClassTimeout,
+			body: apierror.Error{Message: "The request deadline expired", Type: apierror.TypeTimeout, Code: apierror.CodeTimeout},
+		}
+	case pe.Class == provider.ClassRateLimited:
+		return mapped{
+			status: http.StatusTooManyRequests, code: provider.ClassRateLimited, retryAfter: pe.RetryAfter,
+			body: apierror.Error{
+				Message: "Too many requests, retry later", Type: apierror.TypeRateLimit,
+				Code: apierror.CodeRateLimited, Retryable: true,
+			},
+		}
+	case pe.Class == provider.ClassProviderUnavailable || (pe.Class == provider.ClassProviderError && pe.Retryable):
+		return mapped{
+			status: http.StatusServiceUnavailable, code: provider.ClassProviderUnavailable, retryAfter: pe.RetryAfter,
+			body: apierror.Error{
+				Message: "The model service is temporarily unavailable", Type: apierror.TypeAPI,
+				Code: apierror.CodeProviderUnavailable, Retryable: pe.NotSent,
+			},
+		}
+	default:
+		return mapped{
+			status: http.StatusBadGateway, code: provider.ClassProviderError,
+			body: apierror.Error{Message: "The model provider returned an error", Type: apierror.TypeAPI, Code: apierror.CodeProviderError},
+		}
+	}
+}
+
+// writeFailure sends and flushes the reply to a failed attempt, so recording the attempt
+// does not delay it.
+func writeFailure(w http.ResponseWriter, r *http.Request, m mapped) {
+	if m.retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(m.retryAfter.Seconds()))))
+	}
+	limitWrite(w)
+	apierror.Write(w, r, m.status, m.body)
+	flush(w)
+}
+
+// storeAttempt writes the usage row and the audit event of an attempt. The write outlives
+// the request, and a failed one is only logged: the reply has already been sent.
+func storeAttempt(ctx context.Context, recorder AttemptRecorder, logger *slog.Logger,
+	u store.UsageEvent, a store.AuditEvent,
+) {
+	if recorder == nil {
+		return
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageWriteTimeout)
+	defer cancel()
+	if err := recorder.RecordAttempt(wctx, u, a); err != nil {
+		logger.ErrorContext(ctx, "usage and audit not recorded", "request_id", u.RequestID, "error", err)
+	}
+}
+
+func invalid(param, msg string) *apierror.Error {
+	return &apierror.Error{
+		Message: msg, Type: apierror.TypeInvalidRequest, Code: apierror.CodeInvalidRequest, Param: paramPtr(param),
+	}
+}
+
+func validationFailed(param, msg string, details map[string]any) *apierror.Error {
+	return &apierror.Error{
+		Message: msg, Type: apierror.TypeInvalidRequest, Code: apierror.CodeValidationFailed,
+		Param: paramPtr(param), Details: details,
+	}
+}
+
+func paramPtr(param string) *string {
+	if param == "" {
+		return nil
+	}
+	return &param
+}
+
+func isNull(v json.RawMessage) bool {
+	return v == nil || bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+}
+
+func allDigits(s string) bool {
+	return s != "" && strings.TrimLeft(s, "0123456789") == ""
+}
+
+func firstUnknown(raw map[string]json.RawMessage, known []string) (string, bool) {
+	var unknown []string
+	for k := range raw {
+		if !slices.Contains(known, k) {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) == 0 {
+		return "", false
+	}
+	slices.Sort(unknown)
+	if unknown[0] == "" {
+		return `""`, true
+	}
+	if r := []rune(unknown[0]); len(r) > maxEcho {
+		return string(r[:maxEcho]) + "…", true
+	}
+	return unknown[0], true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	body = append(body, '\n')
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func limitWrite(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(replyWriteTimeout))
+}
+
+func flush(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).Flush()
+}
