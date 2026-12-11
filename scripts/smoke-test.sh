@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test of the local Compose stack: migrations applied, every service healthy,
 # health endpoints answer, and (with LLM_PROVIDER=mock) the worker indexes a document through
-# the gateway. Run after `docker compose up --build -d`.
+# the gateway and the internal chat route answers. Run after `docker compose up --build -d`.
 #
 # Env: SMOKE_TIMEOUT_S (180). The go-api address comes from `docker compose port`,
 # so a GO_API_HOST_PORT override in .env is picked up.
@@ -247,13 +247,88 @@ SQL
   ok "gateway recorded the embed_document calls"
 }
 
+# 6. The internal chat route answers condense and generate, and records each call. Only with
+#    the mock provider, as above. The gateway.* rows stay: audit events are append-only.
+internal_chat() {
+  local chat_workspace operation recorded step_deadline
+
+  chat_workspace="$(docker compose exec -T ai-worker python -c 'import uuid; print(uuid.uuid4())')" ||
+    fail "internal chat: could not create a workspace id"
+
+  for operation in condense generate; do
+    # From ai-worker, which has the gateway's address and the token in its environment, so the
+    # token is in no command line and no output.
+    docker compose exec -T ai-worker python -c '
+import json, os, sys, urllib.error, urllib.request, uuid
+
+workspace_id, operation = sys.argv[1:]
+body = {
+    "operation": operation,
+    "messages": [{"role": "user", "content": "smoke test " + operation}],
+    "max_output_tokens": 64,
+    "temperature": 0,
+}
+if operation == "generate":
+    body["client_metadata"] = {"sources": {"S1": {"title": "a < b & c", "size": 2**53 + 1}}}
+request = urllib.request.Request(
+    "http://%s:%s/internal/v1/chat/completions"
+    % (os.environ["AI_SERVICE_GATEWAY_HOST"], os.environ["AI_SERVICE_GATEWAY_PORT"]),
+    data=json.dumps(body).encode(),
+    headers={
+        "Authorization": "Bearer " + os.environ["AI_SERVICE_GATEWAY_SERVICE_TOKEN"],
+        "Content-Type": "application/json",
+        "X-Workspace-ID": workspace_id,
+        "X-Request-ID": str(uuid.uuid4()),
+        "X-Request-Deadline-Ms": "10000",
+    },
+)
+try:
+    with urllib.request.urlopen(request, timeout=15) as response:
+        status, answer = response.status, json.load(response)
+except urllib.error.HTTPError as error:
+    sys.exit("status %d: %s" % (error.code, error.read().decode()))
+want = {
+    "content": "Mock answer: smoke test " + operation,
+    "replayed": False,
+    "client_metadata": body.get("client_metadata"),
+}
+got = {name: answer.get(name) for name in want}
+if status != 200 or got != want:
+    sys.exit("status %d: want %s, got %s" % (status, want, answer))
+' "$chat_workspace" "$operation" ||
+      fail "internal chat: $operation failed (docker compose logs gateway)"
+    ok "gateway internal chat: $operation"
+
+    # The gateway writes the rows after its answer.
+    step_deadline=$((SECONDS + 15))
+    while :; do
+      recorded="$(
+        psql_admin -v workspace="$chat_workspace" -v operation="$operation" <<'SQL'
+SELECT count(*) FROM gateway.llm_usage_events u
+JOIN gateway.audit_events a ON a.usage_event_id = u.id
+WHERE u.workspace_id = :'workspace' AND u.operation = :'operation'
+  AND u.outcome = 'success' AND u.application_id IS NULL
+  AND a.workspace_id = u.workspace_id AND a.operation = u.operation
+  AND a.outcome = 'success' AND a.application_id IS NULL AND a.pii_mode = 'redact';
+SQL
+      )" || fail "internal chat: could not read the usage and audit rows"
+      [[ "$recorded" != 1 ]] || break
+      ((SECONDS < step_deadline)) ||
+        fail "internal chat: want 1 usage row with its audit event for $operation, got $recorded"
+      sleep 1
+    done
+    ok "gateway recorded the $operation call"
+  done
+}
+
 # Lower-cased, as the gateway does. With tr: macOS Bash 3.2 has no ${provider,,}.
 provider="$(docker compose exec -T gateway printenv LLM_PROVIDER | tr '[:upper:]' '[:lower:]')" ||
   fail "gateway: could not read LLM_PROVIDER"
 if [[ "$provider" == mock ]]; then
   index_document
+  internal_chat
 else
-  echo "skip  indexing: needs LLM_PROVIDER=mock, the gateway runs with '$provider'"
+  echo "skip  indexing and internal chat: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
 fi
 
 echo "smoke test passed"

@@ -178,6 +178,7 @@ func TestPublicHandlerRejectsInternalPaths(t *testing.T) {
 		path   string
 	}{
 		{http.MethodPost, "/internal/v1/embeddings"},
+		{http.MethodPost, "/internal/v1/chat/completions"},
 		{http.MethodGet, "/internal/health/live"},
 		{http.MethodGet, "/internal/health/ready"},
 		{http.MethodGet, "/internal"},

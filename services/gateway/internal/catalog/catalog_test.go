@@ -194,3 +194,13 @@ func TestCloud(t *testing.T) {
 		}
 	}
 }
+
+// LocalityName spells out the empty default.
+func TestLocalityName(t *testing.T) {
+	cases := map[string]string{"": LocalityLocal, LocalityLocal: LocalityLocal, LocalityCloud: LocalityCloud}
+	for in, want := range cases {
+		if got := (Entry{Locality: in}).LocalityName(); got != want {
+			t.Errorf("Entry{Locality: %q}.LocalityName() = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -44,6 +44,10 @@ gateway:
   embeddingModel: ""
   embeddingDimensions: 768
   embeddingMaxBatchSize: 64
+  # Catalog aliases for the internal chat operations (LGW-55). Empty means the gateway's
+  # default, default-chat. An alias that is not in the catalog stops the gateway at startup.
+  condenseModel: ""
+  generateModel: ""
   # Whole seconds, so the chart can add them up into the grace period
   # (llm-gateway.gatewayGracePeriodSeconds in _helpers.tpl).
   # Traefik's entry point readTimeout is 60s by default; a 59s stream passed through the

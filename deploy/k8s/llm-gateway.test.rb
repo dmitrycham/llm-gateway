@@ -308,6 +308,16 @@ test("gateway: replicas, rollout, probes and database secret") do
   assert(!cm.key?("GATEWAY_EMBEDDING_MODEL"), "GATEWAY_EMBEDDING_MODEL set when value is empty")
 end
 
+test("gateway: internal chat models are set only when their values are not empty") do
+  cm = render.config("llm-gateway-gateway")
+  assert(!cm.key?("GATEWAY_CONDENSE_MODEL"), "GATEWAY_CONDENSE_MODEL set when value is empty")
+  assert(!cm.key?("GATEWAY_GENERATE_MODEL"), "GATEWAY_GENERATE_MODEL set when value is empty")
+
+  cm = render("gateway.condenseModel" => "small", "gateway.generateModel" => "large").config("llm-gateway-gateway")
+  assert_eq(cm["GATEWAY_CONDENSE_MODEL"], "small", "GATEWAY_CONDENSE_MODEL")
+  assert_eq(cm["GATEWAY_GENERATE_MODEL"], "large", "GATEWAY_GENERATE_MODEL")
+end
+
 DB_CASES.each do |name, sets, host, port, db, sslmode, _|
   test("gateway database settings: #{name}") do
     cm = render(sets).config("llm-gateway-gateway")

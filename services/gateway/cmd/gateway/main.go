@@ -1,10 +1,12 @@
 // Command gateway is the AI Gateway service.
 //
-// It serves the health probes and the Prometheus /metrics on the internal listener
+// It serves the health probes, the Prometheus /metrics and the service-token API
+// (POST /internal/v1/embeddings and /internal/v1/chat/completions) on the internal listener
 // (:8081), and the OpenAI-compatible public listener (:8080, gateway.yaml). The public
 // listener authenticates application API keys and serves POST /v1/chat/completions, as
-// JSON or as an SSE stream. At startup it also loads the model catalog and builds the
-// provider adapters, so a bad config fails at once.
+// JSON or as an SSE stream. At startup it also loads the model catalog, builds the
+// provider adapters and resolves the models of the internal operations, so a bad config
+// fails at once.
 //
 // `gateway issue-key` creates a dev API key instead (issuekey.go).
 package main
@@ -14,10 +16,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -48,8 +52,9 @@ const (
 	// the public drain finishes, so an active /metrics scrape or probe can complete.
 	internalShutdownTimeout = 2 * time.Second
 	// Route patterns; also used as the bounded route labels in metrics.
-	chatRoute       = "POST /v1/chat/completions"
-	embeddingsRoute = "POST /internal/v1/embeddings"
+	chatRoute         = "POST /v1/chat/completions"
+	embeddingsRoute   = "POST /internal/v1/embeddings"
+	internalChatRoute = "POST /internal/v1/chat/completions"
 )
 
 // listenFunc opens the listener; tests pass one that needs no port.
@@ -106,6 +111,23 @@ func newProviders(cfg config.Config, logger *slog.Logger) (*provider.Registry, p
 	return reg, embedder, nil
 }
 
+// internalChatConfig resolves the models of condense and generate. An alias that is not in
+// the catalog is an error that names its variable.
+func internalChatConfig(cfg config.Config, models *provider.Registry) (internalapi.ChatConfig, error) {
+	condense, condenseErr := models.Resolve(cfg.CondenseModel)
+	if condenseErr != nil {
+		condenseErr = fmt.Errorf("GATEWAY_CONDENSE_MODEL: %w", condenseErr)
+	}
+	generate, generateErr := models.Resolve(cfg.GenerateModel)
+	if generateErr != nil {
+		generateErr = fmt.Errorf("GATEWAY_GENERATE_MODEL: %w", generateErr)
+	}
+	if err := errors.Join(condenseErr, generateErr); err != nil {
+		return internalapi.ChatConfig{}, err
+	}
+	return internalapi.ChatConfig{Condense: condense, Generate: generate, MaxDeadline: cfg.MaxDeadline}, nil
+}
+
 // run serves the probes until SIGTERM or SIGINT, then shuts down gracefully.
 func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) error {
 	cfg, err := config.Load(getenv)
@@ -117,6 +139,11 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	if err != nil {
 		return fmt.Errorf("models: %w", err)
 	}
+	chatCfg, err := internalChatConfig(cfg, models)
+	if err != nil {
+		return fmt.Errorf("models: %w", err)
+	}
+	logger.Info("internal chat", "condense_model", cfg.CondenseModel, "generate_model", cfg.GenerateModel)
 	if cfg.ServiceToken == "" {
 		logger.Warn("GATEWAY_SERVICE_TOKEN is not set: /internal/v1/* will reject all requests")
 	}
@@ -163,15 +190,18 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 		draining     atomic.Bool
 	)
 	m := metrics.New()
-	embeddings := internalapi.NewEmbeddings(embedder, internalapi.EmbeddingConfig{
-		ProviderName: cfg.LLMProvider,
-		Model:        cfg.EmbeddingModel,
-		Dimensions:   cfg.EmbeddingDimensions,
-		MaxBatchSize: cfg.EmbeddingMaxBatchSize,
-		MaxDeadline:  cfg.MaxDeadline,
-	}, db, m, logger)
+	internalRoutes := map[string]http.Handler{
+		embeddingsRoute: internalapi.NewEmbeddings(embedder, internalapi.EmbeddingConfig{
+			ProviderName: cfg.LLMProvider,
+			Model:        cfg.EmbeddingModel,
+			Dimensions:   cfg.EmbeddingDimensions,
+			MaxBatchSize: cfg.EmbeddingMaxBatchSize,
+			MaxDeadline:  cfg.MaxDeadline,
+		}, db, m, logger),
+		internalChatRoute: internalapi.NewChat(chatCfg, db, m, logger),
+	}
 	internalSrv := newServer(internalHandlerWithDrain(
-		health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), embeddings, cfg.ServiceToken, m,
+		health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), internalRoutes, cfg.ServiceToken, m,
 		shuttingDown.Load, draining.Load),
 		logger)
 	publicSrv := newServer(closeWhenShuttingDown(shuttingDown.Load,
@@ -265,31 +295,33 @@ func internalHandler(postgres health.Check, m *metrics.Metrics, shuttingDown fun
 }
 
 // internalHandlerWithAPI serves the internal listener without drain rejection (used by tests).
-func internalHandlerWithAPI(postgres health.Check, embeddings http.Handler, serviceToken string,
+func internalHandlerWithAPI(postgres health.Check, routes map[string]http.Handler, serviceToken string,
 	m *metrics.Metrics, shuttingDown func() bool,
 ) http.Handler {
-	return internalHandlerWithDrain(postgres, embeddings, serviceToken, m, shuttingDown, nil)
+	return internalHandlerWithDrain(postgres, routes, serviceToken, m, shuttingDown, nil)
 }
 
 // internalHandlerWithDrain serves the internal listener: unauthenticated probes and /metrics
-// (ADR-011: metrics are never on the public listener), plus /internal/v1/* authenticated
-// by serviceToken. Readiness fails once shuttingDown reports true; once draining reports
-// true, new /internal/v1/* requests are rejected with 503 retryable while probes and
-// /metrics keep answering.
-func internalHandlerWithDrain(postgres health.Check, embeddings http.Handler, serviceToken string,
+// (ADR-011: metrics are never on the public listener), plus the /internal/v1/* routes
+// (route pattern to handler; none when empty) authenticated by serviceToken. Readiness
+// fails once shuttingDown reports true; once draining reports true, new /internal/v1/*
+// requests are rejected with 503 retryable while probes and /metrics keep answering.
+func internalHandlerWithDrain(postgres health.Check, routes map[string]http.Handler, serviceToken string,
 	m *metrics.Metrics, shuttingDown, draining func() bool,
 ) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m.Handler())
-	if embeddings != nil {
+	if len(routes) > 0 {
 		v1Mux := http.NewServeMux()
-		v1Mux.Handle(embeddingsRoute, embeddings)
+		for pattern, h := range routes {
+			v1Mux.Handle(pattern, h)
+		}
 		v1 := http.Handler(v1Mux)
 		if draining != nil {
 			v1 = rejectWhenDraining(draining, v1)
 		}
 		v1 = internalapi.Arrival(requestid.Middleware(auth.ServiceTokenMiddleware(serviceToken)(v1)))
-		v1 = m.Middleware(metrics.Routes(v1Mux, embeddingsRoute), v1)
+		v1 = m.Middleware(metrics.Routes(v1Mux, slices.Collect(maps.Keys(routes))...), v1)
 		v1 = closeWhenShuttingDown(shuttingDown, v1)
 		mux.Handle("/internal/v1/", v1)
 	}

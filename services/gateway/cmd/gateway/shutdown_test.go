@@ -812,7 +812,8 @@ func TestShutdownDrainsInFlightInternalEmbeddingsWhenPublicIdle(t *testing.T) {
 	})
 	internalLn, publicLn := newPipeListener(), newPipeListener()
 	internalSrv := newServer(internalHandlerWithAPI(
-		func(context.Context) bool { return true }, embHandler, serviceToken, m, shuttingDown.Load,
+		func(context.Context) bool { return true }, map[string]http.Handler{embeddingsRoute: embHandler},
+		serviceToken, m, shuttingDown.Load,
 	), slog.New(slog.DiscardHandler))
 	publicSrv := newServer(http.NewServeMux(), slog.New(slog.DiscardHandler))
 
@@ -923,8 +924,8 @@ func TestShutdownRejectsNewInternalEmbeddingsWhilePublicDrains(t *testing.T) {
 
 	internalLn, publicLn := newPipeListener(), newPipeListener()
 	internalSrv := newServer(internalHandlerWithDrain(
-		func(context.Context) bool { return true }, embHandler, serviceToken, m,
-		shuttingDown.Load, draining.Load,
+		func(context.Context) bool { return true }, map[string]http.Handler{embeddingsRoute: embHandler},
+		serviceToken, m, shuttingDown.Load, draining.Load,
 	), slog.New(slog.DiscardHandler))
 	publicMux := http.NewServeMux()
 	publicMux.HandleFunc(chatRoute, func(w http.ResponseWriter, _ *http.Request) {

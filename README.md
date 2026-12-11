@@ -147,7 +147,14 @@ make smoke                    # scripts/smoke-test.sh
     and the indexing worker (ADR-003). Required headers: `X-Workspace-ID`, `X-Request-ID`,
     `X-Request-Deadline-Ms` (`0` returns `504 timeout` immediately without a provider call).
     No fallback to another embedding model (`503 provider_unavailable` on outage).
-  - Gateway env vars for the internal listener and embeddings:
+  - `POST /internal/v1/chat/completions` serves `condense` and `generate` for `ai-service`
+    (ADR-003), without streaming. It needs the same three headers. The gateway picks the model
+    by operation; the caller cannot.
+  - Idempotency on that route: `X-Idempotency-Key-Hash` and `X-Idempotency-Request-Hash` are
+    accepted only with `generate` and only together (`400 invalid_request` otherwise). Until
+    LGW-60 they are checked but **nothing is stored or replayed**, so a retry with the same key
+    makes a second model call.
+  - Gateway env vars for the internal listener:
     - `GATEWAY_SERVICE_TOKEN`: static bearer token for `/internal/v1/*` (required in Compose;
       in k3s, mounted from Secret `llm-gateway-service-token`, key `token`).
     - `GATEWAY_EMBEDDING_MODEL`: provider model name (default `nomic-embed-text` for `ollama`,
@@ -155,6 +162,10 @@ make smoke                    # scripts/smoke-test.sh
     - `GATEWAY_EMBEDDING_DIMENSIONS`: expected vector dimension (default `768`, range `1..16000`).
     - `GATEWAY_EMBEDDING_MAX_BATCH_SIZE`: maximum texts per request (default `64`; above it
       returns `422 validation_failed`).
+    - `GATEWAY_CONDENSE_MODEL`, `GATEWAY_GENERATE_MODEL`: the model of each chat operation, as a
+      catalog alias, not a provider model name (default `default-chat`). An alias that is not in
+      the catalog stops the gateway at startup, so with a custom `GATEWAY_MODEL_CATALOG` that has
+      no `default-chat`, set both.
 - Personal data (ADR-016): for catalog entries with `"locality": "cloud"`, the
   application's `pii_mode` applies to message text. `redact` replaces email addresses,
   phone numbers, card numbers and IBANs with placeholders such as `[EMAIL_1]` before the
@@ -170,6 +181,10 @@ make smoke                    # scripts/smoke-test.sh
   ```
 
   The echoed answer contains `[EMAIL_1]` instead of the address.
+
+  Internal chat calls (`condense`, `generate`) have no application, so they always use `redact`
+  for cloud models. Contact details in the source documents are replaced too: a cloud answer may
+  say `[PHONE_1]`, and a query condensed by a cloud model may hold a placeholder.
 - `docker compose down` keeps the data. `docker compose down -v` is **destructive**: it
   deletes the database volume and the `documents` volume with the source files. Roles and
   their passwords are created only on the first start of an empty database volume.
