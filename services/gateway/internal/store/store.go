@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -54,6 +55,25 @@ type UsageEvent struct {
 	// PIIRedactions are the redaction counts by type; nil (NULL) when redaction did not
 	// apply, empty when it applied and found nothing (ADR-016).
 	PIIRedactions pii.Counts
+	// Token counts as the provider reported them (migration 000006). InputTokens excludes
+	// the cache tokens: the total input is InputTokens + CacheWriteTokens + CacheReadTokens
+	// (spec §6.3). A failed attempt stores zeros.
+	InputTokens      int32
+	OutputTokens     int32
+	CacheWriteTokens int32
+	CacheReadTokens  int32
+	// UsageSource is provider, estimated or unknown (ADR-013); empty is stored as unknown,
+	// and zeros with unknown mean "not reported", never a count.
+	UsageSource string
+}
+
+// UsageSourceUnknown is the stored usage_source of an attempt without reported counts.
+const UsageSourceUnknown = "unknown"
+
+// ClampTokens converts a token count to the int32 of the usage columns: negative values
+// become 0 and values above MaxInt32 are clamped, never wrapped.
+func ClampTokens(n int) int32 {
+	return int32(min(max(n, 0), math.MaxInt32)) //nolint:gosec // clamped to the int32 range
 }
 
 // OutcomeBlocked marks a request that a policy refused before any provider attempt. It
@@ -249,13 +269,19 @@ func insertUsageEvent(ctx context.Context, db execer, e UsageEvent) (uuid.UUID, 
 		js := string(b)
 		redactions = &js
 	}
+	source := e.UsageSource
+	if source == "" {
+		source = UsageSourceUnknown
+	}
 	if _, err := db.Exec(ctx, `
 		INSERT INTO gateway.llm_usage_events
 			(id, workspace_id, application_id, request_id, operation, provider, model,
-			 attempt, latency_ms, outcome, error_code, pii_redactions)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)`,
+			 attempt, latency_ms, outcome, error_code, pii_redactions,
+			 input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usage_source)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17)`,
 		id, e.WorkspaceID, e.ApplicationID, e.RequestID, e.Operation, e.Provider, e.Model,
 		e.Attempt, e.LatencyMs, e.Outcome, errorCode, redactions,
+		e.InputTokens, e.OutputTokens, e.CacheWriteTokens, e.CacheReadTokens, source,
 	); err != nil {
 		return uuid.Nil, fmt.Errorf("store: insert usage event: %w", err)
 	}

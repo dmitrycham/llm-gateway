@@ -110,7 +110,9 @@ make smoke                    # scripts/smoke-test.sh
     `mock-broken-stream`, `mock-error` and `mock-cloud` (the echo model marked as a cloud
     model, for the personal-data policy). The gateway logs a warning while it is active.
 
-  `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead.
+  `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead. With
+  `GATEWAY_ANTHROPIC_API_KEY` set, either catalog also gets the `claude` alias (see
+  "Claude API" below).
 - Indexing: `ai-worker` takes jobs from the queue in PostgreSQL, reads the source files from
   the `documents` volume (`ai-service` writes them there), and embeds the chunks through the
   gateway. `LLM_PROVIDER` also picks its embedding profile; with `ollama`, pull the model once
@@ -190,6 +192,170 @@ make smoke                    # scripts/smoke-test.sh
   their passwords are created only on the first start of an empty database volume.
 - The `events` profile is reserved for Stage 7.
 
+### Claude API
+
+The gateway calls the Claude API through the official Go SDK
+(`services/gateway/internal/provider/anthropic`, provider name `anthropic`). It serves the
+public `/v1/chat/completions` (plain and streaming) and the internal chat route. One attempt
+per request: no retries and no fallback yet (the SDK's own retries are off).
+
+| Variable                     | Default                     | Meaning                                                                 |
+|------------------------------|-----------------------------|-------------------------------------------------------------------------|
+| `GATEWAY_ANTHROPIC_API_KEY`  | empty                       | Turns Claude on. A secret: only in `.env` (Compose) or a Secret (k3s).  |
+| `GATEWAY_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Absolute http(s) URL; another value is logged as a warning at startup. A real key (starts with `sk-ant-`) goes only to an `https://` URL or a loopback host (`localhost`, `127.0.0.0/8`, `::1`); `http://` to another host stops the gateway at startup. Placeholder keys (the mock's, `ollama`) may use `http://` to any host. |
+| `GATEWAY_ANTHROPIC_MODEL`    | empty (`claude-opus-5-5`)   | Replaces the model of the embedded `claude` entry only.                 |
+
+- With the key set, the embedded entry
+  (`services/gateway/internal/catalog/anthropic.json`) adds the alias `claude`:
+  Claude Opus 5.5, effort `medium`, `default_max_output_tokens` 16000, `locality: cloud`.
+  `default-chat` and `LLM_PROVIDER` do not change. To send the RAG answers to Claude, set
+  `GATEWAY_GENERATE_MODEL=claude`. Without the key, `claude` is an unknown model and the
+  gateway behaves as before.
+- A custom catalog (`GATEWAY_MODEL_CATALOG`) may hold its own `anthropic` entries; then
+  `claude` is not added, and `GATEWAY_ANTHROPIC_MODEL` does not apply. Rules for `anthropic`
+  entries, checked at startup:
+  - `default_max_output_tokens` is required (at least 1). The Claude API requires
+    `max_tokens`; this is sent when the client sets none. Other entries may set it (at least
+    1); their adapters ignore it for now.
+  - `capabilities` may hold only `stop`. The Claude API rejects `temperature`, `top_p`, the
+    penalties and `seed`, and has no message `name`.
+  - `reasoning_effort` is one of `low`, `medium`, `high`, `xhigh`, `max` (Claude's `effort`);
+    `none` and `minimal` are errors.
+  - `locality` must be `cloud`, written out: an empty locality means local, and a local entry
+    would skip the personal-data policy (ADR-016).
+  - An `anthropic` entry without `GATEWAY_ANTHROPIC_API_KEY` stops the gateway at startup with
+    an error that names the variable and the aliases. A custom catalog with its own `claude`
+    alias but no `anthropic` entry, plus the key, is a duplicate-alias error.
+- Requests: `system` and `developer` messages become the top-level system prompt, joined with
+  a blank line, in order. A request with `temperature`, `top_p`, the penalties, `seed` or a
+  message `name` gets `400 unsupported_parameter` before any call. A request whose last
+  message is `assistant` (prefill), or that has no `user` or `assistant` message, is refused
+  by the Claude API with `400`, which the gateway returns as `502 provider_error`.
+- Responses: thinking is never returned; its tokens count in `completion_tokens`. Stop
+  reasons: `end_turn` and `stop_sequence` → `stop`; `max_tokens` and
+  `model_context_window_exceeded` → `length`; `refusal` → `content_filter`. Anything else
+  (`tool_use`, `pause_turn`, an unknown reason, a tool block) is a `provider_error`.
+- `claude` is a cloud model, so its requests are redacted by the application's `pii_mode`
+  (ADR-016), and always on the internal route.
+- The key goes only into the SDK's `Authorization` header. It never appears in a log line, an
+  error message or body, or a metric label. The SDK reads no `ANTHROPIC_*` environment
+  variable (the client is built without environment defaults).
+
+Errors (both routes; the provider's status is never passed through):
+
+| Claude API                                      | Gateway reply                                                  |
+|-------------------------------------------------|----------------------------------------------------------------|
+| `429 rate_limit_error`                          | `429 rate_limited`, `Retry-After` from the provider            |
+| `500` and other `5xx`                           | `503 provider_unavailable`, `retryable: false`                 |
+| `529 overloaded_error`                          | `503 provider_unavailable`, `retryable: true` (refused before any work, not billed) |
+| `401`, `403`                                    | `502 provider_error` (the gateway's credentials were rejected) |
+| `400`, `404`, `413`, other `4xx`                | `502 provider_error`                                           |
+| error event or cut before the first chunk       | as its type (`overloaded_error`: `503`, `retryable: true`); a cut: `502 provider_error` |
+| error event or cut after the first chunk        | the stream ends without `finish_reason` and `[DONE]`           |
+| deadline                                        | `504 timeout`                                                  |
+| connection failure                              | `503 provider_unavailable`, `retryable` only when it never connected |
+
+Tokens: every usage row (`gateway.llm_usage_events`, migration `000006`) stores
+`input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens` and
+`usage_source` (`provider`, `estimated` for the mock, `unknown`), for every provider and for
+embeddings. `input_tokens` excludes the cache tokens; zeros with `unknown` mean "not
+reported", as on every failed attempt. The public `prompt_tokens` is the whole input,
+`input + cache_write + cache_read`, as OpenAI counts cached tokens inside `prompt_tokens`. The
+internal route returns the four counts apart. The gateway sends no `cache_control` yet, so the
+cache counts are normally zero.
+
+Mock Claude server (`services/gateway/internal/provider/anthropic/anthropictest`, binary
+`cmd/mockclaude`, Compose profile `mock-claude`): the text of the last user message picks the
+scenario. Plain text gets `Mock answer: <text>` with usage 11 / 5 / 7 / 13 (input, cache
+write, cache read, output); `mock:<name>` gives a fault, such as `mock:status-429`,
+`mock:status-500`, `mock:status-529`, `mock:status-401`, `mock:status-400`,
+`mock:cut-before-first`, `mock:cut-after-first`, `mock:error-before-first`,
+`mock:error-after-first`, `mock:no-stop`, `mock:stop-sequence`, `mock:max-tokens`,
+`mock:context-window`, `mock:refusal`, `mock:pause-turn`, `mock:tool-use` and `mock:slow`. It is
+for tests only and never in the gateway image or the Helm chart.
+
+```sh
+COMPOSE_PROFILES=mock-claude GATEWAY_ANTHROPIC_API_KEY=mock-key-not-secret \
+  GATEWAY_ANTHROPIC_BASE_URL=http://mock-claude:8080 LLM_PROVIDER=mock docker compose up --build -d
+SMOKE_CLAUDE=mock COMPOSE_PROFILES=mock-claude make smoke
+```
+
+On k3s, `gateway.anthropic.apiKeySecret` names a Secret with the key under `api-key`, and
+`gateway.anthropic.baseURL` sets the base URL; both are empty (Claude off) by default.
+
+### Manual smoke test of the Claude adapter
+
+Run by hand, never in CI. Two variants; the first one is free.
+
+**Local Ollama (the default way).** Ollama serves the Anthropic Messages API on
+`/v1/messages` and accepts any non-empty key, so the `claude` alias goes through the real
+Claude adapter to `qwen3.5:4b`. It needs an Ollama version with that endpoint. Check the
+version, then the endpoint:
+
+```sh
+ollama --version
+curl -sS http://127.0.0.1:11434/v1/messages -H 'Content-Type: application/json' \
+  -H 'x-api-key: ollama' -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"qwen3.5:4b","max_tokens":4096,"messages":[{"role":"user","content":"Say hi"}]}'
+```
+
+A JSON message with `"type":"message"` means it works; a `404` means Ollama is too old. Put
+these lines into `.env`:
+
+```sh
+GATEWAY_ANTHROPIC_API_KEY=ollama
+GATEWAY_ANTHROPIC_BASE_URL=http://host.docker.internal:11434
+GATEWAY_ANTHROPIC_MODEL=qwen3.5:4b
+```
+
+Start the stack and make a plain and a streaming call:
+
+```sh
+docker compose up --build -d
+KEY=$(make -s dev-key NAME=claude-smoke)
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"claude","max_tokens":4096,"messages":[{"role":"user","content":"Name three primes."}]}'
+curl -sSN http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"claude","max_tokens":4096,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"Name three primes."}]}'
+```
+
+The first call loads the model and can take a minute. `qwen3.5:4b` thinks first, so keep
+`max_tokens` high: with a small one it spends everything on thinking and answers with empty
+content and `finish_reason: length`. Then check the usage rows: `provider` `anthropic`,
+`model` `qwen3.5:4b`, input and output tokens from Ollama, cache tokens `0`, `usage_source`
+`provider`:
+
+```sh
+docker compose exec postgres psql -U postgres -d llm_gateway -c \
+  "SELECT provider, model, outcome, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usage_source FROM gateway.llm_usage_events WHERE provider = 'anthropic' ORDER BY created_at DESC LIMIT 2"
+```
+
+The `claude` entry is `cloud`, so the text is redacted even though it stays on this machine.
+Ollama reports no cache tokens, maps only some stop reasons and treats effort names its own
+way, so the mock remains the test of those parts. Then run the adapter's live test (one plain
+and one streaming call, `GATEWAY_ANTHROPIC_LIVE_KEY` defaults to `ollama`):
+
+```sh
+cd services/gateway
+GATEWAY_ANTHROPIC_LIVE_URL=http://127.0.0.1:11434 GATEWAY_ANTHROPIC_LIVE_MODEL=qwen3.5:4b \
+  go test ./internal/provider/anthropic -run Live -count=1 -v
+```
+
+**Real Claude API (optional, costs money).** Put only `GATEWAY_ANTHROPIC_API_KEY=<your key>`
+into `.env` (never on a command line or in a commit), leave the base URL and the model unset,
+recreate the gateway (`docker compose up -d gateway`), and make the same calls and checks
+without `max_tokens`. Non-zero cache tokens appear only once prompt caching exists. For the
+live test (in `services/gateway`; the model defaults to the embedded `claude` entry's), read
+the key without echoing it, so it stays out of the shell history:
+
+```sh
+read -rs GATEWAY_ANTHROPIC_LIVE_KEY && export GATEWAY_ANTHROPIC_LIVE_KEY
+GATEWAY_ANTHROPIC_LIVE_URL=https://api.anthropic.com go test ./internal/provider/anthropic -run Live -count=1 -v
+unset GATEWAY_ANTHROPIC_LIVE_KEY
+```
+
 ### API docs (Swagger UI, dev only)
 
 ```sh
@@ -222,19 +388,25 @@ provider breaks and an invalid key. On the broken stream, `finalChatCompletion()
 `chat.completions.stream()` helper rejects with "missing finish_reason". A raw
 `create({ stream: true })` loop just ends without an error, so such clients must check
 `finish_reason` themselves.
-CI runs the test in `make e2e` on the mock provider. Env:
+CI runs the test in `make e2e` on the mock provider. A second group runs the same contract
+for the `claude` alias through the real Claude adapter against the mock Claude API (see
+"Claude API"): a plain request and a stream with `include_usage` (`prompt_tokens` 23 with the
+cache tokens), a stream cut after the first chunk, a cut and an overloaded error before it
+(`502`, and `503` with `retryable: true`), and a `429` with `Retry-After: 7`. Env:
 
 | Variable           | Default                    | Meaning                                                        |
 |--------------------|----------------------------|----------------------------------------------------------------|
 | `GATEWAY_API_KEY`  | none                       | dev key; without it the test is skipped (fails in CI)          |
 | `GATEWAY_BASE_URL` | `http://127.0.0.1:8080/v1` | the gateway's OpenAI base URL                                  |
 | `GATEWAY_PROVIDER` | `mock`                     | the stack's `LLM_PROVIDER`; set `ollama` for the default stack |
+| `GATEWAY_CLAUDE`   | none                       | `mock` runs the `claude` group; unset skips it (fails in CI)   |
 
-Against the mock provider, as in CI:
+Against the mock provider and the mock Claude API, as in CI:
 
 ```sh
-LLM_PROVIDER=mock docker compose up --build -d
-GATEWAY_API_KEY=$(make -s dev-key NAME=sdk) make sdk-test
+COMPOSE_PROFILES=mock-claude GATEWAY_ANTHROPIC_API_KEY=mock-key-not-secret \
+  GATEWAY_ANTHROPIC_BASE_URL=http://mock-claude:8080 LLM_PROVIDER=mock docker compose up --build -d
+GATEWAY_API_KEY=$(make -s dev-key NAME=sdk) GATEWAY_CLAUDE=mock make sdk-test
 ```
 
 Against local Ollama (`ollama serve` with `qwen3.5:4b` pulled; `LLM_PROVIDER` unset or

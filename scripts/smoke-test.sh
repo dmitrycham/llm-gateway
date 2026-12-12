@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Smoke test of the local Compose stack: migrations applied, every service healthy,
 # health endpoints answer, and (with LLM_PROVIDER=mock) the worker indexes a document through
-# the gateway and the internal chat route answers. Run after `docker compose up --build -d`.
+# the gateway and the internal chat route answers. With SMOKE_CLAUDE=mock, the claude alias
+# answers through the Claude adapter and the mock Claude API (compose profile mock-claude).
+# Run after `docker compose up --build -d`.
 #
-# Env: SMOKE_TIMEOUT_S (180). The go-api address comes from `docker compose port`,
-# so a GO_API_HOST_PORT override in .env is picked up.
+# Env: SMOKE_TIMEOUT_S (180); SMOKE_CLAUDE (mock, or empty to skip the claude step). The
+# go-api address comes from `docker compose port`, so a GO_API_HOST_PORT override in .env is
+# picked up.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -42,14 +45,19 @@ psql_admin() {
 }
 
 headers=""
+# The claude step's Authorization header, in a file so the key is in no command line.
+auth_header=""
 # Set once the indexing step (5) has something to clean up.
 workspace_id=""
 document_path=""
+# The workspace of the internal chat step (6); the claude step (7) reads its usage rows.
+chat_workspace=""
 
 # Runs on every exit and keeps the exit code. The gateway's usage rows stay: audit events
 # reference them.
 cleanup() {
   [[ -z "$headers" ]] || rm -f "$headers"
+  [[ -z "$auth_header" ]] || rm -f "$auth_header"
   [[ -n "$workspace_id" ]] || return 0
   docker compose exec -T ai-service rm -f "$document_path" ||
     echo "could not delete $document_path in ai-service" >&2
@@ -250,7 +258,7 @@ SQL
 # 6. The internal chat route answers condense and generate, and records each call. Only with
 #    the mock provider, as above. The gateway.* rows stay: audit events are append-only.
 internal_chat() {
-  local chat_workspace operation recorded step_deadline
+  local operation recorded step_deadline
 
   chat_workspace="$(docker compose exec -T ai-worker python -c 'import uuid; print(uuid.uuid4())')" ||
     fail "internal chat: could not create a workspace id"
@@ -321,6 +329,59 @@ SQL
   done
 }
 
+# 7. The claude alias: one regular call through the Claude adapter to the mock Claude API.
+#    Its usage row holds the mock's counts, the cache tokens apart from input_tokens; the
+#    answer's prompt_tokens includes them (11 + 5 + 7). The usage rows of the mock adapter
+#    (step 6) carry its estimated counts.
+claude_chat() {
+  local key body request_id row step_deadline
+
+  # A throwaway key of its own application; issue-key prints it alone on stdout.
+  key="$(docker compose exec -T gateway gateway issue-key --name smoke-claude)" ||
+    fail "claude: could not issue an API key"
+  auth_header="$(mktemp)"
+  printf 'Authorization: Bearer %s\n' "$key" >"$auth_header"
+  key=""
+
+  body="$(curl -fsS --max-time 30 -D "$headers" -H @"$auth_header" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"claude","messages":[{"role":"user","content":"smoke test claude"}]}' \
+    "http://$gateway_addr/v1/chat/completions")" ||
+    fail "claude: POST /v1/chat/completions failed (docker compose logs gateway mock-claude)"
+  expect "gateway claude answer" "$body" '"content":"Mock answer: smoke test claude"'
+  expect "gateway claude prompt_tokens" "$body" '"prompt_tokens":23'
+  request_id="$(grep -i '^x-request-id: ' "$headers" | head -n 1 | cut -d ' ' -f 2 | tr -d '\r')"
+  [[ -n "$request_id" ]] || fail "claude: no X-Request-ID header"
+
+  # The gateway writes the usage row after its answer.
+  step_deadline=$((SECONDS + 15))
+  while :; do
+    row="$(
+      psql_admin -v request="$request_id" <<'SQL'
+SELECT input_tokens, cache_write_tokens, cache_read_tokens, output_tokens, usage_source
+FROM gateway.llm_usage_events
+WHERE request_id = :'request' AND provider = 'anthropic' AND outcome = 'success';
+SQL
+    )" || fail "claude: could not read gateway.llm_usage_events"
+    [[ "$row" != '11|5|7|13|provider' ]] || break
+    ((SECONDS < step_deadline)) ||
+      fail "claude: want the usage row 11|5|7|13|provider (input|cache_write|cache_read|output|source), got '$row'"
+    sleep 1
+  done
+  ok "gateway recorded the claude call with its token counts"
+
+  [[ -n "$chat_workspace" ]] || return 0
+  row="$(
+    psql_admin -v workspace="$chat_workspace" <<'SQL'
+SELECT count(*) FROM gateway.llm_usage_events
+WHERE workspace_id = :'workspace' AND provider = 'mock' AND outcome = 'success'
+  AND usage_source = 'estimated' AND input_tokens > 0;
+SQL
+  )" || fail "claude: could not read the usage rows of the internal chat step"
+  ((row >= 1)) || fail "internal chat: no mock usage row with usage_source estimated and input_tokens > 0"
+  ok "gateway recorded the mock adapter's estimated token counts"
+}
+
 # Lower-cased, as the gateway does. With tr: macOS Bash 3.2 has no ${provider,,}.
 provider="$(docker compose exec -T gateway printenv LLM_PROVIDER | tr '[:upper:]' '[:lower:]')" ||
   fail "gateway: could not read LLM_PROVIDER"
@@ -329,6 +390,12 @@ if [[ "$provider" == mock ]]; then
   internal_chat
 else
   echo "skip  indexing and internal chat: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
+fi
+
+if [[ "${SMOKE_CLAUDE:-}" == mock ]]; then
+  claude_chat
+else
+  echo "skip  claude: needs SMOKE_CLAUDE=mock and the mock-claude profile (README \"Claude API\")"
 fi
 
 echo "smoke test passed"

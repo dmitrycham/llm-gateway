@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
 	"strconv"
@@ -21,11 +22,13 @@ const (
 	// DefaultDatabaseURL has no password: pgx reads it from PGPASSWORD, so it never appears
 	// in a URL that an error message might print. connect_timeout: pgx has no default
 	// dial timeout, and an unreachable database must not hang requests.
-	DefaultDatabaseURL    = "postgres://gateway_service@postgres:5432/llm_gateway?sslmode=disable&connect_timeout=3"
-	DefaultPostgresAddr   = "postgres:5432"
-	DefaultLLMProvider    = catalog.ProviderOllama
-	DefaultOllamaBaseURL  = "http://host.docker.internal:11434"
-	DefaultMockChunkDelay = 20 * time.Millisecond
+	DefaultDatabaseURL   = "postgres://gateway_service@postgres:5432/llm_gateway?sslmode=disable&connect_timeout=3"
+	DefaultPostgresAddr  = "postgres:5432"
+	DefaultLLMProvider   = catalog.ProviderOllama
+	DefaultOllamaBaseURL = "http://host.docker.internal:11434"
+	// DefaultAnthropicBaseURL is the Claude API.
+	DefaultAnthropicBaseURL = "https://api.anthropic.com"
+	DefaultMockChunkDelay   = 20 * time.Millisecond
 	// DefaultMaxDeadline is enough for a small local model; spec §10 sets no value yet.
 	DefaultMaxDeadline = 60 * time.Second
 	// DefaultShutdownDelay is how long the public listener stays open after readiness
@@ -64,6 +67,19 @@ type Config struct {
 	// OllamaBaseURL is the Ollama server (GATEWAY_OLLAMA_BASE_URL). Ollama runs on the
 	// host, because Docker on a Mac has no Metal GPU.
 	OllamaBaseURL string
+	// AnthropicAPIKey is the Claude API key (GATEWAY_ANTHROPIC_API_KEY). When it is set,
+	// the anthropic adapter is built and the embedded claude entry is added to the catalog.
+	// SECRET: never log, print or format it, nor the whole Config, which holds it.
+	// Load trims it: blanks around a header value are dropped on the wire, so the
+	// plaintext check must see the key as sent, and a key of only blanks counts as unset.
+	AnthropicAPIKey string
+	// AnthropicBaseURL is the Claude API, or a compatible server such as the mock or
+	// Ollama's /v1/messages (GATEWAY_ANTHROPIC_BASE_URL).
+	AnthropicBaseURL string
+	// AnthropicModel replaces the provider model of the embedded claude entry
+	// (GATEWAY_ANTHROPIC_MODEL); empty keeps the embedded one. It does not apply to the
+	// anthropic entries of a custom catalog.
+	AnthropicModel string
 	// MockChunkDelay is the mock adapter's delay before each chunk
 	// (GATEWAY_MOCK_CHUNK_DELAY, a Go duration such as "20ms"; 0 disables it).
 	MockChunkDelay time.Duration
@@ -111,6 +127,9 @@ func Load(getenv func(string) string) (Config, error) {
 		LLMProvider:           llmProvider,
 		ModelCatalog:          getenv("GATEWAY_MODEL_CATALOG"),
 		OllamaBaseURL:         or(getenv("GATEWAY_OLLAMA_BASE_URL"), DefaultOllamaBaseURL),
+		AnthropicAPIKey:       strings.TrimSpace(getenv("GATEWAY_ANTHROPIC_API_KEY")),
+		AnthropicBaseURL:      or(getenv("GATEWAY_ANTHROPIC_BASE_URL"), DefaultAnthropicBaseURL),
+		AnthropicModel:        getenv("GATEWAY_ANTHROPIC_MODEL"),
 		MockChunkDelay:        DefaultMockChunkDelay,
 		MaxDeadline:           DefaultMaxDeadline,
 		ShutdownDelay:         DefaultShutdownDelay,
@@ -123,11 +142,19 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	var errs []error
 
-	if !slices.Contains(catalog.Providers, cfg.LLMProvider) {
-		errs = append(errs, fmt.Errorf("LLM_PROVIDER: want one of %v, got %q", catalog.Providers, cfg.LLMProvider))
+	// Only the providers with a whole embedded catalog: anthropic is turned on by its key.
+	if !slices.Contains(catalog.EmbeddedCatalogs, cfg.LLMProvider) {
+		errs = append(errs, fmt.Errorf("LLM_PROVIDER: want one of %v, got %q", catalog.EmbeddedCatalogs, cfg.LLMProvider))
 	}
-	if u, err := url.Parse(cfg.OllamaBaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if !absoluteHTTPURL(cfg.OllamaBaseURL) {
 		errs = append(errs, fmt.Errorf("GATEWAY_OLLAMA_BASE_URL: want an absolute http(s) URL, got %q", cfg.OllamaBaseURL))
+	}
+	if !absoluteHTTPURL(cfg.AnthropicBaseURL) {
+		errs = append(errs, fmt.Errorf("GATEWAY_ANTHROPIC_BASE_URL: want an absolute http(s) URL, got %q", cfg.AnthropicBaseURL))
+	} else if plaintextRealKey(cfg.AnthropicBaseURL, cfg.AnthropicAPIKey) {
+		// The message names neither the key nor anything taken from it.
+		errs = append(errs, fmt.Errorf("GATEWAY_ANTHROPIC_BASE_URL: an Anthropic API key (%s...) is sent only over https "+
+			"or to a loopback host, got %q", anthropicKeyPrefix, cfg.AnthropicBaseURL))
 	}
 	// The parse error is not wrapped: it may quote the URL, and a URL can hold a password.
 	if store.ParseDSN(cfg.DatabaseURL) != nil {
@@ -194,6 +221,35 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// absoluteHTTPURL reports whether v is an absolute http or https URL with a host.
+func absoluteHTTPURL(v string) bool {
+	u, err := url.Parse(v)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// anthropicKeyPrefix starts every real Anthropic API key. Placeholder keys, such as the
+// mock's or the one local Ollama accepts, do not have it.
+const anthropicKeyPrefix = "sk-ant-"
+
+// plaintextRealKey reports a real Anthropic key that would travel in cleartext: an http
+// URL whose host is not loopback. Placeholder keys may use http to any host, so the mock
+// (http://mock-claude:8080) and local Ollama (http://host.docker.internal:11434) work.
+func plaintextRealKey(baseURL, apiKey string) bool {
+	if !strings.HasPrefix(apiKey, anthropicKeyPrefix) {
+		return false
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
 }
 
 func or(v, fallback string) string {

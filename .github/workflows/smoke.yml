@@ -22,6 +22,10 @@ jobs:
     name: Compose smoke test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The mock Claude API (compose.yaml mock-claude) for the claude alias. Job-wide, so every
+    # docker compose command of the job (logs, down) sees the service too.
+    env:
+      COMPOSE_PROFILES: mock-claude
     steps:
       # Pinned to a commit: a moved tag cannot change what runs here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,13 +37,19 @@ jobs:
         run: cp .env.example .env
 
       # The mock adapter: no Ollama in CI, and its broken-stream alias drives the SDK test.
+      # The claude alias goes through the real Claude adapter to the mock Claude API; the
+      # key is a placeholder that the mock accepts, not a secret.
       - name: Start the stack
         run: docker compose up --build --detach
         env:
           LLM_PROVIDER: mock
+          GATEWAY_ANTHROPIC_API_KEY: mock-key-not-secret
+          GATEWAY_ANTHROPIC_BASE_URL: http://mock-claude:8080
 
       - name: Smoke test
         run: scripts/smoke-test.sh
+        env:
+          SMOKE_CLAUDE: mock
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -58,6 +68,8 @@ jobs:
       # API tests only for now, so no browser download (web/playwright.config.ts).
       - name: E2E tests
         run: make e2e
+        env:
+          GATEWAY_CLAUDE: mock
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
