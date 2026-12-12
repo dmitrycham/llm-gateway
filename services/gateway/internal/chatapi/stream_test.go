@@ -280,6 +280,10 @@ func TestStream(t *testing.T) {
 		Attempt:       1,
 		LatencyMs:     ev.LatencyMs,
 		Outcome:       store.OutcomeSuccess,
+		// The stream's result: two words in, four out, estimated (LGW-56).
+		InputTokens:  2,
+		OutputTokens: 4,
+		UsageSource:  provider.UsageEstimated,
 	}
 	if !reflect.DeepEqual(ev, want) {
 		t.Errorf("usage event = %+v, want %+v", ev, want)

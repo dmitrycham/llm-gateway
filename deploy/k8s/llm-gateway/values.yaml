@@ -48,6 +48,16 @@ gateway:
   # default, default-chat. An alias that is not in the catalog stops the gateway at startup.
   condenseModel: ""
   generateModel: ""
+  # Claude API (LGW-56, README "Claude API"). Off by default: without the key the claude
+  # alias does not exist. The chart never holds the key, and there is no mock Claude here.
+  anthropic:
+    # Name of an existing Secret with the Claude API key under the key api-key (SOPS, like
+    # serviceTokenSecret). When set, GATEWAY_ANTHROPIC_API_KEY comes from it and the gateway
+    # adds the claude alias (a cloud model: requests are redacted). Empty: Claude is off.
+    apiKeySecret: ""
+    # GATEWAY_ANTHROPIC_BASE_URL. Empty means the gateway's default, https://api.anthropic.com.
+    # Another value is logged as a warning at startup.
+    baseURL: ""
   # Whole seconds, so the chart can add them up into the grace period
   # (llm-gateway.gatewayGracePeriodSeconds in _helpers.tpl).
   # Traefik's entry point readTimeout is 60s by default; a 59s stream passed through the

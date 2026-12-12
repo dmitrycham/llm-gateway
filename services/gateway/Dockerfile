@@ -7,6 +7,21 @@ COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gateway ./cmd/gateway
 
+FROM build AS build-mockclaude
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mockclaude ./cmd/mockclaude
+
+# The mock Claude API for the Compose tests (profile mock-claude, target mockclaude). It
+# sits before the runtime stage on purpose: the default target is the last stage, so the
+# gateway image (image scan, Helm chart) never contains the mock. busybox wget serves its
+# Compose healthcheck.
+FROM alpine:3.24.4 AS mockclaude
+RUN apk upgrade --no-cache && adduser -D -H -u 10001 app
+COPY --from=build-mockclaude /out/mockclaude /usr/local/bin/mockclaude
+USER 10001
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/mockclaude"]
+
 # Alpine instead of distroless: busybox wget serves the Compose healthcheck.
 # Kubernetes probes use httpGet and do not need it.
 FROM alpine:3.24.4 AS runtime

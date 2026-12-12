@@ -164,6 +164,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Model = route.Entry.ProviderModel
 	// From the catalog only; the closed schema keeps clients from setting it (ADR-013).
 	req.ReasoningEffort = route.Entry.ReasoningEffort
+	// The output limit when the client sets none; the Claude API requires one (ADR-013).
+	req.DefaultMaxOutputTokens = route.Entry.MaxOutputTokensDefault()
 	// Once, before any provider call: every attempt of this request, including a later
 	// retry or fallback, must get the redacted messages (ADR-016).
 	redactions, blocked := h.applyPIIPolicy(ctx, principal, route, &req)
@@ -196,6 +198,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	res, callErr := route.Adapter.Generate(callCtx, req)
 	a.latency = time.Since(start)
 	if callErr == nil {
+		a.usage, a.usageSource = res.Usage, res.UsageSource
 		// Reply first: the usage and audit write must not delay an answer that is already
 		// paid for.
 		limitWrite(w)
@@ -220,6 +223,11 @@ type attempt struct {
 	redactions pii.Counts
 	// promptHash is the SHA-256 of the messages as sent, after redaction (audit only).
 	promptHash []byte
+	// usage and usageSource are the counts of a successful attempt. A failed, cancelled or
+	// broken one keeps zeros and an empty source (stored as unknown): partial usage of
+	// broken streams comes with budgets (LGW-59).
+	usage       provider.Usage
+	usageSource string
 }
 
 // applyPIIPolicy applies the application's pii_mode to a request for a cloud model
@@ -417,17 +425,22 @@ func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode stri
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageWriteTimeout)
 	defer cancel()
 	err := h.recorder.RecordAttempt(wctx, store.UsageEvent{
-		WorkspaceID:   a.principal.WorkspaceID,
-		ApplicationID: uuid.NullUUID{UUID: a.principal.ApplicationID, Valid: true},
-		RequestID:     a.requestID,
-		Operation:     Operation,
-		Provider:      a.route.Entry.Provider,
-		Model:         a.route.Entry.ProviderModel,
-		Attempt:       1,
-		LatencyMs:     int32(ms), //nolint:gosec // clamped to MaxInt32 above
-		Outcome:       outcome,
-		ErrorCode:     errorCode,
-		PIIRedactions: a.redactions,
+		WorkspaceID:      a.principal.WorkspaceID,
+		ApplicationID:    uuid.NullUUID{UUID: a.principal.ApplicationID, Valid: true},
+		RequestID:        a.requestID,
+		Operation:        Operation,
+		Provider:         a.route.Entry.Provider,
+		Model:            a.route.Entry.ProviderModel,
+		Attempt:          1,
+		LatencyMs:        int32(ms), //nolint:gosec // clamped to MaxInt32 above
+		Outcome:          outcome,
+		ErrorCode:        errorCode,
+		PIIRedactions:    a.redactions,
+		InputTokens:      store.ClampTokens(a.usage.InputTokens),
+		OutputTokens:     store.ClampTokens(a.usage.OutputTokens),
+		CacheWriteTokens: store.ClampTokens(a.usage.CacheWriteTokens),
+		CacheReadTokens:  store.ClampTokens(a.usage.CacheReadTokens),
+		UsageSource:      a.usageSource,
 	}, auditEvent(a, outcome, errorCode))
 	if err != nil {
 		h.logger.ErrorContext(ctx, "usage and audit not recorded", "request_id", a.requestID, "error", err)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -496,6 +497,153 @@ func TestInsertUsageEventPIIRedactions(t *testing.T) {
 			}
 			if !maps.Equal(got, tc.want) {
 				t.Errorf("pii_redactions = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Token counts fit the integer columns: clamped to [0, MaxInt32], never wrapped. Needs no
+// database.
+func TestClampTokens(t *testing.T) {
+	cases := map[int]int32{
+		-5:                0,
+		0:                 0,
+		42:                42,
+		math.MaxInt32:     math.MaxInt32,
+		math.MaxInt32 + 1: math.MaxInt32,
+		math.MaxInt:       math.MaxInt32,
+		math.MinInt:       0,
+	}
+	for in, want := range cases {
+		if got := store.ClampTokens(in); got != want {
+			t.Errorf("ClampTokens(%d) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+// tokenRow is what migration 000006 added to gateway.llm_usage_events.
+type tokenRow struct {
+	input, output, cacheWrite, cacheRead int32
+	source                               string
+}
+
+func readTokens(t *testing.T, conn *pgx.Conn, id uuid.UUID) tokenRow {
+	t.Helper()
+	var r tokenRow
+	if err := conn.QueryRow(t.Context(), `
+		SELECT input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usage_source
+		FROM gateway.llm_usage_events WHERE id = $1`, id).Scan(
+		&r.input, &r.output, &r.cacheWrite, &r.cacheRead, &r.source); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// tokenEvent is a valid usage row for the token tests.
+func tokenEvent() store.UsageEvent {
+	return store.UsageEvent{
+		WorkspaceID: uuid.Must(uuid.NewV7()),
+		RequestID:   "0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2e",
+		Operation:   "chat.completions",
+		Provider:    "anthropic",
+		Model:       "claude-opus-5-5",
+		Attempt:     1,
+		LatencyMs:   1,
+		Outcome:     store.OutcomeSuccess,
+	}
+}
+
+// LGW-56: the store writes the four counts and the source as given, each in its own
+// column (cache tokens are not added to input_tokens); an empty source is stored as unknown.
+func TestInsertUsageEventTokens(t *testing.T) {
+	db := openStore(t)
+	conn := rawConn(t)
+	cases := map[string]struct {
+		input, output, cacheWrite, cacheRead int32
+		source                               string
+		want                                 tokenRow
+	}{
+		"provider counts with cache": {11, 13, 5, 7, "provider", tokenRow{11, 13, 5, 7, "provider"}},
+		"estimated":                  {7, 7, 0, 0, "estimated", tokenRow{7, 7, 0, 0, "estimated"}},
+		"empty source is unknown":    {0, 0, 0, 0, "", tokenRow{0, 0, 0, 0, "unknown"}},
+		"explicit unknown":           {0, 0, 0, 0, store.UsageSourceUnknown, tokenRow{0, 0, 0, 0, "unknown"}},
+		"int32 limit": {
+			math.MaxInt32, math.MaxInt32, math.MaxInt32, math.MaxInt32, "provider",
+			tokenRow{math.MaxInt32, math.MaxInt32, math.MaxInt32, math.MaxInt32, "provider"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := tokenEvent()
+			e.InputTokens, e.OutputTokens, e.CacheWriteTokens, e.CacheReadTokens = tc.input, tc.output, tc.cacheWrite, tc.cacheRead
+			e.UsageSource = tc.source
+			id, err := db.InsertUsageEvent(t.Context(), e)
+			if err != nil {
+				t.Fatalf("InsertUsageEvent = %v", err)
+			}
+			if got := readTokens(t, conn, id); got != tc.want {
+				t.Errorf("token columns = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A row written without the new columns (older code, or by hand) gets zeros and unknown:
+// "not reported", never a count (ADR-013).
+func TestUsageTokenColumnDefaults(t *testing.T) {
+	conn := rawConn(t)
+	id := uuid.Must(uuid.NewV7())
+	if _, err := conn.Exec(t.Context(), `
+		INSERT INTO gateway.llm_usage_events
+			(id, workspace_id, request_id, operation, provider, model, attempt, latency_ms, outcome)
+		VALUES ($1, $2, 'req-defaults', 'chat.completions', 'ollama', 'qwen3.5:4b', 1, 1, 'success')`,
+		id, uuid.Must(uuid.NewV7())); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := readTokens(t, conn, id), (tokenRow{0, 0, 0, 0, "unknown"}); got != want {
+		t.Errorf("token columns = %+v, want the defaults %+v", got, want)
+	}
+}
+
+// Each named CHECK of migration 000006 rejects its bad value.
+func TestUsageTokenColumnsRejected(t *testing.T) {
+	db := openStore(t)
+	cases := map[string]struct {
+		mutate     func(e *store.UsageEvent)
+		constraint string
+	}{
+		"negative input_tokens": {
+			func(e *store.UsageEvent) { e.InputTokens = -1 }, "llm_usage_events_input_tokens_check",
+		},
+		"negative output_tokens": {
+			func(e *store.UsageEvent) { e.OutputTokens = -1 }, "llm_usage_events_output_tokens_check",
+		},
+		"negative cache_write_tokens": {
+			func(e *store.UsageEvent) { e.CacheWriteTokens = -1 }, "llm_usage_events_cache_write_tokens_check",
+		},
+		"negative cache_read_tokens": {
+			func(e *store.UsageEvent) { e.CacheReadTokens = -1 }, "llm_usage_events_cache_read_tokens_check",
+		},
+		"unknown usage_source": {
+			func(e *store.UsageEvent) { e.UsageSource = "guessed" }, "llm_usage_events_usage_source_check",
+		},
+		"upper-case usage_source": {
+			func(e *store.UsageEvent) { e.UsageSource = "Provider" }, "llm_usage_events_usage_source_check",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := tokenEvent()
+			tc.mutate(&e)
+			_, err := db.InsertUsageEvent(t.Context(), e)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) {
+				t.Fatalf("InsertUsageEvent = %v, want a PostgreSQL constraint error", err)
+			}
+			// 23514 check_violation.
+			if pgErr.Code != "23514" || pgErr.ConstraintName != tc.constraint {
+				t.Errorf("SQLSTATE %s, constraint %q (%s); want 23514 on %s",
+					pgErr.Code, pgErr.ConstraintName, pgErr.Message, tc.constraint)
 			}
 		})
 	}

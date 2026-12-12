@@ -687,6 +687,13 @@ func TestChatCompletion(t *testing.T) {
 		Attempt:       1,
 		LatencyMs:     ev.LatencyMs,
 		Outcome:       store.OutcomeSuccess,
+		// The mock counts words: 2 + 5 in, 7 out, marked as estimated (LGW-56).
+		InputTokens:  7,
+		OutputTokens: 7,
+		UsageSource:  provider.UsageEstimated,
+	}
+	if u.PromptTokens != 7 || u.CompletionTokens != 7 || u.TotalTokens != 14 {
+		t.Errorf("usage = %+v, want 7/7/14", u)
 	}
 	// A local model is not checked, so PIIRedactions stays nil (SQL NULL).
 	if !reflect.DeepEqual(ev, want) {

@@ -56,6 +56,10 @@ type ChatRequest struct {
 	// ReasoningEffort comes from the catalog entry (Route.Entry.ReasoningEffort), never
 	// from the client (ADR-013). Empty means it is not sent and the provider default applies.
 	ReasoningEffort string
+	// DefaultMaxOutputTokens comes from the catalog entry (Route.Entry.DefaultMaxOutputTokens):
+	// the output limit to send when MaxOutputTokens is nil. Zero means none. Only adapters
+	// whose provider requires a limit (anthropic) use it.
+	DefaultMaxOutputTokens int
 	// Operation is the usage label (condense, generate, or empty for external clients).
 	Operation string
 }

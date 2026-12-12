@@ -19,6 +19,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -38,6 +39,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/internalapi"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/anthropic"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/ollama"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
@@ -55,6 +57,9 @@ const (
 	chatRoute         = "POST /v1/chat/completions"
 	embeddingsRoute   = "POST /internal/v1/embeddings"
 	internalChatRoute = "POST /internal/v1/chat/completions"
+	// claudeAlias is the alias of the embedded Claude entry (catalog/anthropic.json), whose
+	// model GATEWAY_ANTHROPIC_MODEL replaces.
+	claudeAlias = "claude"
 )
 
 // listenFunc opens the listener; tests pass one that needs no port.
@@ -79,19 +84,27 @@ func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
 	return new(net.ListenConfig).Listen(ctx, "tcp", addr) //nolint:wrapcheck // run wraps it
 }
 
-// newProviders loads the model catalog, builds the chat registry, and selects the active
-// embedding adapter for LLM_PROVIDER.
+// newProviders loads the model catalog, adds the Claude entries when the Claude API key is
+// set, builds the chat registry, and selects the active embedding adapter for LLM_PROVIDER.
 func newProviders(cfg config.Config, logger *slog.Logger) (*provider.Registry, provider.EmbeddingProvider, error) {
 	cat, err := catalog.Load(cfg.LLMProvider, cfg.ModelCatalog)
 	if err != nil {
 		return nil, nil, err //nolint:wrapcheck // catalog errors name the file
 	}
+	cat, err = withAnthropic(cat, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
 	ollamaAdapter := ollama.New(cfg.OllamaBaseURL, nil)
 	mockAdapter := mock.New(cfg.MockChunkDelay)
-	reg, err := provider.NewRegistry(cat, map[string]provider.ChatProvider{
+	adapters := map[string]provider.ChatProvider{
 		catalog.ProviderOllama: ollamaAdapter,
 		catalog.ProviderMock:   mockAdapter,
-	})
+	}
+	if cfg.AnthropicAPIKey != "" {
+		adapters[catalog.ProviderAnthropic] = anthropic.New(cfg.AnthropicBaseURL, cfg.AnthropicAPIKey, nil)
+	}
+	reg, err := provider.NewRegistry(cat, adapters)
 	if err != nil {
 		return nil, nil, err //nolint:wrapcheck // already prefixed
 	}
@@ -102,6 +115,18 @@ func newProviders(cfg config.Config, logger *slog.Logger) (*provider.Registry, p
 			logger.Warn("mock provider active: answers are fake", "alias", e.Alias)
 		}
 	}
+	if cfg.AnthropicAPIKey != "" {
+		// The host only, never the key. A URL with credentials cannot leak: Host has none.
+		host := ""
+		if u, err := url.Parse(cfg.AnthropicBaseURL); err == nil {
+			host = u.Host
+		}
+		logger.Info("anthropic", "base_url_host", host)
+		if strings.TrimRight(cfg.AnthropicBaseURL, "/") != config.DefaultAnthropicBaseURL {
+			// Spec §6.1: a mock or another server in place of the Claude API is visible in logs.
+			logger.Warn("anthropic base URL overridden", "base_url_host", host)
+		}
+	}
 	var embedder provider.EmbeddingProvider = ollamaAdapter
 	if cfg.LLMProvider == catalog.ProviderMock {
 		embedder = mockAdapter
@@ -109,6 +134,42 @@ func newProviders(cfg config.Config, logger *slog.Logger) (*provider.Registry, p
 	logger.Info("embeddings", "provider", cfg.LLMProvider, "model", cfg.EmbeddingModel,
 		"dimensions", cfg.EmbeddingDimensions, "max_batch_size", cfg.EmbeddingMaxBatchSize)
 	return reg, embedder, nil
+}
+
+// withAnthropic applies GATEWAY_ANTHROPIC_API_KEY to the loaded catalog. With the key, the
+// embedded claude entry (its model replaced by GATEWAY_ANTHROPIC_MODEL, when set) is added,
+// unless the catalog has anthropic entries of its own; a duplicate alias is an error.
+// Without the key, an anthropic entry is an error that names the variable and the aliases,
+// so the gateway stops before anything listens.
+func withAnthropic(cat catalog.Catalog, cfg config.Config) (catalog.Catalog, error) {
+	if cfg.AnthropicAPIKey == "" {
+		var aliases []string
+		for _, e := range cat.Models {
+			if e.Provider == catalog.ProviderAnthropic {
+				aliases = append(aliases, e.Alias)
+			}
+		}
+		if len(aliases) > 0 {
+			return catalog.Catalog{}, fmt.Errorf("GATEWAY_ANTHROPIC_API_KEY is not set, but the catalog has %s models: %s",
+				catalog.ProviderAnthropic, strings.Join(aliases, ", "))
+		}
+		return cat, nil
+	}
+	if cat.HasProvider(catalog.ProviderAnthropic) {
+		return cat, nil
+	}
+	entries, err := catalog.AnthropicEntries()
+	if err != nil {
+		return catalog.Catalog{}, err //nolint:wrapcheck // catalog errors name the file
+	}
+	if cfg.AnthropicModel != "" {
+		for i := range entries {
+			if entries[i].Alias == claudeAlias {
+				entries[i].ProviderModel = cfg.AnthropicModel
+			}
+		}
+	}
+	return cat.With(entries...) //nolint:wrapcheck // already prefixed
 }
 
 // internalChatConfig resolves the models of condense and generate. An alias that is not in
