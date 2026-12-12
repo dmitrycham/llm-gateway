@@ -107,6 +107,13 @@ services:
       GATEWAY_EMBEDDING_MAX_BATCH_SIZE: ${GATEWAY_EMBEDDING_MAX_BATCH_SIZE:-}
       GATEWAY_CONDENSE_MODEL: ${GATEWAY_CONDENSE_MODEL:-}
       GATEWAY_GENERATE_MODEL: ${GATEWAY_GENERATE_MODEL:-}
+      # Claude API (README "Claude API"): the key turns the claude alias on. Empty values
+      # mean the defaults: no Claude, https://api.anthropic.com, claude-opus-5-5. CI points
+      # the base URL at the mock-claude service; the local Ollama variant at
+      # http://host.docker.internal:11434.
+      GATEWAY_ANTHROPIC_API_KEY: ${GATEWAY_ANTHROPIC_API_KEY:-}
+      GATEWAY_ANTHROPIC_BASE_URL: ${GATEWAY_ANTHROPIC_BASE_URL:-}
+      GATEWAY_ANTHROPIC_MODEL: ${GATEWAY_ANTHROPIC_MODEL:-}
       # No pause between readiness failing and the public listener closing (default 5s):
       # nothing in Compose routes traffic by readiness.
       GATEWAY_SHUTDOWN_DELAY: 0s
@@ -124,6 +131,24 @@ services:
       - 127.0.0.1:${GATEWAY_HOST_PORT:-8080}:8080
     healthcheck:
       test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8081/internal/health/ready]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # Mock Claude API for the OpenAI SDK contract test and the smoke test (CI). Optional: the
+  # gateway does not depend on it. Turn it on with COMPOSE_PROFILES=mock-claude, then set
+  # GATEWAY_ANTHROPIC_API_KEY (any value) and GATEWAY_ANTHROPIC_BASE_URL=http://mock-claude:8080.
+  # Its answers are fake; it is never in the gateway image or the Helm chart. No published
+  # port: only the gateway calls it.
+  mock-claude:
+    profiles: [mock-claude]
+    build:
+      context: services/gateway
+      target: mockclaude
+    environment:
+      MOCKCLAUDE_ADDR: :8080
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/healthz]
       interval: 5s
       timeout: 3s
       retries: 12

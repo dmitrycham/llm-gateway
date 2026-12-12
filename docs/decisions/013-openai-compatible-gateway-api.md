@@ -52,7 +52,7 @@ reservation, and it is never stored as a result (ADR-009).
 | Request field | Claude API | OpenAI-compatible | Ollama |
 | --- | --- | --- | --- |
 | `system`, `developer` messages | joined into the top-level `system` | `system` (`developer` where the model supports it) | `system` |
-| `max_completion_tokens` / `max_tokens` | `max_tokens`; the configured default when not set, because the Claude API requires it | `max_completion_tokens` | `max_tokens` |
+| `max_completion_tokens` / `max_tokens` | `max_tokens`; the catalog entry's `default_max_output_tokens` when not set, because the Claude API requires it | `max_completion_tokens` | `max_tokens` |
 | `temperature`, `top_p` | drop | per model | sent as is |
 | `stop` | `stop_sequences` | per model | sent as is |
 | `presence_penalty`, `frequency_penalty` | drop | per model | sent as is |
@@ -64,7 +64,9 @@ reservation, and it is never stored as a result (ADR-009).
 - **Claude API sampling.** Current Claude API versions reject `temperature`, `top_p`
   and `top_k` on every model, even at their default values, and the API has no `seed`
   or penalties. So a Claude model is a candidate only for requests that set none of
-  these fields.
+  these fields. The catalog enforces it: an `anthropic` entry may declare only the `stop`
+  capability, and one that claims a sampling field, `seed` or `name` stops the gateway at
+  startup. Its `default_max_output_tokens` is required.
 - **Claude API streaming.** The gateway turns Claude API SSE events into OpenAI
   chunks: text deltas become `delta.content`; thinking blocks are not sent to the
   client, and their tokens are counted in the usage; `message_delta` gives the stop
@@ -78,9 +80,13 @@ reservation, and it is never stored as a result (ADR-009).
 - **Usage.** Returned in the response and, with `include_usage`, in one extra chunk
   before `[DONE]`. When the provider does not report usage, the gateway never invents
   it (FR-05). The OpenAI `usage` object is required and has no field for this, so
-  unreported usage is sent as zeros, which mean "not reported", not a count. Whether
-  the usage came from the provider or is estimated is recorded in
-  `gateway.llm_usage_events` (`usage_source`, stored once budgets add the token columns).
+  unreported usage is sent as zeros, which mean "not reported", not a count.
+  `prompt_tokens` is the whole input, cache writes and reads included, as OpenAI counts
+  cached tokens inside `prompt_tokens`. Every attempt's token counts and whether they
+  came from the provider or are estimated are recorded in `gateway.llm_usage_events`
+  (`input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens` and
+  `usage_source`, stored since LGW-56); there `input_tokens` excludes the cache tokens, and
+  zeros with `usage_source` `unknown` mean "not reported".
 
 ## Consequences
 

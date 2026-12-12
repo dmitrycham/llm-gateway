@@ -178,6 +178,11 @@ func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r 
 	// still be connected, so nothing else cancels the call yet.
 	_ = closeStream()
 	a.latency = time.Since(start)
+	if outcome == store.OutcomeSuccess {
+		// Result is valid: relay reports success only after Recv returned io.EOF.
+		res := stream.Result()
+		a.usage, a.usageSource = res.Usage, res.UsageSource
+	}
 
 	switch outcome {
 	case store.OutcomeCancelled:

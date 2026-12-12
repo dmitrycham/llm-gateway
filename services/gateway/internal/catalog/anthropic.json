@@ -1,0 +1,13 @@
+{
+  "models": [
+    {
+      "alias": "claude",
+      "provider": "anthropic",
+      "provider_model": "claude-opus-5-5",
+      "capabilities": ["stop"],
+      "reasoning_effort": "medium",
+      "locality": "cloud",
+      "default_max_output_tokens": 16000
+    }
+  ]
+}

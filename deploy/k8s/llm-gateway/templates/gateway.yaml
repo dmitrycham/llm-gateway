@@ -53,6 +53,14 @@ spec:
                 secretKeyRef:
                   name: {{ required "gateway.serviceTokenSecret is required" .Values.gateway.serviceTokenSecret }}
                   key: token
+            {{- with .Values.gateway.anthropic.apiKeySecret }}
+            # The Claude API key turns the claude alias on (README "Claude API").
+            - name: GATEWAY_ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: api-key
+            {{- end }}
           # Fails at once on SIGTERM (503 shutting_down), and when Postgres is unreachable.
           readinessProbe:
             httpGet:

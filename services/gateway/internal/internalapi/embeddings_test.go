@@ -273,6 +273,11 @@ func TestEmbeddingsHappyPaths(t *testing.T) {
 				u.Outcome != store.OutcomeSuccess || u.ErrorCode != "" {
 				t.Errorf("UsageEvent = %+v", u)
 			}
+			// LGW-56: embeddings store input tokens only, as the reply reports them.
+			if int(u.InputTokens) != resp.Usage.InputTokens || u.OutputTokens != 0 || u.CacheWriteTokens != 0 ||
+				u.CacheReadTokens != 0 || u.UsageSource != provider.UsageEstimated {
+				t.Errorf("usage row counts = %+v, want input %d estimated and nothing else", u, resp.Usage.InputTokens)
+			}
 			if a.ApplicationID.Valid {
 				t.Error("AuditEvent.ApplicationID.Valid = true, want false")
 			}
@@ -286,6 +291,51 @@ func TestEmbeddingsHappyPaths(t *testing.T) {
 			observed := obs.all()
 			if len(observed) != 1 || observed[0] != (observedAttempt{model: cfg.Model, adapter: cfg.ProviderName, result: metrics.ResultSuccess}) {
 				t.Errorf("ObserveAttempt = %+v", observed)
+			}
+		})
+	}
+}
+
+// LGW-56: the usage row of an embedding call keeps the provider's input count and source;
+// an output or cache count an adapter might report is not an embedding count.
+func TestEmbeddingsUsageRow(t *testing.T) {
+	cases := map[string]struct {
+		usage  provider.Usage
+		source string
+		input  int32
+	}{
+		"provider counts": {
+			usage:  provider.Usage{InputTokens: 14, OutputTokens: 9, CacheWriteTokens: 2, CacheReadTokens: 3},
+			source: provider.UsageFromProvider, input: 14,
+		},
+		"no counts reported": {source: provider.UsageUnknown},
+		"above int32 is clamped": {
+			usage: provider.Usage{InputTokens: math.MaxInt32 + 10}, source: provider.UsageFromProvider, input: math.MaxInt32,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			stub := &stubEmbedder{fn: func(context.Context, provider.EmbeddingRequest) (provider.EmbeddingResult, error) {
+				return provider.EmbeddingResult{
+					Vectors: [][]float64{{1, 2, 3, 4}, {5, 6, 7, 8}}, Dimensions: 4, Provider: "ollama", Model: "embed",
+					Usage: tc.usage, UsageSource: tc.source,
+				}, nil
+			}}
+			rec := &fakeRecorder{}
+			h := newChain(stub, defaultConfig(), rec, &fakeObserver{}, nil)
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, newValidRequest(t.Context(), `{"operation":"embed_document","texts":["a","b"]}`))
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d; body %s", rr.Code, rr.Body)
+			}
+			attempts := rec.all()
+			if len(attempts) != 1 {
+				t.Fatalf("RecordAttempt calls = %d, want 1", len(attempts))
+			}
+			u := attempts[0].usage
+			if u.InputTokens != tc.input || u.OutputTokens != 0 || u.CacheWriteTokens != 0 || u.CacheReadTokens != 0 ||
+				u.UsageSource != tc.source {
+				t.Errorf("usage row = %+v, want input %d, nothing else, source %q", u, tc.input, tc.source)
 			}
 		})
 	}
@@ -666,8 +716,10 @@ func TestEmbeddingsProviderFailures(t *testing.T) {
 		},
 		"wrong vector count from embedder maps to 502": {
 			fn: func(context.Context, provider.EmbeddingRequest) (provider.EmbeddingResult, error) {
+				// The counts of a result the gateway rejects are not stored.
 				return provider.EmbeddingResult{
 					Vectors: [][]float64{{1, 2, 3, 4}}, Dimensions: 4, Provider: "mock", Model: "embed",
+					Usage: provider.Usage{InputTokens: 9}, UsageSource: provider.UsageFromProvider,
 				}, nil
 			},
 			wantStatus:    http.StatusBadGateway,
@@ -770,6 +822,10 @@ func TestEmbeddingsProviderFailures(t *testing.T) {
 			if u.ApplicationID.Valid || u.Outcome != store.OutcomeError || u.ErrorCode != tc.wantErrorCode ||
 				u.Operation != internalapi.OperationEmbedDocument || len(a.PromptSHA256) != 32 {
 				t.Errorf("recorded usage=%+v audit=%+v", u, a)
+			}
+			// A failed attempt stores no counts, also when the embedder reported some.
+			if u.InputTokens != 0 || u.OutputTokens != 0 || u.CacheWriteTokens != 0 || u.CacheReadTokens != 0 || u.UsageSource != "" {
+				t.Errorf("usage row counts = %+v, want zeros and no source", u)
 			}
 			observed := obs.all()
 			if len(observed) != 1 || observed[0].result != tc.wantErrorCode {

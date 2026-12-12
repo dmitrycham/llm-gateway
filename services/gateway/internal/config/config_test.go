@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ func TestDefaults(t *testing.T) {
 		PostgresAddr:          DefaultPostgresAddr,
 		LLMProvider:           "ollama",
 		OllamaBaseURL:         DefaultOllamaBaseURL,
+		AnthropicBaseURL:      DefaultAnthropicBaseURL,
 		MockChunkDelay:        DefaultMockChunkDelay,
 		MaxDeadline:           DefaultMaxDeadline,
 		ShutdownDelay:         DefaultShutdownDelay,
@@ -67,6 +69,7 @@ func TestOverrides(t *testing.T) {
 		LLMProvider:           "mock",
 		ModelCatalog:          "/etc/gateway/models.json",
 		OllamaBaseURL:         "http://127.0.0.1:11434",
+		AnthropicBaseURL:      DefaultAnthropicBaseURL,
 		MockChunkDelay:        0,
 		MaxDeadline:           30 * time.Second,
 		ShutdownDelay:         2 * time.Second,
@@ -268,6 +271,176 @@ func TestShutdownDelay(t *testing.T) {
 				t.Errorf("GATEWAY_SHUTDOWN_DELAY=%q: error = %v, want it to contain %q", tc.value, err, tc.want)
 			}
 		})
+	}
+}
+
+// LGW-56: the three Claude settings. Empty means the default, as Compose passes empty
+// strings; the key is trimmed and the model is kept as given.
+func TestAnthropicSettings(t *testing.T) {
+	cases := map[string]struct {
+		env                 map[string]string
+		key, baseURL, model string
+	}{
+		"unset": {nil, "", DefaultAnthropicBaseURL, ""},
+		"empty": {
+			map[string]string{"GATEWAY_ANTHROPIC_API_KEY": "", "GATEWAY_ANTHROPIC_BASE_URL": "", "GATEWAY_ANTHROPIC_MODEL": ""},
+			"", DefaultAnthropicBaseURL, "",
+		},
+		// Load trims the key, so a key of only blanks counts as unset and Claude stays off.
+		"key of only blanks": {
+			map[string]string{"GATEWAY_ANTHROPIC_API_KEY": " \t \n"},
+			"", DefaultAnthropicBaseURL, "",
+		},
+		"mock server": {
+			map[string]string{"GATEWAY_ANTHROPIC_API_KEY": "mock-key-not-secret", "GATEWAY_ANTHROPIC_BASE_URL": "http://mock-claude:8080"},
+			"mock-key-not-secret", "http://mock-claude:8080", "",
+		},
+		"local ollama": {
+			map[string]string{
+				"GATEWAY_ANTHROPIC_API_KEY": "ollama", "GATEWAY_ANTHROPIC_BASE_URL": "http://host.docker.internal:11434",
+				"GATEWAY_ANTHROPIC_MODEL": "qwen3.5:4b",
+			},
+			"ollama", "http://host.docker.internal:11434", "qwen3.5:4b",
+		},
+		"https with a path": {
+			map[string]string{"GATEWAY_ANTHROPIC_BASE_URL": "https://proxy.example.com/claude/"},
+			"", "https://proxy.example.com/claude/", "",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Load(env(tc.env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AnthropicAPIKey != tc.key || cfg.AnthropicBaseURL != tc.baseURL || cfg.AnthropicModel != tc.model {
+				t.Errorf("key set %v, base URL %q, model %q; want key set %v, %q, %q",
+					cfg.AnthropicAPIKey != "", cfg.AnthropicBaseURL, cfg.AnthropicModel, tc.key != "", tc.baseURL, tc.model)
+			}
+		})
+	}
+	if DefaultAnthropicBaseURL != "https://api.anthropic.com" {
+		t.Errorf("DefaultAnthropicBaseURL = %q, want the Claude API", DefaultAnthropicBaseURL)
+	}
+}
+
+// An invalid base URL names the variable but never quotes the URL: it can hold proxy
+// credentials, so it is treated like the DSN.
+func TestInvalidAnthropicBaseURL(t *testing.T) {
+	const marker = "sk-ant-marker-key-0001"
+	for name, v := range map[string]string{
+		"no scheme":            "api.anthropic.com",
+		"host and port":        "mock-claude:8080",
+		"ftp":                  "ftp://api.anthropic.com",
+		"no host":              "https://",
+		"relative":             "/v1/messages",
+		"bad escape":           "http://%zz",
+		"ftp with credentials": "ftp://proxyuser:proxy-pass-0004@proxy.example.com/claude",
+		"no host, credentials": "https://proxyuser:proxy-pass-0004@",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(env(map[string]string{"GATEWAY_ANTHROPIC_BASE_URL": v, "GATEWAY_ANTHROPIC_API_KEY": marker}))
+			if err == nil {
+				t.Fatalf("GATEWAY_ANTHROPIC_BASE_URL=%q accepted", v)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "GATEWAY_ANTHROPIC_BASE_URL") {
+				t.Errorf("error does not name the variable: %v", err)
+			}
+			if strings.Contains(msg, marker) {
+				t.Errorf("error holds the API key: %v", err)
+			}
+			if strings.Contains(msg, v) || strings.Contains(msg, "proxy-pass-0004") || strings.Contains(msg, "proxyuser") {
+				t.Errorf("error quotes the URL or its credentials: %v", err)
+			}
+		})
+	}
+}
+
+// A real Anthropic key (sk-ant-...) never travels over plaintext http to a host other than
+// loopback: that combination stops the gateway at startup with an error that names
+// GATEWAY_ANTHROPIC_BASE_URL and not the key. Placeholder keys (the mock's, Ollama's) may use
+// http to any host, and https is always allowed.
+func TestAnthropicPlaintextRealKey(t *testing.T) {
+	const realKey = "sk-ant-api03-marker-key-0002"
+	cases := map[string]struct {
+		key, baseURL string
+		rejected     bool
+	}{
+		"real key, mock server over http":    {realKey, "http://mock-claude:8080", true},
+		"real key, docker host over http":    {realKey, "http://host.docker.internal:11434", true},
+		"real key, Claude API over http":     {realKey, "http://api.anthropic.com", true},
+		"real key, upper-case HTTP scheme":   {realKey, "HTTP://api.anthropic.com", true},
+		"real key, private IP over http":     {realKey, "http://10.0.0.5:8080", true},
+		"real key, unspecified IP over http": {realKey, "http://0.0.0.0:11434", true},
+		"real key, localhost lookalike":      {realKey, "http://localhost.example.com:11434", true},
+		"real key, 127 in a host name":       {realKey, "http://127.0.0.1.nip.io:11434", true},
+		"real key, IPv6 non-loopback":        {realKey, "http://[2001:db8::1]:11434", true},
+		"real key, admin key prefix":         {"sk-ant-admin01-marker-0003", "http://mock-claude:8080", true},
+		"real key, Claude API":               {realKey, "https://api.anthropic.com", false},
+		"real key, https proxy":              {realKey, "https://proxy.example.com/claude/", false},
+		"real key, default URL":              {realKey, "", false},
+		// Only the exact lowercase "localhost" is exempt: Go's ProxyFromEnvironment skips the
+		// proxy only for that spelling and loopback IPs, so http://LOCALHOST would send the key
+		// to an HTTP_PROXY in cleartext.
+		"real key, LOCALHOST":                {realKey, "http://LOCALHOST:11434", true},
+		"real key, Localhost":                {realKey, "http://Localhost:11434", true},
+		"real key, localHost":                {realKey, "http://localHost:11434", true},
+		"real key, LOCALHOST without port":   {realKey, "http://LOCALHOST", true},
+		"real key, proxy credentials in URL": {realKey, "http://proxyuser:proxy-pass-0005@mock-claude:8080", true},
+		"real key, localhost":                {realKey, "http://localhost:11434", false},
+		"real key, localhost without port":   {realKey, "http://localhost", false},
+		"real key, LOCALHOST over https":     {realKey, "https://LOCALHOST:11434", false},
+		"real key, 127.0.0.1":                {realKey, "http://127.0.0.1:11434", false},
+		"real key, other 127/8 address":      {realKey, "http://127.10.20.30:8080", false},
+		"real key, IPv6 loopback":            {realKey, "http://[::1]:11434", false},
+		"real key, IPv4-mapped loopback":     {realKey, "http://[::ffff:127.0.0.1]:11434", false},
+		"mock key, mock server over http":    {"mock-key-not-secret", "http://mock-claude:8080", false},
+		"ollama key, docker host over http":  {"ollama", "http://host.docker.internal:11434", false},
+		"no key, any http host":              {"", "http://mock-claude:8080", false},
+		// HTTP header values lose leading blanks on the wire, so the API still gets the key.
+		"real key with a leading space, http": {" " + realKey, "http://mock-claude:8080", true},
+		"real key with a leading tab, http":   {"\t" + realKey, "http://mock-claude:8080", true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(env(map[string]string{"GATEWAY_ANTHROPIC_API_KEY": tc.key, "GATEWAY_ANTHROPIC_BASE_URL": tc.baseURL}))
+			if !tc.rejected {
+				if err != nil {
+					t.Fatalf("Load() = %v, want it accepted", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Load() accepted a real key over http to %s", tc.baseURL)
+			}
+			if !strings.Contains(err.Error(), "GATEWAY_ANTHROPIC_BASE_URL") {
+				t.Errorf("error does not name the variable: %v", err)
+			}
+			if k := strings.TrimSpace(tc.key); strings.Contains(err.Error(), k) || strings.Contains(err.Error(), k[len("sk-ant-"):]) {
+				t.Errorf("error holds the key or its secret part: %v", err)
+			}
+			// The URL can hold proxy credentials, so the error quotes neither it nor its parts.
+			u, perr := url.Parse(tc.baseURL)
+			if perr != nil {
+				t.Fatalf("test URL %q: %v", tc.baseURL, perr)
+			}
+			for _, part := range []string{tc.baseURL, u.Host, u.User.String()} {
+				if part != "" && strings.Contains(err.Error(), part) {
+					t.Errorf("error quotes %q from the URL: %v", part, err)
+				}
+			}
+		})
+	}
+}
+
+// LLM_PROVIDER picks a whole embedded catalog; Claude is turned on by its key instead.
+func TestLLMProviderAnthropicRejected(t *testing.T) {
+	for _, v := range []string{"anthropic", "ANTHROPIC"} {
+		_, err := Load(env(map[string]string{"LLM_PROVIDER": v, "GATEWAY_ANTHROPIC_API_KEY": "k"}))
+		if err == nil || !strings.Contains(err.Error(), "LLM_PROVIDER") {
+			t.Errorf("LLM_PROVIDER=%s: Load() = %v, want an LLM_PROVIDER error", v, err)
+		}
 	}
 }
 

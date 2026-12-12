@@ -84,17 +84,25 @@ type chatInput struct {
 }
 
 type chatResponse struct {
-	Content      string             `json:"content"`
-	FinishReason string             `json:"finish_reason"`
-	Provider     string             `json:"provider"`
-	Model        string             `json:"model"`
-	Usage        tokenUsageResponse `json:"usage"`
-	UsageSource  string             `json:"usage_source"`
-	LatencyMs    int64              `json:"latency_ms"`
-	Replayed     bool               `json:"replayed"`
+	Content      string            `json:"content"`
+	FinishReason string            `json:"finish_reason"`
+	Provider     string            `json:"provider"`
+	Model        string            `json:"model"`
+	Usage        chatUsageResponse `json:"usage"`
+	UsageSource  string            `json:"usage_source"`
+	LatencyMs    int64             `json:"latency_ms"`
+	Replayed     bool              `json:"replayed"`
 	// ClientMetadata is raw, so large numbers keep their value.
 	ClientMetadata json.RawMessage `json:"client_metadata,omitempty"`
 	RequestID      string          `json:"request_id"`
+}
+
+// chatUsageResponse is gateway.yaml TokenUsage with the cache counts, always sent.
+type chatUsageResponse struct {
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens"`
 }
 
 func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -173,13 +181,16 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		MaxOutputTokens: &in.maxOutputTokens,
 		Temperature:     in.temperature,
 		ReasoningEffort: route.Entry.ReasoningEffort,
-		Operation:       in.operation,
+		// max_output_tokens is required here, so the default is only a fallback.
+		DefaultMaxOutputTokens: route.Entry.MaxOutputTokensDefault(),
+		Operation:              in.operation,
 	})
 	a.latency = time.Since(start)
 	if callErr != nil {
 		h.fail(w, r, a, callErr, errors.Is(callCtx.Err(), context.DeadlineExceeded))
 		return
 	}
+	a.usage, a.usageSource = res.Usage, res.UsageSource
 
 	// Reply first: the usage and audit write must not delay an answer that is already paid for.
 	limitWrite(w)
@@ -188,9 +199,13 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		FinishReason: res.FinishReason,
 		Provider:     res.Provider,
 		Model:        res.Model,
-		Usage: tokenUsageResponse{
-			InputTokens:  res.Usage.InputTokens,
-			OutputTokens: res.Usage.OutputTokens,
+		// input_tokens excludes the cache tokens (gateway.yaml TokenUsage), unlike the public
+		// prompt_tokens.
+		Usage: chatUsageResponse{
+			InputTokens:      res.Usage.InputTokens,
+			OutputTokens:     res.Usage.OutputTokens,
+			CacheWriteTokens: res.Usage.CacheWriteTokens,
+			CacheReadTokens:  res.Usage.CacheReadTokens,
 		},
 		UsageSource:    res.UsageSource,
 		LatencyMs:      time.Since(arrived.at).Milliseconds(),
@@ -412,6 +427,10 @@ type chatAttempt struct {
 	redactions pii.Counts
 	// promptHash covers the messages as sent, after redaction.
 	promptHash []byte
+	// usage and usageSource are the counts of a successful attempt; a failed one keeps
+	// zeros and an empty source (stored as unknown).
+	usage       provider.Usage
+	usageSource string
 }
 
 // fail answers a failed attempt, then records it. deadlineHit reports that the request's
@@ -476,15 +495,20 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 	storeAttempt(ctx, h.recorder, h.logger, store.UsageEvent{
 		WorkspaceID: a.workspaceID,
 		// ApplicationID is NULL for internal calls (gateway.llm_usage_events).
-		RequestID:     a.requestID,
-		Operation:     a.operation,
-		Provider:      entry.Provider,
-		Model:         entry.ProviderModel,
-		Attempt:       1,
-		LatencyMs:     int32(ms), //nolint:gosec // clamped to MaxInt32 above
-		Outcome:       outcome,
-		ErrorCode:     errorCode,
-		PIIRedactions: a.redactions,
+		RequestID:        a.requestID,
+		Operation:        a.operation,
+		Provider:         entry.Provider,
+		Model:            entry.ProviderModel,
+		Attempt:          1,
+		LatencyMs:        int32(ms), //nolint:gosec // clamped to MaxInt32 above
+		Outcome:          outcome,
+		ErrorCode:        errorCode,
+		PIIRedactions:    a.redactions,
+		InputTokens:      store.ClampTokens(a.usage.InputTokens),
+		OutputTokens:     store.ClampTokens(a.usage.OutputTokens),
+		CacheWriteTokens: store.ClampTokens(a.usage.CacheWriteTokens),
+		CacheReadTokens:  store.ClampTokens(a.usage.CacheReadTokens),
+		UsageSource:      a.usageSource,
 	}, store.AuditEvent{
 		WorkspaceID: a.workspaceID,
 		RequestID:   a.requestID,

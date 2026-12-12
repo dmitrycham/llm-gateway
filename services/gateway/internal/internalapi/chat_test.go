@@ -182,7 +182,17 @@ type wantAttempt struct {
 	errorCode  string
 	sent       []provider.Message
 	redactions pii.Counts
+	// usage and usageSource are the counts the usage row must carry: the adapter's on
+	// success, zeros and "" (stored as unknown) on any failure.
+	usage       provider.Usage
+	usageSource string
 }
+
+// stubUsage is the usage of the default stubChat answer.
+var stubUsage = provider.Usage{InputTokens: 3, OutputTokens: 2}
+
+// tokens converts a test count to the int32 of the usage row.
+func tokens(n int) int32 { return store.ClampTokens(n) }
 
 // assertAttempt checks that the request left exactly one usage row, audit event and metric.
 func (e *chatEnv) assertAttempt(t *testing.T, want wantAttempt) {
@@ -202,6 +212,9 @@ func (e *chatEnv) assertAttempt(t *testing.T, want wantAttempt) {
 		Provider: want.entry.Provider, Model: want.entry.ProviderModel, Attempt: 1,
 		LatencyMs: got.usage.LatencyMs, Outcome: want.outcome, ErrorCode: want.errorCode,
 		PIIRedactions: want.redactions,
+		InputTokens:   tokens(want.usage.InputTokens), OutputTokens: tokens(want.usage.OutputTokens),
+		CacheWriteTokens: tokens(want.usage.CacheWriteTokens), CacheReadTokens: tokens(want.usage.CacheReadTokens),
+		UsageSource: want.usageSource,
 	}
 	// DeepEqual also tells nil PIIRedactions from {}.
 	if !reflect.DeepEqual(got.usage, wantUsage) {
@@ -301,10 +314,11 @@ func TestInternalChatHappyPaths(t *testing.T) {
 				"finish_reason": `"stop"`,
 				"provider":      `"mock"`,
 				"model":         `"echo"`, // the provider model, not the alias
-				"usage":         `{"input_tokens":5,"output_tokens":5}`,
-				"usage_source":  `"estimated"`,
-				"replayed":      `false`,
-				"request_id":    `"` + tc.requestID + `"`,
+				// The cache counts are always sent; the mock has none.
+				"usage":        `{"input_tokens":5,"output_tokens":5,"cache_write_tokens":0,"cache_read_tokens":0}`,
+				"usage_source": `"estimated"`,
+				"replayed":     `false`,
+				"request_id":   `"` + tc.requestID + `"`,
 			} {
 				if got := string(resp[field]); got != want {
 					t.Errorf("%s = %s, want %s", field, got, want)
@@ -328,6 +342,11 @@ func TestInternalChatHappyPaths(t *testing.T) {
 			u, a := attempts[0].usage, attempts[0].audit
 			if u.Operation != tc.operation || u.ApplicationID.Valid || u.RequestID != tc.requestID || u.Outcome != store.OutcomeSuccess {
 				t.Errorf("usage event = %+v", u)
+			}
+			// The mock counts words: 2 + 3 in, 5 out, marked as estimated.
+			if u.InputTokens != 5 || u.OutputTokens != 5 || u.CacheWriteTokens != 0 || u.CacheReadTokens != 0 ||
+				u.UsageSource != provider.UsageEstimated {
+				t.Errorf("usage row counts = %+v, want 5/5/0/0 estimated", u)
 			}
 			if a.Operation != tc.operation || a.ApplicationID.Valid || a.RequestID != tc.requestID || a.Outcome != store.OutcomeSuccess {
 				t.Errorf("audit event = %+v", a)
@@ -390,6 +409,7 @@ func TestInternalChatRoutesByOperation(t *testing.T) {
 			e.assertAttempt(t, wantAttempt{
 				operation: tc.operation, entry: tc.entry, locality: catalog.LocalityLocal,
 				outcome: store.OutcomeSuccess, sent: internalChatBodyMessages,
+				usage: stubUsage, usageSource: provider.UsageFromProvider,
 			})
 		})
 	}
@@ -1174,7 +1194,7 @@ func TestInternalChatPII(t *testing.T) {
 				stub := &stubChat{}
 				want := wantAttempt{
 					operation: op, entry: tc.entry, locality: tc.locality, outcome: store.OutcomeSuccess,
-					sent: tc.sent, redactions: tc.redactions,
+					sent: tc.sent, redactions: tc.redactions, usage: stubUsage, usageSource: provider.UsageFromProvider,
 				}
 				status := http.StatusOK
 				if tc.err != nil {
@@ -1182,6 +1202,8 @@ func TestInternalChatPII(t *testing.T) {
 						return provider.ChatResult{}, tc.err
 					}
 					want.outcome, want.errorCode, status = store.OutcomeError, "provider_error", http.StatusBadGateway
+					// A failed attempt stores no counts.
+					want.usage, want.usageSource = provider.Usage{}, ""
 				}
 				e := newChatEnv(tc.entry, stub)
 				body := `{"operation":"` + op + `","max_output_tokens":64,"messages":` + messagesJSON(t, tc.msgs) + `}`

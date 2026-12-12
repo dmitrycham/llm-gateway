@@ -318,6 +318,31 @@ test("gateway: internal chat models are set only when their values are not empty
   assert_eq(cm["GATEWAY_GENERATE_MODEL"], "large", "GATEWAY_GENERATE_MODEL")
 end
 
+# LGW-56: Claude is off by default; the key comes only from a Secret, never from the chart.
+test("gateway: Claude API key and base URL are absent by default") do
+  m = render
+  c = container(pod_spec(m, "Deployment", "llm-gateway-gateway"), "gateway")
+  assert((c["env"] || []).none? { |e| e["name"] == "GATEWAY_ANTHROPIC_API_KEY" },
+         "GATEWAY_ANTHROPIC_API_KEY set without gateway.anthropic.apiKeySecret")
+  cm = m.config("llm-gateway-gateway")
+  assert(!cm.key?("GATEWAY_ANTHROPIC_API_KEY"), "the ConfigMap carries GATEWAY_ANTHROPIC_API_KEY")
+  assert(!cm.key?("GATEWAY_ANTHROPIC_BASE_URL"), "GATEWAY_ANTHROPIC_BASE_URL set when value is empty")
+  assert(m.names.none? { |n| n.include?("mock-claude") }, "the chart renders a mock Claude: #{m.names.join(', ')}")
+end
+
+test("gateway: Claude API key from its Secret and base URL when set") do
+  m = render({ "gateway.anthropic.apiKeySecret" => "llm-gateway-anthropic",
+               "gateway.anthropic.baseURL" => "https://claude.example.test" })
+  c = container(pod_spec(m, "Deployment", "llm-gateway-gateway"), "gateway")
+  assert_eq(env_var(c, "GATEWAY_ANTHROPIC_API_KEY")["valueFrom"],
+            { "secretKeyRef" => { "name" => "llm-gateway-anthropic", "key" => "api-key" } },
+            "GATEWAY_ANTHROPIC_API_KEY")
+  assert(!env_var(c, "GATEWAY_ANTHROPIC_API_KEY").key?("value"), "GATEWAY_ANTHROPIC_API_KEY has a literal value")
+  cm = m.config("llm-gateway-gateway")
+  assert_eq(cm["GATEWAY_ANTHROPIC_BASE_URL"], "https://claude.example.test", "GATEWAY_ANTHROPIC_BASE_URL")
+  assert(!cm.key?("GATEWAY_ANTHROPIC_API_KEY"), "the ConfigMap carries GATEWAY_ANTHROPIC_API_KEY")
+end
+
 DB_CASES.each do |name, sets, host, port, db, sslmode, _|
   test("gateway database settings: #{name}") do
     cm = render(sets).config("llm-gateway-gateway")

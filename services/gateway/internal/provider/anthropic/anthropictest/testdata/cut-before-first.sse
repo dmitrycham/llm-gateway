@@ -1,0 +1,9 @@
+: Hand-written in the documented Claude Messages streaming format (event: and data: lines),
+: not recorded from the API. The adapter's live test checks the format against a real server.
+: message_start, then the server cuts the connection before any text.
+
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_mock_cut_before_first","type":"message","role":"assistant","model":"__MODEL__","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":11,"cache_creation_input_tokens":5,"cache_read_input_tokens":7,"output_tokens":1}}}
+
+event: ping
+data: {"type":"ping"}

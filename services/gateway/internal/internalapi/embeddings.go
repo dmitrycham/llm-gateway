@@ -137,6 +137,8 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		promptHash:  textsHash(in.texts),
 	}
 	if callErr == nil {
+		// Embeddings have input tokens only.
+		a.inputTokens, a.usageSource = res.Usage.InputTokens, res.UsageSource
 		// Reply first: the usage and audit write must not delay a response that is already paid for.
 		limitWrite(w)
 		writeJSON(w, http.StatusOK, embeddingsResponse{
@@ -164,6 +166,10 @@ type embedAttempt struct {
 	operation   string
 	latency     time.Duration
 	promptHash  []byte
+	// inputTokens and usageSource are the counts of a successful attempt; a failed one
+	// keeps zero and an empty source (stored as unknown).
+	inputTokens int
+	usageSource string
 }
 
 func validateEmbeddingResult(res provider.EmbeddingResult, wantCount, wantDims int, providerName string) error {
@@ -290,14 +296,16 @@ func (h *EmbeddingsHandler) record(ctx context.Context, a embedAttempt, outcome,
 	storeAttempt(ctx, h.recorder, h.logger, store.UsageEvent{
 		WorkspaceID: a.workspaceID,
 		// ApplicationID is NULL for internal calls (gateway.llm_usage_events).
-		RequestID: a.requestID,
-		Operation: a.operation,
-		Provider:  h.cfg.ProviderName,
-		Model:     h.cfg.Model,
-		Attempt:   1,
-		LatencyMs: int32(ms), //nolint:gosec // clamped to MaxInt32 above
-		Outcome:   outcome,
-		ErrorCode: errorCode,
+		RequestID:   a.requestID,
+		Operation:   a.operation,
+		Provider:    h.cfg.ProviderName,
+		Model:       h.cfg.Model,
+		Attempt:     1,
+		LatencyMs:   int32(ms), //nolint:gosec // clamped to MaxInt32 above
+		Outcome:     outcome,
+		ErrorCode:   errorCode,
+		InputTokens: store.ClampTokens(a.inputTokens),
+		UsageSource: a.usageSource,
 	}, store.AuditEvent{
 		WorkspaceID:  a.workspaceID,
 		RequestID:    a.requestID,

@@ -61,10 +61,13 @@ func newCompletionID() string {
 }
 
 // newUsage converts provider counts; counts the provider did not report stay zero.
+// prompt_tokens is the whole input, cache writes and reads included, as OpenAI counts it
+// (its cached tokens are part of prompt_tokens); the usage row keeps them apart.
 func newUsage(u provider.Usage) usage {
+	prompt := u.InputTokens + u.CacheWriteTokens + u.CacheReadTokens
 	return usage{
-		PromptTokens:     u.InputTokens,
+		PromptTokens:     prompt,
 		CompletionTokens: u.OutputTokens,
-		TotalTokens:      u.InputTokens + u.OutputTokens,
+		TotalTokens:      prompt + u.OutputTokens,
 	}
 }

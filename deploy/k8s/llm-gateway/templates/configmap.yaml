@@ -31,6 +31,9 @@ data:
   {{- with .Values.gateway.generateModel }}
   GATEWAY_GENERATE_MODEL: {{ . | quote }}
   {{- end }}
+  {{- with .Values.gateway.anthropic.baseURL }}
+  GATEWAY_ANTHROPIC_BASE_URL: {{ . | quote }}
+  {{- end }}
   GATEWAY_MAX_DEADLINE: {{ printf "%ds" (int .Values.gateway.maxDeadlineSeconds) | quote }}
   GATEWAY_SHUTDOWN_DELAY: {{ printf "%ds" (int .Values.gateway.shutdownDelaySeconds) | quote }}
   OTEL_SERVICE_NAME: gateway

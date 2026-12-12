@@ -39,7 +39,8 @@ type Error struct {
 	// Status is the provider's HTTP status, or zero when there was no response.
 	Status int
 	// NotSent is true when the request certainly never reached the provider (the
-	// connection could not be opened), so repeating it cannot cause a second paid call
+	// connection could not be opened), or the provider refused it before doing any work
+	// (Claude's 529 overloaded_error), so repeating it cannot cause a second paid call
 	// (gateway.yaml ServiceUnavailable). False means the outcome may be unknown.
 	NotSent bool
 	Err     error
