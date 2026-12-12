@@ -71,8 +71,10 @@ func (l *memListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 }
 
 // manualDeadline is a context whose deadline the test passes by hand with expire: from then
-// on it reports context.DeadlineExceeded. If the test never calls expire, it ends as
-// cancelled after waitLimit, which bounds the setup without looking like a deadline.
+// on it reports context.DeadlineExceeded. Only expire ends it during the test; the cleanup
+// cancels it so that nothing left blocked on it leaks. There is no timer here: a timer could
+// end it as cancelled just before expire and win the once. Each wait in the test has its own
+// waitLimit bound that fails the test instead.
 type manualDeadline struct {
 	done chan struct{}
 	once sync.Once
@@ -82,11 +84,7 @@ type manualDeadline struct {
 func newManualDeadline(t *testing.T) *manualDeadline {
 	t.Helper()
 	c := &manualDeadline{done: make(chan struct{})}
-	bound := time.AfterFunc(waitLimit, func() { c.end(context.Canceled) })
-	t.Cleanup(func() {
-		bound.Stop()
-		c.end(context.Canceled)
-	})
+	t.Cleanup(func() { c.end(context.Canceled) })
 	return c
 }
 
@@ -543,6 +541,29 @@ func TestGenerateBadBody(t *testing.T) {
 	_, err := e.a.Generate(t.Context(), chatReq("hello"))
 	if pe := asErr(t, err); pe.Retryable || pe.Class == provider.ClassTimeout || pe.Class == provider.ClassCancelled {
 		t.Errorf("error = %+v, want a final error", pe)
+	}
+}
+
+// A 200 whose JSON body is null decodes to no message and no error in the SDK. Generate must
+// not panic on it: it is a final provider_error, not a success with empty content.
+func TestGenerateNullBody(t *testing.T) {
+	e := raw(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `null`)
+	})
+	res, err := e.a.Generate(t.Context(), chatReq("hello"))
+	if err == nil {
+		t.Fatalf("Generate = %+v, want an error", res)
+	}
+	pe := asErr(t, err)
+	if pe.Class != provider.ClassProviderError || pe.Retryable || pe.NotSent || pe.RetryAfter != 0 {
+		t.Errorf("error = %+v, want a final provider_error", pe)
+	}
+	if pe.Provider != "anthropic" {
+		t.Errorf("provider = %q, want anthropic", pe.Provider)
+	}
+	if strings.Contains(err.Error(), testKey) {
+		t.Errorf("error holds the API key: %v", err)
 	}
 }
 
@@ -1078,6 +1099,43 @@ func TestSDKErrorNotWrapped(t *testing.T) {
 	}
 }
 
+// The Claude API never redirects, and Go would keep the key's header on a redirect to the same
+// host even from https to http. So a 3xx is not followed: the call is one request and ends
+// with a final provider_error that does not quote the Location.
+func TestRedirectNotFollowed(t *testing.T) {
+	const location = "http://claude.test/v1/messages-moved"
+	for _, call := range []string{"Generate", "Stream"} {
+		t.Run(call, func(t *testing.T) {
+			e := raw(t, func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, location, http.StatusTemporaryRedirect)
+			})
+			var err error
+			if call == "Generate" {
+				_, err = e.a.Generate(t.Context(), chatReq("hello"))
+			} else {
+				var s provider.ChatStream
+				s, err = e.a.Stream(t.Context(), chatReq("hello"))
+				if err == nil {
+					s.Close()
+					t.Fatal("Stream started, want the redirect as an error from Stream")
+				}
+			}
+			pe := asErr(t, err)
+			if pe.Class != provider.ClassProviderError || pe.Retryable || pe.NotSent {
+				t.Errorf("error = %+v, want a final provider_error, not retryable, sent", pe)
+			}
+			if hosts := e.requestHosts(); len(hosts) != 1 {
+				t.Errorf("%s made %d requests (hosts %v), want 1: the redirect must not be followed", call, len(hosts), hosts)
+			}
+			for _, s := range []string{location, "messages-moved", testKey} {
+				if strings.Contains(err.Error(), s) {
+					t.Errorf("error %q holds %q", err, s)
+				}
+			}
+		})
+	}
+}
+
 func TestTransportErrors(t *testing.T) {
 	t.Run("dial failure", func(t *testing.T) {
 		l := newMemListener()
@@ -1138,15 +1196,40 @@ func TestTransportErrors(t *testing.T) {
 		}
 
 		ctx = newManualDeadline(t)
-		s, err := e.a.Stream(ctx, chatReq(anthropictest.ScenarioSlow))
-		if err != nil {
-			t.Fatalf("Stream = %v, want the stream (mock:slow sends message_start)", err)
+		type started struct {
+			s   provider.ChatStream
+			err error
+		}
+		startCh := make(chan started, 1)
+		go func() {
+			s, err := e.a.Stream(ctx, chatReq(anthropictest.ScenarioSlow))
+			startCh <- started{s, err}
+		}()
+		var s provider.ChatStream
+		select {
+		case st := <-startCh:
+			if st.err != nil {
+				t.Fatalf("Stream = %v, want the stream (mock:slow sends message_start)", st.err)
+			}
+			s = st.s
+		case <-time.After(waitLimit):
+			// The cleanup cancels ctx, which ends the blocked Stream call.
+			t.Fatal("Stream did not return (mock:slow sends message_start)")
 		}
 		defer s.Close()
 		ctx.expire()
-		_, err = drain(t, s)
-		if !errors.Is(err, provider.ErrStreamBroken) || asErr(t, err).Class != provider.ClassTimeout {
-			t.Errorf("stream past the deadline = %v, want a broken stream with class timeout", err)
+		drained := make(chan error, 1)
+		go func() {
+			_, err := drain(t, s)
+			drained <- err
+		}()
+		select {
+		case err := <-drained:
+			if !errors.Is(err, provider.ErrStreamBroken) || asErr(t, err).Class != provider.ClassTimeout {
+				t.Errorf("stream past the deadline = %v, want a broken stream with class timeout", err)
+			}
+		case <-time.After(waitLimit):
+			t.Fatal("the stream did not end after the deadline")
 		}
 		for range 2 {
 			select {

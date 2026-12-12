@@ -99,7 +99,16 @@ func New(baseURL, apiKey string, transport http.RoundTripper) *Adapter {
 		// baseURL comes from the operator's config (GATEWAY_ANTHROPIC_BASE_URL), never from a request.
 		option.WithBaseURL(strings.TrimRight(baseURL, "/")),
 		// Client spans make every provider call visible in the request's trace (ADR-011).
-		option.WithHTTPClient(&http.Client{Transport: otelhttp.NewTransport(transport)}),
+		option.WithHTTPClient(&http.Client{
+			Transport: otelhttp.NewTransport(transport),
+			// The Claude API never redirects. Go keeps the Authorization header on a
+			// redirect to the same hostname, even from https to http, so following one
+			// could send a real key in cleartext and get around the plaintextRealKey rule
+			// of the config. The 3xx answer itself comes back, and refuseRedirect turns
+			// it into a final provider_error.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}),
+		option.WithMiddleware(refuseRedirect),
 		// Retries belong to the gateway (LGW-57): one attempt per call.
 		option.WithMaxRetries(0),
 		// The request context's deadline bounds a stream; no idle limit of the SDK's own.
@@ -118,6 +127,10 @@ func (a *Adapter) Generate(ctx context.Context, req provider.ChatRequest) (provi
 	msg, err := a.client.Messages.New(ctx, params, option.WithRequestTimeout(noSDKTimeout))
 	if err != nil {
 		return provider.ChatResult{}, a.classify(ctx, err)
+	}
+	if msg == nil {
+		// A 200 with the JSON body null decodes to a nil message and no error.
+		return provider.ChatResult{}, malformed(errors.New("decode response: empty message"))
 	}
 	content, err := textOf(msg.Content)
 	if err != nil {
@@ -260,6 +273,9 @@ func (a *Adapter) classify(ctx context.Context, err error) *provider.Error {
 	if apiErr, ok := errors.AsType[*sdk.Error](err); ok {
 		return a.fromAPIError(apiErr, apiErr.StatusCode)
 	}
+	if redirect, ok := errors.AsType[*redirectError](err); ok {
+		return malformed(redirect)
+	}
 	if badResponseBody(err) && ctx.Err() == nil {
 		return malformed(errors.New("decode response: invalid JSON"))
 	}
@@ -267,6 +283,25 @@ func (a *Adapter) classify(ctx context.Context, err error) *provider.Error {
 	// true only for a failed dial (errors.As finds the *net.OpError through the SDK's
 	// ConnectionError and the *url.Error it wraps).
 	return provider.FromTransport(ctx, name, err)
+}
+
+// redirectError is a 3xx answer. The http.Client of New does not follow it, and the SDK
+// would treat a status below 400 as a success and try to decode its body.
+type redirectError struct{ status int }
+
+func (e *redirectError) Error() string {
+	return fmt.Sprintf("claude api status %d: redirect not followed (the Claude API never redirects)", e.status)
+}
+
+// refuseRedirect is an SDK middleware that turns a 3xx answer into a redirectError, which
+// classify maps to a final provider_error. The Location header is never part of the error.
+func refuseRedirect(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	res, err := next(req)
+	if err != nil || res.StatusCode < http.StatusMultipleChoices || res.StatusCode >= http.StatusBadRequest {
+		return res, err
+	}
+	_ = res.Body.Close() // nothing in a redirect body is used
+	return nil, &redirectError{status: res.StatusCode}
 }
 
 // sdkDecodeErrors are the messages the SDK gives a response body it read completely but

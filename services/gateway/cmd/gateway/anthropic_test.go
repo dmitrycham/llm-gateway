@@ -225,6 +225,20 @@ func TestRunWithClaude(t *testing.T) {
 			},
 			wantErr: []string{"GATEWAY_ANTHROPIC_BASE_URL"},
 		},
+		// Only the exact lowercase localhost skips an HTTP_PROXY, so other spellings are refused.
+		"real key, LOCALHOST over http": {
+			env: map[string]string{
+				"LLM_PROVIDER": "mock", key: anthropicMarkerKey, "GATEWAY_ANTHROPIC_BASE_URL": "http://LOCALHOST:11434",
+			},
+			wantErr: []string{"GATEWAY_ANTHROPIC_BASE_URL"},
+		},
+		"real key, localhost over http": {
+			env: map[string]string{
+				"LLM_PROVIDER": "mock", key: anthropicMarkerKey, "GATEWAY_ANTHROPIC_BASE_URL": "http://localhost:11434",
+			},
+			listens: true,
+			logs:    []string{`"msg":"anthropic base URL overridden","base_url_host":"localhost:11434"`},
+		},
 		"real key, loopback over http": {
 			env: map[string]string{
 				"LLM_PROVIDER": "mock", key: anthropicMarkerKey, "GATEWAY_ANTHROPIC_BASE_URL": "http://127.0.0.1:11434",

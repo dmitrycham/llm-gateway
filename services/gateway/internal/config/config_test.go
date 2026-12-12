@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -323,26 +324,34 @@ func TestAnthropicSettings(t *testing.T) {
 	}
 }
 
+// An invalid base URL names the variable but never quotes the URL: it can hold proxy
+// credentials, so it is treated like the DSN.
 func TestInvalidAnthropicBaseURL(t *testing.T) {
 	const marker = "sk-ant-marker-key-0001"
 	for name, v := range map[string]string{
-		"no scheme":     "api.anthropic.com",
-		"host and port": "mock-claude:8080",
-		"ftp":           "ftp://api.anthropic.com",
-		"no host":       "https://",
-		"relative":      "/v1/messages",
-		"bad escape":    "http://%zz",
+		"no scheme":            "api.anthropic.com",
+		"host and port":        "mock-claude:8080",
+		"ftp":                  "ftp://api.anthropic.com",
+		"no host":              "https://",
+		"relative":             "/v1/messages",
+		"bad escape":           "http://%zz",
+		"ftp with credentials": "ftp://proxyuser:proxy-pass-0004@proxy.example.com/claude",
+		"no host, credentials": "https://proxyuser:proxy-pass-0004@",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Load(env(map[string]string{"GATEWAY_ANTHROPIC_BASE_URL": v, "GATEWAY_ANTHROPIC_API_KEY": marker}))
 			if err == nil {
 				t.Fatalf("GATEWAY_ANTHROPIC_BASE_URL=%q accepted", v)
 			}
-			if !strings.Contains(err.Error(), "GATEWAY_ANTHROPIC_BASE_URL") {
+			msg := err.Error()
+			if !strings.Contains(msg, "GATEWAY_ANTHROPIC_BASE_URL") {
 				t.Errorf("error does not name the variable: %v", err)
 			}
-			if strings.Contains(err.Error(), marker) {
+			if strings.Contains(msg, marker) {
 				t.Errorf("error holds the API key: %v", err)
+			}
+			if strings.Contains(msg, v) || strings.Contains(msg, "proxy-pass-0004") || strings.Contains(msg, "proxyuser") {
+				t.Errorf("error quotes the URL or its credentials: %v", err)
 			}
 		})
 	}
@@ -371,8 +380,17 @@ func TestAnthropicPlaintextRealKey(t *testing.T) {
 		"real key, Claude API":               {realKey, "https://api.anthropic.com", false},
 		"real key, https proxy":              {realKey, "https://proxy.example.com/claude/", false},
 		"real key, default URL":              {realKey, "", false},
+		// Only the exact lowercase "localhost" is exempt: Go's ProxyFromEnvironment skips the
+		// proxy only for that spelling and loopback IPs, so http://LOCALHOST would send the key
+		// to an HTTP_PROXY in cleartext.
+		"real key, LOCALHOST":                {realKey, "http://LOCALHOST:11434", true},
+		"real key, Localhost":                {realKey, "http://Localhost:11434", true},
+		"real key, localHost":                {realKey, "http://localHost:11434", true},
+		"real key, LOCALHOST without port":   {realKey, "http://LOCALHOST", true},
+		"real key, proxy credentials in URL": {realKey, "http://proxyuser:proxy-pass-0005@mock-claude:8080", true},
 		"real key, localhost":                {realKey, "http://localhost:11434", false},
-		"real key, LOCALHOST":                {realKey, "http://LOCALHOST:11434", false},
+		"real key, localhost without port":   {realKey, "http://localhost", false},
+		"real key, LOCALHOST over https":     {realKey, "https://LOCALHOST:11434", false},
 		"real key, 127.0.0.1":                {realKey, "http://127.0.0.1:11434", false},
 		"real key, other 127/8 address":      {realKey, "http://127.10.20.30:8080", false},
 		"real key, IPv6 loopback":            {realKey, "http://[::1]:11434", false},
@@ -401,6 +419,16 @@ func TestAnthropicPlaintextRealKey(t *testing.T) {
 			}
 			if k := strings.TrimSpace(tc.key); strings.Contains(err.Error(), k) || strings.Contains(err.Error(), k[len("sk-ant-"):]) {
 				t.Errorf("error holds the key or its secret part: %v", err)
+			}
+			// The URL can hold proxy credentials, so the error quotes neither it nor its parts.
+			u, perr := url.Parse(tc.baseURL)
+			if perr != nil {
+				t.Fatalf("test URL %q: %v", tc.baseURL, perr)
+			}
+			for _, part := range []string{tc.baseURL, u.Host, u.User.String()} {
+				if part != "" && strings.Contains(err.Error(), part) {
+					t.Errorf("error quotes %q from the URL: %v", part, err)
+				}
 			}
 		})
 	}

@@ -149,12 +149,13 @@ func Load(getenv func(string) string) (Config, error) {
 	if !absoluteHTTPURL(cfg.OllamaBaseURL) {
 		errs = append(errs, fmt.Errorf("GATEWAY_OLLAMA_BASE_URL: want an absolute http(s) URL, got %q", cfg.OllamaBaseURL))
 	}
+	// Neither message quotes the URL: it can hold proxy credentials, like the DSN below.
 	if !absoluteHTTPURL(cfg.AnthropicBaseURL) {
-		errs = append(errs, fmt.Errorf("GATEWAY_ANTHROPIC_BASE_URL: want an absolute http(s) URL, got %q", cfg.AnthropicBaseURL))
+		errs = append(errs, errors.New("GATEWAY_ANTHROPIC_BASE_URL: want an absolute http(s) URL"))
 	} else if plaintextRealKey(cfg.AnthropicBaseURL, cfg.AnthropicAPIKey) {
 		// The message names neither the key nor anything taken from it.
 		errs = append(errs, fmt.Errorf("GATEWAY_ANTHROPIC_BASE_URL: an Anthropic API key (%s...) is sent only over https "+
-			"or to a loopback host, got %q", anthropicKeyPrefix, cfg.AnthropicBaseURL))
+			"or to a loopback host", anthropicKeyPrefix))
 	}
 	// The parse error is not wrapped: it may quote the URL, and a URL can hold a password.
 	if store.ParseDSN(cfg.DatabaseURL) != nil {
@@ -245,7 +246,10 @@ func plaintextRealKey(baseURL, apiKey string) bool {
 		return false
 	}
 	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") {
+	// Exactly lowercase "localhost", never EqualFold: Go's ProxyFromEnvironment bypasses the
+	// proxy only for "localhost" and loopback IPs, and the adapter's transport is a clone of
+	// http.DefaultTransport, so http://LOCALHOST would send the key to an HTTP_PROXY in cleartext.
+	if host == "localhost" {
 		return false
 	}
 	ip := net.ParseIP(host)
