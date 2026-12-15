@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -131,38 +132,75 @@ func (s *sseWriter) sendChunk(c chunk) error {
 // serveStream answers stream=true (ADR-004, gateway.yaml "Streaming"). Until the first
 // byte is sent, a failure is a normal JSON error. After it, a failure just ends the
 // stream without [DONE], so the client can tell a broken stream from a finished one.
-// The attempt is recorded once, when the stream ends.
+// The attempt that streams is recorded once, when the stream ends; an attempt that failed
+// before its first delta is retried like a plain call, and recorded by the runner's report.
 func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r *http.Request,
 	a attempt, in chatInput, req provider.ChatRequest, arrived time.Time,
 ) {
-	start := time.Now()
-	deadlineHit := func() bool { return errors.Is(callCtx.Err(), context.DeadlineExceeded) }
-
-	stream, err := a.route.Adapter.Stream(callCtx, req)
-	if err != nil {
-		a.latency = time.Since(start)
-		h.fail(w, r, a, err, deadlineHit())
+	// Set by the attempt that got its first delta (or io.EOF); relay goes on from there.
+	var (
+		stream provider.ChatStream
+		text   string
+		err    error
+	)
+	run, callErr := h.retry.Run(callCtx, breakerKey(a.route), func(at retry.Attempt) error {
+		if stream != nil {
+			// Defensive: a stream from an earlier attempt is never left open. Run ends at the
+			// first success, so this should not happen.
+			_ = stream.Close()
+			stream, text, err = nil, "", nil
+		}
+		s, serr := a.route.Adapter.Stream(at.Ctx, req)
+		if serr != nil {
+			return serr
+		}
+		// Wait for the first delta before committing the 200, so a provider that fails
+		// before sending anything still gets its proper status, and the attempt can be
+		// retried. The attempt timeout covers this wait only.
+		t, rerr := s.Recv()
+		if rerr == nil && at.Ctx.Err() != nil {
+			// The first delta came after the attempt or the budget ended or the client left:
+			// nothing is sent yet, so this is still a normal JSON error, not a 200 with no
+			// content.
+			rerr = provider.FromContext(at.Ctx, a.route.Entry.Provider)
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			// Stop the provider before the error reply, the usage insert or the next attempt.
+			_ = s.Close()
+			return rerr
+		}
+		// Commit point: from here only the request deadline ends the stream. When the
+		// attempt timer fired after the check above, the context is cancelled already; the
+		// stream cannot be read, so drop it and let Run make it a retryable attempt timeout.
+		if !at.Settle() {
+			_ = s.Close()
+			return provider.FromContext(at.Ctx, a.route.Entry.Provider)
+		}
+		stream, text, err = s, t, rerr
+		// A success for the runner and the breaker (also as a half-open probe): a stream
+		// fault after the first delta is never retried and does not count for the breaker
+		// (retry.Health); relay records it as this attempt's outcome.
+		return nil
+	}, h.report(r.Context(), a))
+	a.n = run.Attempt
+	if callErr != nil {
+		if stream != nil {
+			// Defensive: Run ends at the first success, so a failed Run should hold no stream.
+			_ = stream.Close()
+		}
+		a.latency = run.Latency
+		deadlineHit := errors.Is(callCtx.Err(), context.DeadlineExceeded)
+		if run.Attempt == 0 {
+			h.notCalled(w, r, a, callErr, deadlineHit)
+			return
+		}
+		h.fail(w, r, a, callErr, deadlineHit)
 		return
 	}
+	start := run.Start
 	// Closed as soon as it is no longer read (below); the defer only covers a panic.
 	closeStream := sync.OnceValue(stream.Close)
 	defer func() { _ = closeStream() }()
-
-	// Wait for the first delta before committing the 200, so a provider that fails
-	// before sending anything still gets its proper status.
-	text, err := stream.Recv()
-	if err == nil && callCtx.Err() != nil {
-		// The first delta came after the budget ended or the client left: nothing is
-		// sent yet, so this is still a normal JSON error, not a 200 with no content.
-		err = provider.FromContext(callCtx, a.route.Entry.Provider)
-	}
-	if err != nil && !errors.Is(err, io.EOF) {
-		// Stop the provider before the error reply and the usage insert.
-		_ = closeStream()
-		a.latency = time.Since(start)
-		h.fail(w, r, a, err, deadlineHit())
-		return
-	}
 
 	sw := &sseWriter{w: w, rc: http.NewResponseController(w)}
 	if dl, ok := callCtx.Deadline(); ok {

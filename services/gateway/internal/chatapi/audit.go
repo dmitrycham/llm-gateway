@@ -22,7 +22,7 @@ func auditEvent(a attempt, outcome, errorCode string) store.AuditEvent {
 		Locality:      a.route.Entry.LocalityName(),
 		Provider:      a.route.Entry.Provider,
 		Model:         a.route.Entry.ProviderModel,
-		Attempt:       1,
+		Attempt:       attemptNumber(a.n),
 		PIIMode:       auditPIIMode(a.principal.PIIMode),
 		Outcome:       outcome,
 		ErrorCode:     errorCode,

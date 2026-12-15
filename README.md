@@ -109,6 +109,11 @@ make smoke                    # scripts/smoke-test.sh
   - `mock`: deterministic fake answers for tests and CI, with the extra aliases
     `mock-broken-stream`, `mock-error` and `mock-cloud` (the echo model marked as a cloud
     model, for the personal-data policy). The gateway logs a warning while it is active.
+    To test retries, a last user message (embeddings: a first text) such as
+    `mock:fault 429,500,ok` fails per attempt: attempt n uses step n, and the last step
+    repeats. Steps: `ok` (the normal answer), `429` (with `Retry-After: 1`), `500`, `529`,
+    `timeout` (waits until the attempt or request ends) and `slow` (1s per chunk). An empty
+    or unknown step list is a `502 provider_error`, never retried.
 
   `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead. With
   `GATEWAY_ANTHROPIC_API_KEY` set, either catalog also gets the `claude` alias (see
@@ -140,6 +145,39 @@ make smoke                    # scripts/smoke-test.sh
   least 80, and more if you raise either setting. The Helm chart computes it from the same
   values (`deploy/k8s/llm-gateway/templates/_helpers.tpl`). `Idempotency-Key` is
   rejected with `400 unsupported_parameter` until idempotent replay is built (ADR-009).
+
+  Retries and circuit breaker (spec §4.3, §6.2): only the gateway retries, on all three
+  provider routes (public chat, internal chat, embeddings), always with the same model. A
+  retryable failure (`429`, `5xx`, `529`, a connection failure, a timeout) gets another
+  attempt; any other `4xx`, a cancelled call and anything after the first streamed chunk
+  do not.
+  The wait before attempt n+1 is full jitter, random in `[0, min(max delay, base · 2^(n-1)))`,
+  or the provider's `Retry-After` when that is longer. One attempt may take up to
+  `GATEWAY_ATTEMPT_TIMEOUT`; for a stream, this bounds only the wait for the first chunk.
+  The cap also applies to local models: a plain Ollama answer that needs more than 25s is
+  now cut and retried, so raise it for a slow model. No attempt starts with less than
+  `GATEWAY_MIN_ATTEMPT_TIME` of the budget left; the client then gets the last error.
+  Every attempt has its own usage row and audit event (`attempt` 1, 2, 3, same
+  `request_id`), so an attempt that may have been billed can be paid twice. A breaker per
+  provider and provider model opens after `GATEWAY_BREAKER_FAILURES` consecutive failures
+  (`5xx`, `529`, timeouts, connection failures); while open, calls fail at once with
+  `503 provider_unavailable`, `retryable: true` and `Retry-After`, without a provider call
+  or a usage row. `retryable` is `false` when an earlier attempt of the same request may
+  have reached the provider, as for any `503` (gateway.yaml ServiceUnavailable). After
+  `GATEWAY_BREAKER_OPEN_DURATION` one probe call goes through; its
+  success closes the breaker. Each replica keeps its own breakers. Metrics:
+  `gateway_circuit_breaker_state{provider,model}` (0 closed, 1 half-open, 2 open) and
+  `gateway_circuit_breaker_rejections_total{provider,model}`. Settings (Go durations):
+
+  - `GATEWAY_RETRY_MAX_ATTEMPTS`: attempts per request, the first included (default `3`,
+    range `1..10`; `1` disables retries).
+  - `GATEWAY_RETRY_BASE_DELAY`: backoff cap before the second attempt (default `500ms`).
+  - `GATEWAY_RETRY_MAX_DELAY`: backoff cap (default `8s`, at least the base delay).
+  - `GATEWAY_ATTEMPT_TIMEOUT`: one attempt; a stream until its first chunk (default `25s`).
+  - `GATEWAY_MIN_ATTEMPT_TIME`: least time left for a new attempt (default `5s`).
+  - `GATEWAY_BREAKER_FAILURES`: consecutive failures that open a breaker (default `5`; `0`
+    disables the breakers).
+  - `GATEWAY_BREAKER_OPEN_DURATION`: time an open breaker refuses calls (default `30s`).
 - Internal listener (`:8081`, private network only — never published in Compose or the
   Ingress; the public `:8080` answers `404` for `/internal/*`):
   - `/internal/health/live`, `/internal/health/ready`, and `/metrics` require no token.
@@ -196,8 +234,9 @@ make smoke                    # scripts/smoke-test.sh
 
 The gateway calls the Claude API through the official Go SDK
 (`services/gateway/internal/provider/anthropic`, provider name `anthropic`). It serves the
-public `/v1/chat/completions` (plain and streaming) and the internal chat route. One attempt
-per request: no retries and no fallback yet (the SDK's own retries are off).
+public `/v1/chat/completions` (plain and streaming) and the internal chat route. The gateway
+retries a failed attempt (see "Retries and circuit breaker" above); there is no fallback yet,
+and the SDK's own retries are off.
 
 | Variable                     | Default                     | Meaning                                                                 |
 |------------------------------|-----------------------------|-------------------------------------------------------------------------|

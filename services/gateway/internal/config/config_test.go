@@ -33,6 +33,13 @@ func TestDefaults(t *testing.T) {
 		EmbeddingMaxBatchSize: DefaultEmbeddingMaxBatchSize,
 		CondenseModel:         "default-chat",
 		GenerateModel:         "default-chat",
+		RetryMaxAttempts:      3,
+		RetryBaseDelay:        500 * time.Millisecond,
+		RetryMaxDelay:         8 * time.Second,
+		AttemptTimeout:        25 * time.Second,
+		MinAttemptTime:        5 * time.Second,
+		BreakerFailures:       5,
+		BreakerOpenDuration:   30 * time.Second,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -57,6 +64,13 @@ func TestOverrides(t *testing.T) {
 		"GATEWAY_EMBEDDING_MAX_BATCH_SIZE": "32",
 		"GATEWAY_CONDENSE_MODEL":           "small-chat",
 		"GATEWAY_GENERATE_MODEL":           "large-chat",
+		"GATEWAY_RETRY_MAX_ATTEMPTS":       "4",
+		"GATEWAY_RETRY_BASE_DELAY":         "1s",
+		"GATEWAY_RETRY_MAX_DELAY":          "10s",
+		"GATEWAY_ATTEMPT_TIMEOUT":          "20s",
+		"GATEWAY_MIN_ATTEMPT_TIME":         "2s",
+		"GATEWAY_BREAKER_FAILURES":         "7",
+		"GATEWAY_BREAKER_OPEN_DURATION":    "1m",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -79,10 +93,85 @@ func TestOverrides(t *testing.T) {
 		EmbeddingMaxBatchSize: 32,
 		CondenseModel:         "small-chat",
 		GenerateModel:         "large-chat",
+		RetryMaxAttempts:      4,
+		RetryBaseDelay:        time.Second,
+		RetryMaxDelay:         10 * time.Second,
+		AttemptTimeout:        20 * time.Second,
+		MinAttemptTime:        2 * time.Second,
+		BreakerFailures:       7,
+		BreakerOpenDuration:   time.Minute,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
 	}
+}
+
+// LGW-57: the retry and breaker settings. Boundary values are accepted; every invalid one
+// names its variable.
+func TestRetrySettings(t *testing.T) {
+	valid := map[string]map[string]string{
+		"one attempt":           {"GATEWAY_RETRY_MAX_ATTEMPTS": "1"},
+		"ten attempts":          {"GATEWAY_RETRY_MAX_ATTEMPTS": "10"},
+		"max delay equals base": {"GATEWAY_RETRY_BASE_DELAY": "2s", "GATEWAY_RETRY_MAX_DELAY": "2s"},
+		"1ms attempt timeout":   {"GATEWAY_ATTEMPT_TIMEOUT": "1ms"},
+		"no minimum time":       {"GATEWAY_MIN_ATTEMPT_TIME": "0"},
+		"breaker disabled":      {"GATEWAY_BREAKER_FAILURES": "0"},
+	}
+	for name, vars := range valid {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(env(vars)); err != nil {
+				t.Errorf("Load(%v) = %v", vars, err)
+			}
+		})
+	}
+
+	invalid := []struct{ name, value string }{
+		{"GATEWAY_RETRY_MAX_ATTEMPTS", "0"},
+		{"GATEWAY_RETRY_MAX_ATTEMPTS", "11"},
+		{"GATEWAY_RETRY_MAX_ATTEMPTS", "many"},
+		{"GATEWAY_RETRY_BASE_DELAY", "0"},
+		{"GATEWAY_RETRY_BASE_DELAY", "-1s"},
+		{"GATEWAY_RETRY_BASE_DELAY", "soon"},
+		{"GATEWAY_RETRY_MAX_DELAY", "0"},
+		{"GATEWAY_RETRY_MAX_DELAY", "100ms"}, // below the default base delay
+		{"GATEWAY_ATTEMPT_TIMEOUT", "0"},
+		{"GATEWAY_ATTEMPT_TIMEOUT", "999us"},
+		{"GATEWAY_ATTEMPT_TIMEOUT", "25"},
+		{"GATEWAY_MIN_ATTEMPT_TIME", "-1ns"},
+		{"GATEWAY_BREAKER_FAILURES", "-1"},
+		{"GATEWAY_BREAKER_FAILURES", "1.5"},
+		{"GATEWAY_BREAKER_OPEN_DURATION", "0"},
+		{"GATEWAY_BREAKER_OPEN_DURATION", "-30s"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name+"="+tc.value, func(t *testing.T) {
+			_, err := Load(env(map[string]string{tc.name: tc.value}))
+			if err == nil || !strings.Contains(err.Error(), tc.name) {
+				t.Errorf("Load() = %v, want an error naming %s", err, tc.name)
+			}
+		})
+	}
+
+	t.Run("all reported together", func(t *testing.T) {
+		names := []string{
+			"GATEWAY_RETRY_MAX_ATTEMPTS", "GATEWAY_RETRY_BASE_DELAY", "GATEWAY_RETRY_MAX_DELAY",
+			"GATEWAY_ATTEMPT_TIMEOUT", "GATEWAY_MIN_ATTEMPT_TIME", "GATEWAY_BREAKER_FAILURES",
+			"GATEWAY_BREAKER_OPEN_DURATION",
+		}
+		vars := map[string]string{}
+		for _, n := range names {
+			vars[n] = "-1"
+		}
+		_, err := Load(env(vars))
+		if err == nil {
+			t.Fatal("Load accepted invalid values")
+		}
+		for _, n := range names {
+			if !strings.Contains(err.Error(), n) {
+				t.Errorf("error lacks %s: %v", n, err)
+			}
+		}
+	})
 }
 
 // LGW-55: each operation has its own variable, and an unset or empty one (Compose passes

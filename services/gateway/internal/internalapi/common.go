@@ -20,6 +20,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -231,6 +232,58 @@ func writeFailure(w http.ResponseWriter, r *http.Request, m mapped) {
 	limitWrite(w)
 	apierror.Write(w, r, m.status, m.body)
 	flush(w)
+}
+
+// asProviderError returns err as a *provider.Error; anything else is a provider_error.
+func asProviderError(err error, providerName string) *provider.Error {
+	if pe, ok := errors.AsType[*provider.Error](err); ok {
+		return pe
+	}
+	return &provider.Error{Class: provider.ClassProviderError, Provider: providerName, Err: err}
+}
+
+// reportAttempt logs the retry of failed attempt n and returns its usage outcome and
+// error code. Only the provider's status is logged, never its error text.
+func reportAttempt(ctx context.Context, logger *slog.Logger, n int, err error, key retry.Key,
+	requestID string,
+) (outcome, code string) {
+	pe := asProviderError(err, key.Provider)
+	attrs := []any{
+		"request_id", requestID, "provider", key.Provider, "model", key.Model, "attempt", n,
+		"error_class", string(pe.Class),
+	}
+	if pe.Status != 0 {
+		attrs = append(attrs, "provider_status", pe.Status)
+	}
+	logger.InfoContext(ctx, "retrying provider attempt", attrs...)
+	if pe.Class == provider.ClassCancelled {
+		return store.OutcomeCancelled, string(provider.ClassCancelled)
+	}
+	return store.OutcomeError, string(mapError(pe, false).code)
+}
+
+// notCalled answers a request that ended without an attempt to record: the circuit
+// breaker refused the call, the request ended during a backoff wait, or too little time
+// was left after it (the attempt before it is already recorded). A client that left gets
+// no reply.
+func notCalled(w http.ResponseWriter, r *http.Request, logger *slog.Logger, callErr error, key retry.Key,
+	deadlineHit bool,
+) {
+	reqID := requestid.FromContext(r.Context())
+	if errors.Is(callErr, retry.ErrCircuitOpen) {
+		logger.WarnContext(r.Context(), "circuit breaker open",
+			"request_id", reqID, "provider", key.Provider, "model", key.Model)
+	}
+	if r.Context().Err() != nil {
+		logger.DebugContext(r.Context(), "client gone before the next provider attempt", "request_id", reqID)
+		return
+	}
+	writeFailure(w, r, mapError(asProviderError(callErr, key.Provider), deadlineHit))
+}
+
+// attemptNumber is the attempt column value; an unset number counts as the first.
+func attemptNumber(n int) int16 {
+	return int16(min(max(n, 1), math.MaxInt16)) //nolint:gosec // clamped to the int16 range
 }
 
 // storeAttempt writes the usage row and the audit event of an attempt. The write outlives

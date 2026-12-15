@@ -15,6 +15,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
 )
 
 const (
@@ -46,6 +48,8 @@ type Metrics struct {
 	attempts        *prometheus.CounterVec
 	attemptDuration *prometheus.HistogramVec
 	ttfc            *prometheus.HistogramVec
+	breakerState    *prometheus.GaugeVec
+	breakerRejects  *prometheus.CounterVec
 }
 
 // New registers the gateway metrics and the Go runtime and process collectors.
@@ -79,11 +83,22 @@ func New() *Metrics {
 			Help:    "Time from arrival to the first flushed SSE chunk of a stream, by model alias and adapter.",
 			Buckets: ttfcBuckets,
 		}, []string{"model", "adapter"}),
+		// model is the provider's own model name here, bounded by the catalog and
+		// GATEWAY_EMBEDDING_MODEL.
+		breakerState: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "gateway_circuit_breaker_state",
+			Help: "Circuit breaker state by provider and provider model: 0 closed, 1 half-open, 2 open.",
+		}, []string{"provider", "model"}),
+		breakerRejects: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gateway_circuit_breaker_rejections_total",
+			Help: "Calls a circuit breaker refused without calling the provider (open, or half-open with its probe in flight), by provider and provider model.",
+		}, []string{"provider", "model"}),
 	}
 	m.reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		m.requests, m.requestDuration, m.inFlight, m.attempts, m.attemptDuration, m.ttfc,
+		m.breakerState, m.breakerRejects,
 	)
 	return m
 }
@@ -102,6 +117,16 @@ func (m *Metrics) ObserveAttempt(model, adapter, result string, d time.Duration)
 // ObserveTTFC records the time from arrival to the first flushed chunk of a stream.
 func (m *Metrics) ObserveTTFC(model, adapter string, d time.Duration) {
 	m.ttfc.WithLabelValues(model, adapter).Observe(d.Seconds())
+}
+
+// SetBreakerState exports the state of the circuit breaker of a provider model.
+func (m *Metrics) SetBreakerState(provider, model string, s retry.State) {
+	m.breakerState.WithLabelValues(provider, model).Set(float64(s))
+}
+
+// CountBreakerRejection counts a call the circuit breaker refused.
+func (m *Metrics) CountBreakerRejection(provider, model string) {
+	m.breakerRejects.WithLabelValues(provider, model).Inc()
 }
 
 // Routes returns a route-label function for mux that only ever returns one of patterns

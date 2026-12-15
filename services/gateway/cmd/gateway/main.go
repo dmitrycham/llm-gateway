@@ -43,6 +43,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/ollama"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/telemetry"
 )
@@ -189,6 +190,23 @@ func internalChatConfig(cfg config.Config, models *provider.Registry) (internala
 	return internalapi.ChatConfig{Condense: condense, Generate: generate, MaxDeadline: cfg.MaxDeadline}, nil
 }
 
+// The metrics export the breaker state and refusals.
+var _ retry.Observer = (*metrics.Metrics)(nil)
+
+// newRetrier builds the retry runner of the provider calls and its circuit breakers
+// (GATEWAY_RETRY_*, GATEWAY_ATTEMPT_TIMEOUT, GATEWAY_MIN_ATTEMPT_TIME, GATEWAY_BREAKER_*).
+func newRetrier(cfg config.Config, m *metrics.Metrics, logger *slog.Logger) *retry.Runner {
+	logger.Info("retries", "max_attempts", cfg.RetryMaxAttempts, "attempt_timeout", cfg.AttemptTimeout.String(),
+		"breaker_failures", cfg.BreakerFailures, "breaker_open_duration", cfg.BreakerOpenDuration.String())
+	return retry.New(retry.Policy{
+		MaxAttempts:    cfg.RetryMaxAttempts,
+		BaseDelay:      cfg.RetryBaseDelay,
+		MaxDelay:       cfg.RetryMaxDelay,
+		AttemptTimeout: cfg.AttemptTimeout,
+		MinAttemptTime: cfg.MinAttemptTime,
+	}, retry.NewBreakers(cfg.BreakerFailures, cfg.BreakerOpenDuration, m, logger))
+}
+
 // run serves the probes until SIGTERM or SIGINT, then shuts down gracefully.
 func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) error {
 	cfg, err := config.Load(getenv)
@@ -251,6 +269,9 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 		draining     atomic.Bool
 	)
 	m := metrics.New()
+	// One runner and one set of breakers for the three provider-calling routes, so a
+	// provider model's breaker counts the failures of all of them.
+	retrier := newRetrier(cfg, m, logger)
 	internalRoutes := map[string]http.Handler{
 		embeddingsRoute: internalapi.NewEmbeddings(embedder, internalapi.EmbeddingConfig{
 			ProviderName: cfg.LLMProvider,
@@ -258,15 +279,15 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 			Dimensions:   cfg.EmbeddingDimensions,
 			MaxBatchSize: cfg.EmbeddingMaxBatchSize,
 			MaxDeadline:  cfg.MaxDeadline,
-		}, db, m, logger),
-		internalChatRoute: internalapi.NewChat(chatCfg, db, m, logger),
+		}, db, m, logger).WithRetry(retrier),
+		internalChatRoute: internalapi.NewChat(chatCfg, db, m, logger).WithRetry(retrier),
 	}
 	internalSrv := newServer(internalHandlerWithDrain(
 		health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), internalRoutes, cfg.ServiceToken, m,
 		shuttingDown.Load, draining.Load),
 		logger)
 	publicSrv := newServer(closeWhenShuttingDown(shuttingDown.Load,
-		publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger), m, logger)), logger)
+		publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger).WithRetry(retrier), m, logger)), logger)
 	servers := []*http.Server{internalSrv, publicSrv}
 	serveErr := make(chan error, len(servers))
 	for i, ln := range []net.Listener{internalLn, publicLn} {

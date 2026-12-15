@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"slices"
@@ -44,6 +45,15 @@ const (
 	// DefaultChatModel is the catalog alias of the internal operations condense and
 	// generate. Both embedded catalogs have it; a custom one may not.
 	DefaultChatModel = "default-chat"
+	// Retries and the circuit breaker (spec §4.3, §10).
+	DefaultRetryMaxAttempts    = 3
+	MaxRetryMaxAttempts        = 10
+	DefaultRetryBaseDelay      = 500 * time.Millisecond
+	DefaultRetryMaxDelay       = 8 * time.Second
+	DefaultAttemptTimeout      = 25 * time.Second
+	DefaultMinAttemptTime      = 5 * time.Second
+	DefaultBreakerFailures     = 5
+	DefaultBreakerOpenDuration = 30 * time.Second
 )
 
 // Config holds the gateway settings.
@@ -108,6 +118,27 @@ type Config struct {
 	// GATEWAY_GENERATE_MODEL). They are checked against the catalog at startup.
 	CondenseModel string
 	GenerateModel string
+	// RetryMaxAttempts is the most provider attempts of one request, the first included
+	// (GATEWAY_RETRY_MAX_ATTEMPTS, 1 to 10; 1 disables retries).
+	RetryMaxAttempts int
+	// RetryBaseDelay is the backoff cap before the second attempt; it doubles for each
+	// later one (GATEWAY_RETRY_BASE_DELAY, a Go duration above 0).
+	RetryBaseDelay time.Duration
+	// RetryMaxDelay caps the backoff (GATEWAY_RETRY_MAX_DELAY, a Go duration, at least the
+	// base delay).
+	RetryMaxDelay time.Duration
+	// AttemptTimeout bounds one provider attempt; for a stream, only the wait for its first
+	// chunk (GATEWAY_ATTEMPT_TIMEOUT, a Go duration, at least 1ms).
+	AttemptTimeout time.Duration
+	// MinAttemptTime is the least time left that a new attempt needs: none starts with less
+	// (GATEWAY_MIN_ATTEMPT_TIME, a Go duration; 0 allows any).
+	MinAttemptTime time.Duration
+	// BreakerFailures is the number of consecutive failures that open the circuit breaker
+	// of a provider model (GATEWAY_BREAKER_FAILURES; 0 disables the breaker).
+	BreakerFailures int
+	// BreakerOpenDuration is how long an open breaker refuses calls before it lets one
+	// probe through (GATEWAY_BREAKER_OPEN_DURATION, a Go duration above 0).
+	BreakerOpenDuration time.Duration
 }
 
 // Load reads the settings through getenv (os.Getenv in production). An unset or empty
@@ -139,6 +170,13 @@ func Load(getenv func(string) string) (Config, error) {
 		EmbeddingMaxBatchSize: DefaultEmbeddingMaxBatchSize,
 		CondenseModel:         or(getenv("GATEWAY_CONDENSE_MODEL"), DefaultChatModel),
 		GenerateModel:         or(getenv("GATEWAY_GENERATE_MODEL"), DefaultChatModel),
+		RetryMaxAttempts:      DefaultRetryMaxAttempts,
+		RetryBaseDelay:        DefaultRetryBaseDelay,
+		RetryMaxDelay:         DefaultRetryMaxDelay,
+		AttemptTimeout:        DefaultAttemptTimeout,
+		MinAttemptTime:        DefaultMinAttemptTime,
+		BreakerFailures:       DefaultBreakerFailures,
+		BreakerOpenDuration:   DefaultBreakerOpenDuration,
 	}
 	var errs []error
 
@@ -217,11 +255,64 @@ func Load(getenv func(string) string) (Config, error) {
 			cfg.EmbeddingMaxBatchSize = n
 		}
 	}
+	errs = append(errs, loadRetry(getenv, &cfg)...)
 
 	if err := errors.Join(errs...); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// loadRetry reads the retry and circuit breaker settings into cfg, which holds their
+// defaults, and returns their errors.
+func loadRetry(getenv func(string) string, cfg *Config) []error {
+	var errs []error
+	intVar := func(name string, lo, hi int, dst *int) {
+		v := getenv(name)
+		if v == "" {
+			return
+		}
+		n, err := strconv.Atoi(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+		case n < lo || n > hi:
+			errs = append(errs, fmt.Errorf("%s: must be between %d and %d, got %q", name, lo, hi, v))
+		default:
+			*dst = n
+		}
+	}
+	// durationVar accepts a value of at least lo; positive also rejects 0.
+	durationVar := func(name string, lo time.Duration, want string, dst *time.Duration) bool {
+		v := getenv(name)
+		if v == "" {
+			return true
+		}
+		d, err := time.ParseDuration(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+		case d < lo:
+			errs = append(errs, fmt.Errorf("%s: must be %s, got %q", name, want, v))
+		default:
+			*dst = d
+			return true
+		}
+		return false
+	}
+
+	intVar("GATEWAY_RETRY_MAX_ATTEMPTS", 1, MaxRetryMaxAttempts, &cfg.RetryMaxAttempts)
+	baseOK := durationVar("GATEWAY_RETRY_BASE_DELAY", 1, "above 0", &cfg.RetryBaseDelay)
+	maxOK := durationVar("GATEWAY_RETRY_MAX_DELAY", 1, "above 0", &cfg.RetryMaxDelay)
+	if baseOK && maxOK && cfg.RetryMaxDelay < cfg.RetryBaseDelay {
+		errs = append(errs, fmt.Errorf("GATEWAY_RETRY_MAX_DELAY: must be at least GATEWAY_RETRY_BASE_DELAY (%s), got %s",
+			cfg.RetryBaseDelay, cfg.RetryMaxDelay))
+	}
+	durationVar("GATEWAY_ATTEMPT_TIMEOUT", time.Millisecond, "at least 1ms", &cfg.AttemptTimeout)
+	durationVar("GATEWAY_MIN_ATTEMPT_TIME", 0, "not negative", &cfg.MinAttemptTime)
+	intVar("GATEWAY_BREAKER_FAILURES", 0, math.MaxInt32, &cfg.BreakerFailures)
+	durationVar("GATEWAY_BREAKER_OPEN_DURATION", 1, "above 0", &cfg.BreakerOpenDuration)
+	return errs
 }
 
 // absoluteHTTPURL reports whether v is an absolute http or https URL with a host.
