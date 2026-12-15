@@ -2,8 +2,10 @@ package anthropictest_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,6 +81,67 @@ func TestRequestChecks(t *testing.T) {
 				h.Set("X-Api-Key", " ")
 			},
 			wantStatus: http.StatusUnauthorized, wantType: "authentication_error", wantInMsg: "credentials",
+		},
+		{
+			name:       "basic authorization",
+			header:     func(h http.Header) { h.Set("Authorization", "Basic Zm9v") },
+			wantStatus: http.StatusUnauthorized, wantType: "authentication_error", wantInMsg: "credentials",
+		},
+		{
+			name:       "bearer without a space",
+			header:     func(h http.Header) { h.Set("Authorization", "Bearerxyz") },
+			wantStatus: http.StatusUnauthorized, wantType: "authentication_error", wantInMsg: "credentials",
+		},
+		{
+			name:       "bearer with an empty token",
+			header:     func(h http.Header) { h.Set("Authorization", "Bearer ") },
+			wantStatus: http.StatusUnauthorized, wantType: "authentication_error", wantInMsg: "credentials",
+		},
+		{
+			name:       "bearer alone",
+			header:     func(h http.Header) { h.Set("Authorization", "Bearer") },
+			wantStatus: http.StatusUnauthorized, wantType: "authentication_error", wantInMsg: "credentials",
+		},
+		{
+			name:       "bearer with a tab token",
+			header:     func(h http.Header) { h.Set("Authorization", "Bearer \t") },
+			wantStatus: http.StatusUnauthorized, wantType: "authentication_error", wantInMsg: "credentials",
+		},
+		{
+			name:       "lower-case bearer scheme",
+			header:     func(h http.Header) { h.Set("Authorization", "bearer "+mockKey) },
+			wantStatus: http.StatusUnauthorized, wantType: "authentication_error", wantInMsg: "credentials",
+		},
+		{
+			name:       "key without a scheme",
+			header:     func(h http.Header) { h.Set("Authorization", mockKey) },
+			wantStatus: http.StatusUnauthorized, wantType: "authentication_error", wantInMsg: "credentials",
+		},
+		{
+			name:       "two spaces before the token",
+			header:     func(h http.Header) { h.Set("Authorization", "Bearer  "+mockKey) },
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "x-api-key beside basic authorization",
+			header: func(h http.Header) {
+				h.Set("Authorization", "Basic Zm9v")
+				h.Set("X-Api-Key", mockKey)
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "blank x-api-key beside basic authorization",
+			header: func(h http.Header) {
+				h.Set("Authorization", "Basic Zm9v")
+				h.Set("X-Api-Key", "   ")
+			},
+			wantStatus: http.StatusUnauthorized, wantType: "authentication_error", wantInMsg: "credentials",
+		},
+		{
+			name:       "blank x-api-key beside a bearer key",
+			header:     func(h http.Header) { h.Set("X-Api-Key", "   ") },
+			wantStatus: http.StatusOK,
 		},
 		{
 			name:       "no anthropic-version",
@@ -380,6 +443,80 @@ func TestStatusScenarios(t *testing.T) {
 			}
 			if reply.Error.Type != tc.errType {
 				t.Errorf("error type = %q, want %q", reply.Error.Type, tc.errType)
+			}
+		})
+	}
+}
+
+// scenarioBody is a request whose user message is the scenario.
+func scenarioBody(scenario string, stream bool) string {
+	return fmt.Sprintf(`{"model":"claude-test","max_tokens":64,"stream":%t,"messages":[{"role":"user","content":%q}]}`,
+		stream, scenario)
+}
+
+// The non-JSON scenarios stream the events up to an error event whose data is not JSON.
+func TestNonJSONErrorScenarioStream(t *testing.T) {
+	for scenario, want := range map[string][]string{
+		anthropictest.ScenarioErrorInvalidJSONBeforeFirst: {"ping", "error"},
+		anthropictest.ScenarioErrorInvalidJSONAfterFirst: {
+			"message_start", "content_block_start", "content_block_delta", "error",
+		},
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			w := serve(t, anthropictest.New(), validHeaders(), scenarioBody(scenario, true))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d; body %s", w.Code, w.Body)
+			}
+			if got := w.Header().Get("Content-Type"); got != "text/event-stream" {
+				t.Errorf("Content-Type = %q, want text/event-stream", got)
+			}
+			var names, data []string
+			for line := range strings.Lines(w.Body.String()) {
+				line = strings.TrimRight(line, "\r\n")
+				if v, ok := strings.CutPrefix(line, "event: "); ok {
+					names = append(names, v)
+				}
+				if v, ok := strings.CutPrefix(line, "data: "); ok {
+					data = append(data, v)
+				}
+			}
+			if !slices.Equal(names, want) || len(data) != len(want) {
+				t.Fatalf("events = %q with %d data lines, want %q; body %s", names, len(data), want, w.Body)
+			}
+			last := data[len(data)-1]
+			if json.Valid([]byte(last)) || !strings.Contains(last, anthropictest.RawEventText) {
+				t.Errorf("error data = %q, want non-JSON text with %q", last, anthropictest.RawEventText)
+			}
+			for _, d := range data[:len(data)-1] {
+				if !json.Valid([]byte(d)) {
+					t.Errorf("data %q before the error is not JSON", d)
+				}
+			}
+		})
+	}
+}
+
+// A regular request with a non-JSON scenario is a plain 500 without any of the raw data.
+func TestNonJSONErrorScenarioRegular(t *testing.T) {
+	for _, scenario := range []string{
+		anthropictest.ScenarioErrorInvalidJSONBeforeFirst, anthropictest.ScenarioErrorInvalidJSONAfterFirst,
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			w := serve(t, anthropictest.New(), validHeaders(), scenarioBody(scenario, false))
+			if w.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500; body %s", w.Code, w.Body)
+			}
+			var reply errorReply
+			if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+				t.Fatalf("decode %s: %v", w.Body, err)
+			}
+			if reply.Type != "error" || reply.Error.Type != "api_error" || reply.Error.Message != "Internal server error" {
+				t.Errorf("reply = %+v, want api_error Internal server error", reply)
+			}
+			for _, leak := range []string{anthropictest.RawEventText, "upstream proxy failure"} {
+				if strings.Contains(w.Body.String(), leak) {
+					t.Errorf("body holds %q: %s", leak, w.Body)
+				}
 			}
 		})
 	}

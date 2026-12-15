@@ -724,6 +724,8 @@ func TestStreamBrokenAfterFirstDelta(t *testing.T) {
 		anthropictest.ScenarioNoStop:          "",
 		anthropictest.ScenarioUnknownStop:     "mock_unknown_reason",
 		anthropictest.ScenarioPauseTurn:       "pause_turn",
+
+		anthropictest.ScenarioErrorInvalidJSONAfterFirst: "error event: invalid JSON",
 	}
 	for scenario, text := range cases {
 		t.Run(scenario, func(t *testing.T) {
@@ -797,11 +799,36 @@ func TestStreamFaultBeforeFirstDelta(t *testing.T) {
 			}),
 			class: provider.ClassProviderError, status: 400, text: "invalid_request_error",
 		},
+		// Valid JSON is classified as before, whatever its shape: only non-JSON data is final.
+		"JSON error event without an error type": {
+			h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				sseWrite(w, evStart, `error|{"detail":"boom"}`)
+			}),
+			class: provider.ClassProviderError, retryable: true, status: 500, text: "claude api status 500",
+		},
 		"garbage event": {
 			h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				sseWrite(w, evStart, `content_block_delta|{not json`)
 			}),
 			class: provider.ClassProviderError,
+		},
+		"non-JSON error event after message_start": {
+			h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				sseWrite(w, evStart, "error|"+rawEventData)
+			}),
+			class: provider.ClassProviderError, text: "error event: invalid JSON",
+		},
+		"non-JSON error event after a ping": {
+			h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				sseWrite(w, evStart, `ping|{"type":"ping"}`, "error|"+rawEventData)
+			}),
+			class: provider.ClassProviderError, text: "error event: invalid JSON",
+		},
+		"non-JSON error event after an empty text block start": {
+			h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				sseWrite(w, evStart, evTextStart, "error|"+rawEventData)
+			}),
+			class: provider.ClassProviderError, text: "error event: invalid JSON",
 		},
 		"message_stop without a stop reason": {
 			h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1147,6 +1174,9 @@ func TestTransportErrors(t *testing.T) {
 			if pe := asErr(t, err); pe.Class != provider.ClassProviderUnavailable || !pe.Retryable || !pe.NotSent {
 				t.Errorf("%s error = %+v, want a retryable provider_unavailable that was not sent", what, pe)
 			}
+			if errors.Is(err, provider.ErrStreamBroken) {
+				t.Errorf("%s error = %v, want no ErrStreamBroken: nothing was streamed", what, err)
+			}
 		}
 	})
 
@@ -1319,6 +1349,7 @@ func TestKeyNeverInErrors(t *testing.T) {
 		anthropictest.ScenarioErrorBeforeFirst, anthropictest.ScenarioErrorAfterFirst,
 		anthropictest.ScenarioNoStop, anthropictest.ScenarioToolUse, anthropictest.ScenarioUnknownStop,
 		anthropictest.ScenarioPauseTurn, anthropictest.ScenarioRefusal,
+		anthropictest.ScenarioErrorInvalidJSONBeforeFirst, anthropictest.ScenarioErrorInvalidJSONAfterFirst,
 	}
 	e, _ := mockEnv(t)
 	var errs []error
@@ -1351,5 +1382,275 @@ func TestKeyNeverInErrors(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// rawEventData is the data of an error event that is not JSON, as a broken proxy may send.
+const rawEventData = "upstream proxy failure: <html>" + anthropictest.RawEventText + "</html>"
+
+// wantNotPrinted checks every error of the tree of err, however it is printed, for secrets.
+// It follows both forms of Unwrap: a broken stream wraps two errors at once.
+func wantNotPrinted(t *testing.T, err error, secrets ...string) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	for _, out := range []string{err.Error(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
+		for _, s := range secrets {
+			if strings.Contains(out, s) {
+				t.Errorf("error holds %q: %s", s, out)
+			}
+		}
+	}
+	switch u := err.(type) { //nolint:errorlint // walks the tree node by node
+	case interface{ Unwrap() error }:
+		wantNotPrinted(t, u.Unwrap(), secrets...)
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			wantNotPrinted(t, e, secrets...)
+		}
+	}
+}
+
+// wantInvalidEventError checks the broken stream of an error event that is not JSON: final,
+// sent, without a status, and with the fixed text.
+func wantInvalidEventError(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, provider.ErrStreamBroken) {
+		t.Fatalf("error = %v, want ErrStreamBroken", err)
+	}
+	pe := asErr(t, err)
+	if pe.Class != provider.ClassProviderError || pe.Retryable || pe.NotSent || pe.Status != 0 {
+		t.Errorf("error = %+v, want a final provider_error, sent, without a status", pe)
+	}
+	if !strings.Contains(err.Error(), "error event: invalid JSON") {
+		t.Errorf("error %q lacks the fixed text", err)
+	}
+}
+
+// An error event that is not JSON and comes before message_start fails Stream itself. It
+// must not be taken for a transport failure or for an API error with a type.
+func TestStreamNonJSONErrorEventFirst(t *testing.T) {
+	e, srv := mockEnv(t)
+	s, err := e.a.Stream(t.Context(), chatReq(anthropictest.ScenarioErrorInvalidJSONBeforeFirst))
+	if s != nil {
+		s.Close()
+		t.Error("Stream returned a stream, want only the error")
+	}
+	wantInvalidEventError(t, err)
+	wantNotPrinted(t, err, anthropictest.RawEventText, "upstream proxy failure", testKey)
+	if n := srv.Requests(); n != 1 {
+		t.Errorf("requests = %d, want 1", n)
+	}
+}
+
+// Whatever the data of a non-JSON error event holds, the key included, neither it nor the key
+// reaches an error: as the first event, before the first text delta and after it.
+func TestStreamNonJSONErrorEventData(t *testing.T) {
+	const marker = "proxy-raw-marker"
+	data := map[string]string{
+		"echoed key":            marker + " x-api-key " + testKey,
+		"truncated JSON":        `{"type":"error","error":{"type":"overloaded_error","message":"` + marker + " " + testKey,
+		"JSON then garbage":     `{"type":"error"} ` + marker + " " + testKey,
+		"SDK prefix in data":    "received error while streaming: " + marker + " " + testKey,
+		"format verbs in data":  "%s %w " + marker + " " + testKey,
+		"long data, key at end": marker + strings.Repeat("x", 1000) + testKey,
+		"empty data":            "",
+		// These start like a JSON value, but the data as a whole is not JSON.
+		"status line":       "502 Bad Gateway " + marker + " " + testKey,
+		"quoted, then text": `"upstream" ` + marker + " " + testKey,
+		"null, then text":   "null " + marker + " " + testKey,
+	}
+	positions := map[string]struct {
+		before []string
+		text   string // returned before the fault
+	}{
+		"first event":      {},
+		"after start":      {before: []string{evStart}},
+		"after first text": {before: []string{evStart, evTextStart, evText}, text: "Hi"},
+	}
+	for dataName, d := range data {
+		for posName, pos := range positions {
+			t.Run(dataName+", "+posName, func(t *testing.T) {
+				events := append(append([]string(nil), pos.before...), "error|"+d)
+				e := raw(t, func(w http.ResponseWriter, _ *http.Request) { sseWrite(w, events...) })
+				s, err := e.a.Stream(t.Context(), chatReq("hello"))
+				if len(pos.before) == 0 {
+					if s != nil {
+						s.Close()
+						t.Error("Stream returned a stream, want only the error")
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("Stream = %v, want the stream (message_start arrived)", err)
+					}
+					defer s.Close()
+					var text string
+					text, err = drain(t, s)
+					if text != pos.text {
+						t.Errorf("text = %q, want %q", text, pos.text)
+					}
+					// The same error is kept for later calls.
+					if _, again := s.Recv(); again != err { //nolint:errorlint // the identical value
+						t.Errorf("second Recv = %v, want %v", again, err)
+					}
+				}
+				wantInvalidEventError(t, err)
+				wantNotPrinted(t, err, marker, testKey)
+			})
+		}
+	}
+}
+
+// The mock's after-first scenario: the text arrives, then the broken stream, and nothing of
+// the raw data is in any error of the tree.
+func TestStreamNonJSONErrorEventAfterText(t *testing.T) {
+	e, _ := mockEnv(t)
+	s, err := e.a.Stream(t.Context(), chatReq(anthropictest.ScenarioErrorInvalidJSONAfterFirst))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	text, err := drain(t, s)
+	if want := anthropictest.AnswerPrefix + anthropictest.ScenarioErrorInvalidJSONAfterFirst; text != want {
+		t.Errorf("text = %q, want %q", text, want)
+	}
+	wantInvalidEventError(t, err)
+	wantNotPrinted(t, err, anthropictest.RawEventText, "upstream proxy failure", testKey)
+	if _, again := s.Recv(); again != err { //nolint:errorlint // the identical value
+		t.Errorf("second Recv = %v, want %v", again, err)
+	}
+}
+
+// Thinking is work the provider may bill: the fault is final all the same, and not NotSent.
+func TestStreamNonJSONErrorEventAfterThinking(t *testing.T) {
+	e := raw(t, func(w http.ResponseWriter, _ *http.Request) {
+		sseWrite(w, evStart,
+			`content_block_start|{"type":"content_block_start","index":0,`+
+				`"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+			"error|"+rawEventData)
+	})
+	s, err := e.a.Stream(t.Context(), chatReq("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	text, err := drain(t, s)
+	if text != "" {
+		t.Errorf("text = %q, want none", text)
+	}
+	wantInvalidEventError(t, err)
+	wantNotPrinted(t, err, anthropictest.RawEventText)
+}
+
+// SDK v2.21.0 returns a plain error with sdkEventErrorPrefix only when it has no response, so
+// no server test reaches that branch of isRawEventError: it is checked here on the error
+// itself. An API error counts by its status and data, not by this prefix.
+func TestIsRawEventError(t *testing.T) {
+	apiErr := func(status int, data string) *sdk.Error {
+		e := &sdk.Error{StatusCode: status}
+		// Called directly: json.Unmarshal would refuse invalid JSON before the method.
+		_ = e.UnmarshalJSON([]byte(data))
+		// The case means what its name says only if RawJSON is as valid as the data.
+		if json.Valid([]byte(e.RawJSON())) != json.Valid([]byte(data)) {
+			t.Fatalf("RawJSON = %q for data %q", e.RawJSON(), data)
+		}
+		return e
+	}
+	const validJSON = `{"type":"error","error":{"type":"api_error","message":"boom"}}`
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "prefix error with non-JSON data",
+			err:  fmt.Errorf("received error while streaming: %s", "upstream proxy failure "+testKey),
+			want: true,
+		},
+		{name: "prefix error without data", err: fmt.Errorf("received error while streaming: %s", ""), want: true},
+		{name: "nil"},
+		{name: "unexpected EOF", err: io.ErrUnexpectedEOF},
+		{name: "dial error", err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}},
+		{name: "context cancelled", err: context.Canceled},
+		{name: "prefix not at the start", err: errors.New("proxy: received error while streaming: boom")},
+		{name: "API error with valid JSON", err: apiErr(http.StatusOK, validJSON)},
+		{name: "HTTP error status with non-JSON data", err: apiErr(http.StatusBadGateway, "<html>bad gateway</html>")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRawEventError(tc.err); got != tc.want {
+				t.Errorf("isRawEventError = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The plain prefix error holds the raw event data: it ends as a final broken stream with a
+// fixed text, before and after the first text delta, and a cancelled request still wins.
+func TestStreamFailPrefixEventError(t *testing.T) {
+	const raw = "upstream proxy failure: <html>" + anthropictest.RawEventText + " x-api-key " + testKey + "</html>"
+	cause := fmt.Errorf("received error while streaming: %s", raw)
+	for _, tc := range []struct {
+		name      string
+		sent      bool
+		cancelled bool
+	}{
+		{name: "before the first text delta"},
+		{name: "after the first text delta", sent: true},
+		{name: "cancelled before the first text delta", cancelled: true},
+		{name: "cancelled after the first text delta", sent: true, cancelled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+			s := &stream{adapter: New("http://claude.test", testKey, &http.Transport{}), ctx: ctx, sent: tc.sent}
+
+			safe := s.safeCause(cause)
+			if safe.Error() != "error event: invalid JSON" {
+				t.Errorf("safeCause = %q, want the fixed text", safe)
+			}
+			wantNotPrinted(t, safe, raw, anthropictest.RawEventText, testKey)
+
+			err := s.fail(cause)
+			if tc.cancelled {
+				pe := asErr(t, err)
+				if pe.Class != provider.ClassCancelled || pe.Retryable || pe.NotSent || pe.Status != 0 {
+					t.Errorf("error = %+v, want a final cancelled error", pe)
+				}
+				if !errors.Is(err, provider.ErrStreamBroken) || !strings.Contains(err.Error(), "error event: invalid JSON") {
+					t.Errorf("error = %v, want a broken stream with the fixed text", err)
+				}
+			} else {
+				wantInvalidEventError(t, err)
+			}
+			wantNotPrinted(t, err, raw, anthropictest.RawEventText, testKey)
+			// The error is kept for later calls.
+			if _, again := s.Recv(); again != err { //nolint:errorlint // the identical value
+				t.Errorf("Recv = %v, want %v", again, err)
+			}
+		})
+	}
+}
+
+// A regular request with the non-JSON scenarios is a plain 500, retryable as any other.
+func TestGenerateNonJSONErrorScenarios(t *testing.T) {
+	for _, scenario := range []string{
+		anthropictest.ScenarioErrorInvalidJSONBeforeFirst, anthropictest.ScenarioErrorInvalidJSONAfterFirst,
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			e, _ := mockEnv(t)
+			_, err := e.a.Generate(t.Context(), chatReq(scenario))
+			pe := asErr(t, err)
+			if pe.Class != provider.ClassProviderError || !pe.Retryable || pe.NotSent || pe.Status != http.StatusInternalServerError {
+				t.Errorf("error = %+v, want a retryable provider_error with status 500", pe)
+			}
+			if !strings.Contains(err.Error(), "api_error") {
+				t.Errorf("error %q lacks api_error", err)
+			}
+			wantNotPrinted(t, err, anthropictest.RawEventText, "upstream proxy failure", testKey)
+		})
 	}
 }

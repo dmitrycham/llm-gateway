@@ -280,6 +280,9 @@ func TestClaudeErrors(t *testing.T) {
 		"cut before first":       {anthropictest.ScenarioCutBeforeFirst, true, 502, apierror.TypeAPI, apierror.CodeProviderError, false, ""},
 		"tool_use block":         {anthropictest.ScenarioToolUse, false, 502, apierror.TypeAPI, apierror.CodeProviderError, false, ""},
 		"tool_use block, stream": {anthropictest.ScenarioToolUse, true, 502, apierror.TypeAPI, apierror.CodeProviderError, false, ""},
+		"non-JSON error before first": {
+			anthropictest.ScenarioErrorInvalidJSONBeforeFirst, true, 502, apierror.TypeAPI, apierror.CodeProviderError, false, "",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -327,7 +330,7 @@ func TestClaudeTimeout(t *testing.T) {
 func TestClaudeStreamBrokenAfterFirstChunk(t *testing.T) {
 	for _, scenario := range []string{
 		anthropictest.ScenarioCutAfterFirst, anthropictest.ScenarioErrorAfterFirst, anthropictest.ScenarioNoStop,
-		anthropictest.ScenarioUnknownStop,
+		anthropictest.ScenarioUnknownStop, anthropictest.ScenarioErrorInvalidJSONAfterFirst,
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			e := newClaudeEnv(t)
@@ -342,6 +345,34 @@ func TestClaudeStreamBrokenAfterFirstChunk(t *testing.T) {
 				}
 			}
 			wantClaudeRow(t, e, store.OutcomeError, "provider_error", false)
+		})
+	}
+}
+
+// The data of a non-JSON error event reaches no reply and no log line, before the first
+// chunk and after it.
+func TestClaudeNonJSONErrorEventNotLogged(t *testing.T) {
+	for name, tc := range map[string]struct{ scenario, logged string }{
+		// Before the first chunk the reply is a JSON error; after it the handler warns.
+		"before first": {anthropictest.ScenarioErrorInvalidJSONBeforeFirst, "error event: invalid JSON"},
+		"after first":  {anthropictest.ScenarioErrorInvalidJSONAfterFirst, `"msg":"stream ended early"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newClaudeEnv(t)
+			rec := e.post(t, claudeBody(t, tc.scenario, streamWithUsage), nil)
+			logs := e.logs.String()
+			for _, want := range []string{tc.logged, "error event: invalid JSON"} {
+				if !strings.Contains(logs, want) {
+					t.Errorf("logs lack %q; the check would prove nothing: %s", want, logs)
+				}
+			}
+			for _, out := range []string{logs, rec.Body.String()} {
+				for _, leak := range []string{anthropictest.RawEventText, "upstream proxy failure", claudeKey} {
+					if strings.Contains(out, leak) {
+						t.Errorf("output holds %q: %s", leak, out)
+					}
+				}
+			}
 		})
 	}
 }
