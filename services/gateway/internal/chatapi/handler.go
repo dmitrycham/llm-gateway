@@ -2,9 +2,10 @@
 // OpenAI-compatible subset of gateway.yaml (ADR-013), as JSON or, with stream=true, as
 // Server-Sent Events (ADR-004).
 //
-// One request makes one provider attempt; retries and fallback come later (ADR-003).
-// Every attempt is recorded in gateway.llm_usage_events, in the append-only
-// gateway.audit_events (LGW-31) and in the metrics (ADR-011). A request that a policy
+// A retryable provider failure is retried by the retry runner (ADR-003), but never once
+// the first chunk of a stream was sent; fallback comes later. Every attempt is recorded
+// in gateway.llm_usage_events, in the append-only gateway.audit_events (LGW-31) and in
+// the metrics (ADR-011). A request that a policy
 // blocks gets an audit event only.
 package chatapi
 
@@ -28,6 +29,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -97,6 +99,7 @@ type Handler struct {
 	recorder    AttemptRecorder
 	observer    AttemptObserver
 	maxDeadline time.Duration
+	retry       *retry.Runner
 	logger      *slog.Logger
 }
 
@@ -104,7 +107,20 @@ type Handler struct {
 func New(models Resolver, recorder AttemptRecorder, observer AttemptObserver, maxDeadline time.Duration,
 	logger *slog.Logger,
 ) *Handler {
-	return &Handler{models: models, recorder: recorder, observer: observer, maxDeadline: maxDeadline, logger: logger}
+	return &Handler{
+		models: models, recorder: recorder, observer: observer, maxDeadline: maxDeadline,
+		retry: retry.Single(), logger: logger,
+	}
+}
+
+// WithRetry sets the runner of provider attempts; the default is retry.Single(), and nil
+// restores it.
+func (h *Handler) WithRetry(r *retry.Runner) *Handler {
+	if r == nil {
+		r = retry.Single()
+	}
+	h.retry = r
+	return h
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -194,10 +210,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	start := time.Now()
-	res, callErr := route.Adapter.Generate(callCtx, req)
-	a.latency = time.Since(start)
-	if callErr == nil {
+	var res provider.ChatResult
+	run, callErr := h.retry.Run(callCtx, breakerKey(route), func(at retry.Attempt) error {
+		var err error
+		res, err = route.Adapter.Generate(at.Ctx, req)
+		return err
+	}, h.report(ctx, a))
+	a.n, a.latency = run.Attempt, run.Latency
+	deadlineHit := errors.Is(callCtx.Err(), context.DeadlineExceeded)
+	switch {
+	case callErr == nil:
 		a.usage, a.usageSource = res.Usage, res.UsageSource
 		// Reply first: the usage and audit write must not delay an answer that is already
 		// paid for.
@@ -205,9 +227,61 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, newCompletion(in.alias, res, time.Now()))
 		flush(w)
 		h.record(ctx, a, store.OutcomeSuccess, "")
+	case run.Attempt == 0:
+		h.notCalled(w, r, a, callErr, deadlineHit)
+	default:
+		h.fail(w, r, a, callErr, deadlineHit)
+	}
+}
+
+// breakerKey is the circuit breaker of a route: its provider and provider model.
+func breakerKey(route provider.Route) retry.Key {
+	return retry.Key{Provider: route.Entry.Provider, Model: route.Entry.ProviderModel}
+}
+
+// report records a failed attempt that the runner retries, and logs the retry. The
+// provider's error text is not logged: the final failure logs it once.
+func (h *Handler) report(ctx context.Context, a attempt) retry.Report {
+	return func(n int, latency time.Duration, err error) {
+		a.n, a.latency = n, latency
+		pe := asProviderError(err, a.route.Entry.Provider)
+		attrs := []any{
+			"request_id", a.requestID, "provider", a.route.Entry.Provider, "model", a.route.Entry.ProviderModel,
+			"attempt", n, "error_class", string(pe.Class),
+		}
+		if pe.Status != 0 {
+			attrs = append(attrs, "provider_status", pe.Status)
+		}
+		h.logger.InfoContext(ctx, "retrying provider attempt", attrs...)
+		outcome, code := store.OutcomeError, string(mapError(pe, false).code)
+		if pe.Class == provider.ClassCancelled {
+			outcome, code = store.OutcomeCancelled, string(provider.ClassCancelled)
+		}
+		h.record(ctx, a, outcome, code)
+	}
+}
+
+// asProviderError returns err as a *provider.Error; anything else is a provider_error.
+func asProviderError(err error, providerName string) *provider.Error {
+	if pe, ok := errors.AsType[*provider.Error](err); ok {
+		return pe
+	}
+	return &provider.Error{Class: provider.ClassProviderError, Provider: providerName, Err: err}
+}
+
+// notCalled answers a request that ended without an attempt to record: the circuit
+// breaker refused the call, the request ended during a backoff wait, or too little time
+// was left after it (the attempt before it is already recorded). Nothing is recorded here.
+func (h *Handler) notCalled(w http.ResponseWriter, r *http.Request, a attempt, callErr error, deadlineHit bool) {
+	if errors.Is(callErr, retry.ErrCircuitOpen) {
+		h.logger.WarnContext(r.Context(), "circuit breaker open",
+			"request_id", a.requestID, "provider", a.route.Entry.Provider, "model", a.route.Entry.ProviderModel)
+	}
+	if r.Context().Err() != nil {
+		h.logger.DebugContext(r.Context(), "client gone before the next provider attempt", "request_id", a.requestID)
 		return
 	}
-	h.fail(w, r, a, callErr, errors.Is(callCtx.Err(), context.DeadlineExceeded))
+	writeFailure(w, r, mapError(asProviderError(callErr, a.route.Entry.Provider), deadlineHit))
 }
 
 // attempt is what the usage row, the audit event and the log line need about one
@@ -216,7 +290,9 @@ type attempt struct {
 	principal store.Principal
 	requestID string
 	route     provider.Route
-	latency   time.Duration
+	// n is the 1-based attempt number.
+	n       int
+	latency time.Duration
 	// ttfc is the time from arrival to the first flushed SSE chunk; zero when none was.
 	ttfc time.Duration
 	// redactions are the personal-data counts by type; nil when redaction did not apply.
@@ -316,10 +392,7 @@ func (h *Handler) beforeCall(w http.ResponseWriter, r *http.Request) {
 // fail answers a failed attempt with its gateway.yaml error, then records it.
 // deadlineHit reports that the request's own time budget ran out during the call.
 func (h *Handler) fail(w http.ResponseWriter, r *http.Request, a attempt, callErr error, deadlineHit bool) {
-	pe, ok := errors.AsType[*provider.Error](callErr)
-	if !ok {
-		pe = &provider.Error{Class: provider.ClassProviderError, Provider: a.route.Entry.Provider, Err: callErr}
-	}
+	pe := asProviderError(callErr, a.route.Entry.Provider)
 	m := mapError(pe, deadlineHit)
 
 	if r.Context().Err() != nil {
@@ -336,14 +409,25 @@ func (h *Handler) fail(w http.ResponseWriter, r *http.Request, a attempt, callEr
 	}
 
 	h.logger.WarnContext(r.Context(), "provider attempt failed",
-		"request_id", a.requestID, "provider", a.route.Entry.Provider, "error", callErr)
+		"request_id", a.requestID, "provider", a.route.Entry.Provider, "attempt", a.n, "error", callErr)
+	writeFailure(w, r, m)
+	h.record(r.Context(), a, store.OutcomeError, string(m.code))
+}
+
+// writeFailure sends and flushes the reply to a failed request, so recording the attempt
+// does not delay it.
+func writeFailure(w http.ResponseWriter, r *http.Request, m mapped) {
 	if m.retryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(m.retryAfter.Seconds()))))
 	}
 	limitWrite(w)
 	apierror.Write(w, r, m.status, m.body)
 	flush(w)
-	h.record(r.Context(), a, store.OutcomeError, string(m.code))
+}
+
+// attemptNumber is the attempt column value of a; an unset number counts as the first.
+func attemptNumber(n int) int16 {
+	return int16(min(max(n, 1), math.MaxInt16)) //nolint:gosec // clamped to the int16 range
 }
 
 // mapped is the client response for a failed attempt and the usage error code.
@@ -403,7 +487,8 @@ func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode stri
 	ms := min(a.latency.Milliseconds(), math.MaxInt32)
 	attrs := []any{
 		"request_id", a.requestID, "model_alias", a.route.Entry.Alias, "provider", a.route.Entry.Provider,
-		"model", a.route.Entry.ProviderModel, "outcome", outcome, "error_code", errorCode, "latency_ms", ms,
+		"model", a.route.Entry.ProviderModel, "attempt", attemptNumber(a.n), "outcome", outcome,
+		"error_code", errorCode, "latency_ms", ms,
 	}
 	if a.ttfc > 0 {
 		attrs = append(attrs, "time_to_first_chunk_ms", a.ttfc.Milliseconds())
@@ -431,7 +516,7 @@ func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode stri
 		Operation:        Operation,
 		Provider:         a.route.Entry.Provider,
 		Model:            a.route.Entry.ProviderModel,
-		Attempt:          1,
+		Attempt:          attemptNumber(a.n),
 		LatencyMs:        int32(ms), //nolint:gosec // clamped to MaxInt32 above
 		Outcome:          outcome,
 		ErrorCode:        errorCode,

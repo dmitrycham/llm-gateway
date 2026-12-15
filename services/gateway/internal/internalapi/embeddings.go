@@ -22,6 +22,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -53,6 +54,7 @@ type EmbeddingsHandler struct {
 	cfg      EmbeddingConfig
 	recorder AttemptRecorder
 	observer AttemptObserver
+	retry    *retry.Runner
 	logger   *slog.Logger
 }
 
@@ -65,8 +67,19 @@ func NewEmbeddings(embedder provider.EmbeddingProvider, cfg EmbeddingConfig, rec
 		cfg:      cfg,
 		recorder: recorder,
 		observer: observer,
+		retry:    retry.Single(),
 		logger:   logger,
 	}
+}
+
+// WithRetry sets the runner of provider attempts; the default is retry.Single(), and nil
+// restores it. Embeddings retry the same model only.
+func (h *EmbeddingsHandler) WithRetry(r *retry.Runner) *EmbeddingsHandler {
+	if r == nil {
+		r = retry.Single()
+	}
+	h.retry = r
+	return h
 }
 
 type embedInput struct {
@@ -117,24 +130,32 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	start := time.Now()
-	res, callErr := h.embedder.Embed(callCtx, provider.EmbeddingRequest{
-		Model:      h.cfg.Model,
-		Texts:      in.texts,
-		Dimensions: h.cfg.Dimensions,
-		Operation:  in.operation,
-	})
-	latency := time.Since(start)
-	if callErr == nil {
-		callErr = validateEmbeddingResult(res, len(in.texts), h.cfg.Dimensions, h.cfg.ProviderName)
-	}
-
 	a := embedAttempt{
 		workspaceID: hdr.workspaceID,
 		requestID:   reqID,
 		operation:   in.operation,
-		latency:     latency,
 		promptHash:  textsHash(in.texts),
+	}
+	req := provider.EmbeddingRequest{
+		Model:      h.cfg.Model,
+		Texts:      in.texts,
+		Dimensions: h.cfg.Dimensions,
+		Operation:  in.operation,
+	}
+	var res provider.EmbeddingResult
+	key := retry.Key{Provider: h.cfg.ProviderName, Model: h.cfg.Model}
+	run, callErr := h.retry.Run(callCtx, key, func(at retry.Attempt) error {
+		var err error
+		if res, err = h.embedder.Embed(at.Ctx, req); err != nil {
+			return err
+		}
+		// Not retryable: a malformed result ends the loop and counts as a breaker failure.
+		return validateEmbeddingResult(res, len(in.texts), h.cfg.Dimensions, h.cfg.ProviderName)
+	}, h.report(ctx, a))
+	a.n, a.latency = run.Attempt, run.Latency
+	if callErr != nil && run.Attempt == 0 {
+		notCalled(w, r, h.logger, callErr, key, errors.Is(callCtx.Err(), context.DeadlineExceeded))
+		return
 	}
 	if callErr == nil {
 		// Embeddings have input tokens only.
@@ -164,8 +185,10 @@ type embedAttempt struct {
 	workspaceID uuid.UUID
 	requestID   string
 	operation   string
-	latency     time.Duration
-	promptHash  []byte
+	// n is the 1-based attempt number.
+	n          int
+	latency    time.Duration
+	promptHash []byte
 	// inputTokens and usageSource are the counts of a successful attempt; a failed one
 	// keeps zero and an empty source (stored as unknown).
 	inputTokens int
@@ -256,10 +279,7 @@ func decodeEmbeddingsRequest(raw map[string]json.RawMessage, maxBatchSize int) (
 }
 
 func (h *EmbeddingsHandler) fail(w http.ResponseWriter, r *http.Request, a embedAttempt, callErr error, deadlineHit bool) {
-	pe, ok := errors.AsType[*provider.Error](callErr)
-	if !ok {
-		pe = &provider.Error{Class: provider.ClassProviderError, Provider: h.cfg.ProviderName, Err: callErr}
-	}
+	pe := asProviderError(callErr, h.cfg.ProviderName)
 	m := mapError(pe, deadlineHit)
 
 	if r.Context().Err() != nil {
@@ -274,16 +294,27 @@ func (h *EmbeddingsHandler) fail(w http.ResponseWriter, r *http.Request, a embed
 	}
 
 	h.logger.WarnContext(r.Context(), "embedding attempt failed",
-		"request_id", a.requestID, "provider", h.cfg.ProviderName, "error", callErr)
+		"request_id", a.requestID, "provider", h.cfg.ProviderName, "attempt", a.n, "error", callErr)
 	writeFailure(w, r, m)
 	h.record(r.Context(), a, store.OutcomeError, string(m.code))
+}
+
+// report records a failed attempt that the runner retries, and logs the retry.
+func (h *EmbeddingsHandler) report(ctx context.Context, a embedAttempt) retry.Report {
+	return func(n int, latency time.Duration, err error) {
+		a.n, a.latency = n, latency
+		outcome, code := reportAttempt(ctx, h.logger, n, err,
+			retry.Key{Provider: h.cfg.ProviderName, Model: h.cfg.Model}, a.requestID)
+		h.record(ctx, a, outcome, code)
+	}
 }
 
 func (h *EmbeddingsHandler) record(ctx context.Context, a embedAttempt, outcome, errorCode string) {
 	ms := min(a.latency.Milliseconds(), math.MaxInt32)
 	h.logger.InfoContext(ctx, "embedding attempt",
 		"request_id", a.requestID, "operation", a.operation, "provider", h.cfg.ProviderName,
-		"model", h.cfg.Model, "outcome", outcome, "error_code", errorCode, "latency_ms", ms)
+		"model", h.cfg.Model, "attempt", attemptNumber(a.n), "outcome", outcome, "error_code", errorCode,
+		"latency_ms", ms)
 
 	result := errorCode
 	if outcome == store.OutcomeSuccess {
@@ -300,7 +331,7 @@ func (h *EmbeddingsHandler) record(ctx context.Context, a embedAttempt, outcome,
 		Operation:   a.operation,
 		Provider:    h.cfg.ProviderName,
 		Model:       h.cfg.Model,
-		Attempt:     1,
+		Attempt:     attemptNumber(a.n),
 		LatencyMs:   int32(ms), //nolint:gosec // clamped to MaxInt32 above
 		Outcome:     outcome,
 		ErrorCode:   errorCode,
@@ -314,7 +345,7 @@ func (h *EmbeddingsHandler) record(ctx context.Context, a embedAttempt, outcome,
 		Locality:     catalog.LocalityLocal,
 		Provider:     h.cfg.ProviderName,
 		Model:        h.cfg.Model,
-		Attempt:      1,
+		Attempt:      attemptNumber(a.n),
 		PIIMode:      pii.ModeOff,
 		Outcome:      outcome,
 		ErrorCode:    errorCode,

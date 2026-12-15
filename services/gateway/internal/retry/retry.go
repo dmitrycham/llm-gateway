@@ -1,0 +1,435 @@
+// Package retry runs the provider attempts of one request: a per-attempt timeout, bounded
+// retries with full-jitter backoff, and a circuit breaker per provider and model (spec §4.3,
+// §6.2, ADR-003). Only the gateway retries; its callers never do.
+//
+// An attempt is retried only when its error is a *provider.Error with Retryable set, the
+// request still has time and the attempt limit is not reached. The handler records every
+// attempt that called the provider; a call the breaker refuses makes no attempt.
+//
+// Breaker state lives in process memory, so every replica keeps its own breakers; the spec
+// accepts this (§6.2).
+package retry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
+)
+
+// Policy bounds the attempts of one request (spec §4.3, §6.2, §10).
+type Policy struct {
+	// MaxAttempts is at least 1; 1 means no retries.
+	MaxAttempts int
+	// BaseDelay is the backoff cap before the second attempt; it doubles for each later one.
+	BaseDelay time.Duration
+	// MaxDelay caps the backoff.
+	MaxDelay time.Duration
+	// AttemptTimeout bounds one attempt; 0 lets an attempt use all the remaining time.
+	AttemptTimeout time.Duration
+	// MinAttemptTime is the least request time a retry needs: no attempt after the first
+	// starts with less left. The first attempt always starts, however short the deadline.
+	MinAttemptTime time.Duration
+}
+
+// Key names a breaker: the provider and the provider's own model name.
+type Key struct{ Provider, Model string }
+
+// Attempt is one provider call.
+//
+// The attempt timeout ends Ctx until the attempt settles. A call that returns a complete
+// result (Generate, Embed) settles when fn returns. A stream fn must call Settle at its
+// commit point, after the first Recv returned text or io.EOF and before it hands the stream
+// on: from then on only the request deadline ends Ctx.
+type Attempt struct {
+	// N is the 1-based attempt number.
+	N int
+	// Ctx carries N (provider.WithAttempt), the attempt timeout and the request deadline.
+	Ctx context.Context //nolint:containedctx // handed to one attempt only
+
+	// at is the runner's state of this attempt; nil in an Attempt built outside Run.
+	at *attempt
+}
+
+// Settle stops the attempt timer, so the attempt timeout no longer ends Ctx. It returns
+// false when the timer had already fired: Ctx is cancelled, and fn must drop what it got
+// (close the stream) and return an error, which Run turns into a retryable attempt
+// timeout. It returns true when the attempt has no timer or the timer had not fired.
+func (a Attempt) Settle() bool {
+	if a.at == nil {
+		return true
+	}
+	return a.at.settle()
+}
+
+// Result tells the handler which attempt the returned error or success belongs to.
+type Result struct {
+	// Attempt is the number of the last attempt that called the provider and that the
+	// handler must record, or 0 when there is none to record: ctx had ended before the
+	// first attempt, the breaker refused the call, ctx ended before the next attempt, or too
+	// little time was left for it. Any earlier attempt was already recorded through Report.
+	Attempt int
+	// Start is when that attempt started.
+	Start time.Time
+	// Latency is its duration, until fn returned.
+	Latency time.Duration
+}
+
+// Report is called for every failed attempt after which Run plans a retry, before the
+// backoff wait ends. The handler records the attempt there.
+//
+// The planned retry may never start: ctx can end during Report or the wait, the time left
+// can fall below MinAttemptTime, or the breaker can refuse it. Run then returns
+// Result.Attempt == 0, and the attempt Report got is the last one that called the provider;
+// Report is its only record.
+type Report func(n int, latency time.Duration, err error)
+
+// errAttemptTimeout is the cancel cause of an attempt that hit its own timeout.
+var errAttemptTimeout = errors.New("attempt timeout")
+
+// errAttemptPanicked is the cancel cause of an attempt whose fn panicked.
+var errAttemptPanicked = errors.New("attempt panicked")
+
+// Runner runs the attempts of one request. It is safe for concurrent use.
+type Runner struct {
+	policy   Policy
+	breakers *Breakers
+	// jitter returns a random duration in [0, ceiling); nil means uniform (rand.N). Tests
+	// replace it to pin the backoff.
+	jitter func(ceiling time.Duration) time.Duration
+}
+
+// single is the runner of Single.
+var single = &Runner{policy: Policy{MaxAttempts: 1}}
+
+// New returns a runner with policy p and the breakers b (nil: no breaker). A MaxAttempts
+// below 1 is taken as 1.
+func New(p Policy, b *Breakers) *Runner {
+	p.MaxAttempts = max(p.MaxAttempts, 1)
+	return &Runner{policy: p, breakers: b}
+}
+
+// Single is the behaviour before retries existed: one attempt, no attempt timeout, no
+// breaker.
+func Single() *Runner { return single }
+
+// Run calls fn for attempt 1, 2, … until one succeeds or no retry is allowed, and returns
+// the last attempt's error. A nil runner behaves as Single. report may be nil.
+//
+// fn must use Attempt.Ctx for the provider call. On success that context stays alive (a
+// stream keeps reading from it) until ctx ends, so the caller must end ctx, as the handlers
+// do with their own deferred cancel.
+//
+// A nil error from fn is always a success, even when the attempt timer fired after fn got
+// its result: a complete result is already paid and must not be retried. A stream fn must
+// therefore call Attempt.Settle at its commit point and fail when Settle returns false. An
+// error from fn when the attempt timer had ended the attempt before ctx did becomes a
+// retryable timeout and a breaker failure; it is retried only while ctx has time. A timer
+// that fires only after fn returned changes nothing: the error is then the provider's own
+// answer.
+//
+// A ctx that has already ended makes no attempt: Run returns Result.Attempt == 0 and the
+// timeout or cancelled error of ctx.
+//
+// When an earlier attempt may have reached the provider, the returned error never has
+// NotSent set, even when the last attempt or the breaker refusal had it, so the handlers
+// do not mark the reply safe to repeat.
+func (r *Runner) Run(ctx context.Context, key Key, fn func(Attempt) error, report Report) (Result, error) {
+	if r == nil {
+		r = single
+	}
+	// lastErr is the error of the attempt before this one; nil on the first.
+	var lastErr error
+	// sent reports that an earlier attempt of this request may have reached the provider.
+	var sent bool
+	for n := 1; ; n++ {
+		// A request that has already ended makes no call and does not touch the breaker, so
+		// it neither counts as a refusal nor takes a half-open probe slot. On n >= 2 the
+		// previous attempt was already reported, so nothing is left to record.
+		if ctx.Err() != nil {
+			return Result{}, provider.FromContext(ctx, key.Provider)
+		}
+		// A nil *Breakers admits every call with a nil ticket, whose Done does nothing. A
+		// request that ends while Allow waits for the breaker gets its own error, not a
+		// counted refusal.
+		ticket, perr := r.breakers.allow(ctx, key)
+		if perr != nil {
+			return Result{}, sentAware(perr, sent)
+		}
+		// Rechecked after Allow, which may take time: a request that ended or ran short of
+		// time meanwhile makes no call, and frees a half-open probe slot for the next live
+		// request (Neutral).
+		if ctx.Err() != nil {
+			ticket.Done(Neutral)
+			return Result{}, provider.FromContext(ctx, key.Provider)
+		}
+		if n > 1 && !r.timeLeft(ctx) {
+			// The attempt before this one is the last; it was reported, and the handler gets
+			// its error with nothing more to record.
+			ticket.Done(Neutral)
+			return Result{}, sentAware(lastErr, sent)
+		}
+
+		start := time.Now()
+		at := r.newAttempt(ctx, n, start)
+		err := at.call(fn, Attempt{N: n, Ctx: at.ctx, at: at}, ticket)
+		end := time.Now()
+		// The request state when the attempt completed: a cancel that comes after the
+		// provider's answer must not change what the attempt says about the provider.
+		reqCtx := ctx
+		if ctx.Err() == nil {
+			reqCtx = context.WithoutCancel(ctx)
+		}
+		latency := end.Sub(start)
+		// finish always runs: it stops the timer of a successful attempt too.
+		timedOut := at.finish(end, err) && err != nil
+		if timedOut {
+			// The attempt's own timeout ended it before the request did; the adapter saw a
+			// cancelled context and called it cancelled. A success stays a success: a stream
+			// fn settled before the timer fired (Attempt.Settle), and any other result is
+			// complete. The request may have ended since; then the timeout still counts for
+			// the breaker, and retryWait refuses the retry.
+			err = attemptTimeoutError(key.Provider, r.policy.AttemptTimeout, err)
+		}
+		if err != nil {
+			at.cancel(err)
+			sent = sent || mayHaveSent(err)
+		}
+		health := Health(err, reqCtx)
+		if timedOut {
+			// Health would call it Neutral when the request ended after the timer fired; the
+			// timer came first, so the provider was too slow.
+			health = Failure
+		}
+		ticket.Done(health)
+
+		res := Result{Attempt: n, Start: start, Latency: latency}
+		if err == nil {
+			return res, nil
+		}
+		wait, ok := r.retryWait(ctx, n, err)
+		if !ok {
+			return res, sentAware(err, sent)
+		}
+		lastErr = err
+		// The timer runs while report records the attempt: that time counts toward the wait.
+		timer := time.NewTimer(wait)
+		if report != nil {
+			report(n, latency, err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		// Checked after the select, not only in its ctx case: when ctx ended while report
+		// was running and the timer has fired too, select picks either case at random, and
+		// a cancelled request must never start another attempt.
+		if ctx.Err() != nil {
+			timer.Stop()
+			return Result{}, provider.FromContext(ctx, key.Provider)
+		}
+		// retryWait counted only the backoff; report may have taken longer. Checked before
+		// Allow too, so a retry that cannot start does not touch the breaker; the next
+		// iteration checks once more after Allow, right before the attempt.
+		if !r.timeLeft(ctx) {
+			return Result{}, sentAware(err, sent)
+		}
+	}
+}
+
+// mayHaveSent reports whether a failed attempt may have reached the provider: only a
+// *provider.Error with NotSent proves that it did not.
+func mayHaveSent(err error) bool {
+	pe, ok := errors.AsType[*provider.Error](err)
+	return !ok || !pe.NotSent
+}
+
+// sentAware returns err as the error of the whole request. When an earlier attempt may have
+// reached the provider, a *provider.Error with NotSent comes back as a copy without it: the
+// reply then does not tell the caller that repeating the request is free, because the
+// earlier attempt may have been billed (gateway.yaml ServiceUnavailable: retryable only
+// when no provider attempt was sent). The copy keeps Err, so errors.Is(err,
+// ErrCircuitOpen) still holds.
+func sentAware(err error, sent bool) error {
+	pe, ok := errors.AsType[*provider.Error](err)
+	if !sent || !ok || !pe.NotSent {
+		return err
+	}
+	cp := *pe
+	cp.NotSent = false
+	return &cp
+}
+
+// timeLeft reports whether ctx has at least MinAttemptTime left for a new attempt; a ctx
+// without a deadline always has.
+func (r *Runner) timeLeft(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return !ok || time.Until(deadline) >= r.policy.MinAttemptTime
+}
+
+// retryWait returns the backoff before attempt n+1 and whether that attempt may start.
+func (r *Runner) retryWait(ctx context.Context, n int, err error) (time.Duration, bool) {
+	pe, ok := errors.AsType[*provider.Error](err)
+	if !ok || !pe.Retryable || ctx.Err() != nil || n >= r.policy.MaxAttempts {
+		return 0, false
+	}
+	wait := max(r.backoff(n), pe.RetryAfter)
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline)-wait < r.policy.MinAttemptTime {
+		return 0, false
+	}
+	return wait, true
+}
+
+// backoff is the full-jitter wait after failed attempt n: uniform in [0, ceiling(n)).
+func (r *Runner) backoff(n int) time.Duration {
+	ceiling := backoffCeiling(r.policy.BaseDelay, r.policy.MaxDelay, n)
+	if ceiling <= 0 {
+		return 0
+	}
+	if r.jitter != nil {
+		return r.jitter(ceiling)
+	}
+	return rand.N(ceiling) //nolint:gosec // backoff jitter needs no cryptographic randomness
+}
+
+// backoffCeiling is min(maxDelay, base·2^(n-1)), computed without overflow.
+func backoffCeiling(base, maxDelay time.Duration, n int) time.Duration {
+	if base <= 0 || maxDelay <= 0 {
+		return 0
+	}
+	c := base
+	for i := 1; i < n && c < maxDelay; i++ {
+		if c > maxDelay/2 {
+			return maxDelay
+		}
+		c *= 2
+	}
+	return min(c, maxDelay)
+}
+
+// attemptTimeoutError is the retryable timeout of an attempt that hit its own timeout. It
+// keeps the status, the Retry-After and NotSent of the original error, if it had them, so a
+// provider's requested wait still bounds the backoff and an attempt that certainly never
+// reached the provider is not taken for a possibly billed one.
+func attemptTimeoutError(providerName string, d time.Duration, original error) *provider.Error {
+	e := &provider.Error{Class: provider.ClassTimeout, Retryable: true, Provider: providerName}
+	if pe, ok := errors.AsType[*provider.Error](original); ok {
+		e.Status = pe.Status
+		e.RetryAfter = pe.RetryAfter
+		e.NotSent = pe.NotSent
+	}
+	if original != nil {
+		e.Err = fmt.Errorf("attempt timeout after %s: %w", d, original)
+	} else {
+		e.Err = fmt.Errorf("attempt timeout after %s", d)
+	}
+	return e
+}
+
+// attempt is the context of one attempt and its timer.
+type attempt struct {
+	ctx    context.Context //nolint:containedctx // lives for one attempt
+	cancel context.CancelCauseFunc
+
+	mu       sync.Mutex
+	timer    *time.Timer
+	finished bool
+	timedOut bool
+	// firedAt is when the timer cancelled the context; set with timedOut.
+	firedAt time.Time
+}
+
+// newAttempt returns the context of attempt n. Not context.WithDeadline: a stream's context
+// must outlive the attempt timeout once the first delta came, and a deadline cannot be
+// removed. So a timer cancels the context instead; a stream fn stops it with
+// Attempt.Settle at its commit point, and finish stops it when fn returns. settle, finish
+// and the timer share one mutex, so the timer either fires before the attempt settles
+// (settle returns false) or never ends the context.
+//
+// The cancel func is called when the attempt fails. On success it is not: the context must
+// stay alive for the stream, and it ends with ctx, which the caller cancels.
+func (r *Runner) newAttempt(ctx context.Context, n int, start time.Time) *attempt {
+	actx, cancel := context.WithCancelCause(ctx)
+	a := &attempt{ctx: provider.WithAttempt(actx, n), cancel: cancel}
+	d := r.policy.AttemptTimeout
+	if d <= 0 {
+		return a
+	}
+	if deadline, ok := ctx.Deadline(); ok && !start.Add(d).Before(deadline) {
+		// The request deadline comes first and ends the attempt by itself.
+		return a
+	}
+	a.timer = time.AfterFunc(time.Until(start.Add(d)), func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !a.finished {
+			a.timedOut = true
+			a.firedAt = time.Now()
+			cancel(errAttemptTimeout)
+		}
+	})
+	return a
+}
+
+// call runs fn for this attempt. When fn panics, call stops the timer, cancels the attempt
+// context and releases the breaker ticket with Neutral, then panics again with the same
+// value: otherwise a panicking half-open probe would keep its slot and the breaker would
+// refuse the provider model until the process restarts.
+func (a *attempt) call(fn func(Attempt) error, at Attempt, ticket *Ticket) error {
+	defer func() {
+		if p := recover(); p != nil {
+			a.finish(time.Now(), nil)
+			a.cancel(errAttemptPanicked)
+			ticket.Done(Neutral)
+			panic(p)
+		}
+	}()
+	return fn(at)
+}
+
+// settle stops the attempt timer and reports whether the attempt is still alive: false when
+// the timer had already ended it.
+func (a *attempt) settle() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.timedOut {
+		return false
+	}
+	a.finished = true
+	if a.timer != nil {
+		a.timer.Stop()
+	}
+	return true
+}
+
+// finish stops the attempt timer and reports whether the attempt timeout had ended the
+// attempt when fn returned at end with err. Both conditions must hold:
+//
+//   - The timer's cancel won: the attempt context's cause is errAttemptTimeout. Go keeps the
+//     first cause, so a request cancel or deadline that came first stays the request's own
+//     end, which says nothing about the provider; a request that ends only after the timer
+//     does not hide the timeout.
+//   - The timer fired no later than end. The timer runs on its own goroutine and may fire
+//     between fn's return and finish; such a late timer did not end the attempt, so a
+//     completed answer (a 400, say) stays what it is, even when its error wraps a context
+//     error of its own: a generic context error is no proof that this timer caused it. The
+//     clock readings are monotonic, and the timer records firedAt before it cancels, so a
+//     return the timer caused has firedAt <= end. Only an err that carries the timer's own
+//     cause (errAttemptTimeout, from context.Cause of the attempt context) proves the timer
+//     came first whatever the readings say.
+func (a *attempt) finish(end time.Time, err error) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.finished = true
+	if a.timer != nil {
+		a.timer.Stop()
+	}
+	if !a.timedOut || !errors.Is(context.Cause(a.ctx), errAttemptTimeout) {
+		return false
+	}
+	return !a.firedAt.After(end) || errors.Is(err, errAttemptTimeout)
+}

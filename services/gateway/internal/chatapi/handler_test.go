@@ -29,6 +29,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -89,7 +90,10 @@ type usageRecorder struct {
 	err            error                      // returned for every RecordAttempt when set
 	// auditErr is returned for every InsertAuditEvent when set.
 	auditErr error
-	order    *orderLog // gets "insert" for every RecordAttempt and "audit" for every InsertAuditEvent
+	// delay is how long each RecordAttempt takes (a slow usage insert); the test must run
+	// in a synctest bubble.
+	delay time.Duration
+	order *orderLog // gets "insert" for every RecordAttempt and "audit" for every InsertAuditEvent
 	// t fails the test on an audit event that the CHECKs of migrations 000004 and 000005
 	// reject.
 	t *testing.T
@@ -163,6 +167,9 @@ func (u *usageRecorder) checkAudit(a store.AuditEvent, withUsageRow bool) {
 func (u *usageRecorder) RecordAttempt(ctx context.Context, e store.UsageEvent, a store.AuditEvent) error {
 	u.checkAudit(a, true)
 	u.order.add("insert")
+	if u.delay > 0 {
+		<-time.After(u.delay)
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.events = append(u.events, e)
@@ -354,6 +361,9 @@ type setup struct {
 	// arrival wraps the chain in chatapi.Arrival, as publicHandler does. Without it the
 	// handler falls back to its own entry time.
 	arrival bool
+	retry   *retry.Runner // nil means the default, a single attempt
+	// recordDelay is how long each usage insert takes; only for tests inside synctest.
+	recordDelay time.Duration
 }
 
 type env struct {
@@ -394,7 +404,7 @@ func newEnv(t *testing.T, s setup) *env {
 		maxDeadline = 10 * time.Second
 	}
 	usage := &usageRecorder{
-		err: s.usageErr, auditErr: s.auditErr, order: s.order, t: t,
+		err: s.usageErr, auditErr: s.auditErr, delay: s.recordDelay, order: s.order, t: t,
 	}
 	mode := s.piiMode
 	if mode == "" && !s.rawPIIMode {
@@ -411,7 +421,7 @@ func newEnv(t *testing.T, s setup) *env {
 	}
 	obs := &attemptObserver{}
 	h := requestid.Middleware(auth.Middleware(keys{p: p, delay: s.lookupDelay}, logger)(
-		chatapi.New(reg, usage, obs, maxDeadline, logger)))
+		chatapi.New(reg, usage, obs, maxDeadline, logger).WithRetry(s.retry)))
 	if s.arrival {
 		h = chatapi.Arrival(h)
 	}

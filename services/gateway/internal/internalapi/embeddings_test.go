@@ -47,9 +47,15 @@ type fakeRecorder struct {
 	mu    sync.Mutex
 	calls []recordedAttempt
 	err   error
+	// delay is how long each RecordAttempt takes (a slow usage insert); set it only in a
+	// test that runs inside a synctest bubble.
+	delay time.Duration
 }
 
 func (f *fakeRecorder) RecordAttempt(ctx context.Context, u store.UsageEvent, a store.AuditEvent) error {
+	if f.delay > 0 {
+		<-time.After(f.delay)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, recordedAttempt{usage: u, audit: a, ctxErr: ctx.Err()})

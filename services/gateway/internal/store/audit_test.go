@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -880,5 +882,70 @@ func TestAuditEventsAppendOnlyForOwner(t *testing.T) {
 	if err := owner.QueryRow(t.Context(),
 		`SELECT count(*) FROM gateway.audit_events WHERE request_id = $1`, rid).Scan(&n); err != nil || n != 1 {
 		t.Errorf("rows the owner sees = %d, %v; want 1", n, err)
+	}
+}
+
+// LGW-57: the three attempts of one retried request are three usage rows and three audit
+// events, each linked to its own usage row.
+func TestRecordAttemptRetries(t *testing.T) {
+	db := openStore(t)
+	conn := rawConn(t)
+	ctx := t.Context()
+	k := issueKey(t, db)
+	rid := uuid.NewString()
+
+	outcomes := []string{store.OutcomeError, store.OutcomeError, store.OutcomeSuccess}
+	for i, outcome := range outcomes {
+		u, a := attemptEvents(k, rid)
+		u.Attempt, a.Attempt = int16(i+1), int16(i+1)
+		u.Outcome, a.Outcome = outcome, outcome
+		if outcome == store.OutcomeError {
+			u.ErrorCode, a.ErrorCode = "provider_unavailable", "provider_unavailable"
+		}
+		if err := db.RecordAttempt(ctx, u, a); err != nil {
+			t.Fatalf("RecordAttempt(%d) = %v", i+1, err)
+		}
+	}
+	if n := usageCount(t, conn, rid); n != len(outcomes) {
+		t.Errorf("usage rows = %d, want %d", n, len(outcomes))
+	}
+	// Read every linked pair back and compare the stored values, not only that the two sides
+	// agree: a RecordAttempt that wrote attempt 1 to both tables would still agree.
+	rows, err := conn.Query(ctx, `
+		SELECT u.id, u.attempt, u.outcome, a.attempt, a.outcome
+		FROM gateway.audit_events a
+		JOIN gateway.llm_usage_events u ON u.id = a.usage_event_id
+		WHERE a.request_id = $1`, rid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	usageIDs := map[uuid.UUID]bool{}
+	var got []string
+	for rows.Next() {
+		var (
+			id                         uuid.UUID
+			usageAttempt, auditAttempt int16
+			usageOutcome, auditOutcome string
+		)
+		if err := rows.Scan(&id, &usageAttempt, &usageOutcome, &auditAttempt, &auditOutcome); err != nil {
+			t.Fatal(err)
+		}
+		usageIDs[id] = true
+		if usageAttempt != auditAttempt || usageOutcome != auditOutcome {
+			t.Errorf("usage row %d/%s is linked to audit event %d/%s", usageAttempt, usageOutcome, auditAttempt, auditOutcome)
+		}
+		got = append(got, fmt.Sprintf("%d/%s", usageAttempt, usageOutcome))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got) // the query has no order
+	want := []string{"1/error", "2/error", "3/success"}
+	if !slices.Equal(got, want) {
+		t.Errorf("linked attempt/outcome pairs = %v, want %v", got, want)
+	}
+	if len(usageIDs) != len(outcomes) {
+		t.Errorf("distinct usage rows linked = %d, want %d: each audit event needs its own", len(usageIDs), len(outcomes))
 	}
 }

@@ -7,6 +7,24 @@
 //   - echo: answers "Mock answer: <last user message>", streamed word by word;
 //   - broken-stream: streams two chunks, then fails without a finish reason;
 //   - error: fails before the first chunk as an unavailable provider.
+//
+// Fault injection, for retry tests: a last user message to echo, or a first text to embed
+// with any model but error, of the form "mock:fault <steps>" fails per attempt
+// (provider.AttemptFromContext).
+// Steps are comma-separated, such as "mock:fault 429,500,ok"; attempt n uses step n, and
+// the last step repeats for later attempts:
+//
+//   - ok: the normal answer;
+//   - 429: rate_limited with Retry-After FaultRetryAfter;
+//   - 500: a retryable provider_error;
+//   - 529: provider_unavailable, never sent (an overloaded provider);
+//   - timeout: waits until the context ends;
+//   - slow: the normal answer, every chunk after FaultSlowDelay.
+//
+// Faults happen before any chunk. An empty or unknown step list fails with a
+// non-retryable 400 provider_error, so a typo is never retried. In chat, broken-stream
+// and error ignore the directive; in embeddings, only error does (Embed applies it with
+// broken-stream as with any other model).
 package mock
 
 import (
@@ -17,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"strings"
 	"time"
 
@@ -29,6 +48,24 @@ const (
 	ModelEcho         = "echo"
 	ModelBrokenStream = "broken-stream"
 	ModelError        = "error"
+)
+
+// Fault injection: the directive prefix and the step names.
+const (
+	FaultPrefix  = "mock:fault"
+	FaultOK      = "ok"
+	Fault429     = "429"
+	Fault500     = "500"
+	Fault529     = "529"
+	FaultTimeout = "timeout"
+	FaultSlow    = "slow"
+)
+
+const (
+	// FaultRetryAfter is the Retry-After of the 429 step.
+	FaultRetryAfter = time.Second
+	// FaultSlowDelay is the delay before each chunk of the slow step.
+	FaultSlowDelay = time.Second
 )
 
 // brokenAfter is the number of chunks broken-stream sends before it fails.
@@ -61,8 +98,12 @@ func (a *Adapter) Generate(ctx context.Context, req provider.ChatRequest) (provi
 			Class: provider.ClassProviderError, Provider: name, Err: errors.New("simulated provider failure"),
 		}
 	}
+	delay, err := a.chatFault(ctx, req)
+	if err != nil {
+		return provider.ChatResult{}, err
+	}
 	ans := answerFor(req)
-	if err := sleep(ctx, a.chunkDelay*time.Duration(len(ans.chunks))); err != nil {
+	if err := sleep(ctx, delay*time.Duration(len(ans.chunks))); err != nil {
 		return provider.ChatResult{}, err
 	}
 	return ans.result(req.Model, time.Since(start)), nil
@@ -73,12 +114,16 @@ func (a *Adapter) Stream(ctx context.Context, req provider.ChatRequest) (provide
 	if err := before(ctx, req.Model); err != nil {
 		return nil, err
 	}
+	delay, err := a.chatFault(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 	breakAt := -1
 	if req.Model == ModelBrokenStream {
 		breakAt = brokenAfter
 	}
 	return &stream{
-		ctx: ctx, delay: a.chunkDelay, ans: answerFor(req), model: req.Model,
+		ctx: ctx, delay: delay, ans: answerFor(req), model: req.Model,
 		breakAt: breakAt, start: time.Now(),
 	}, nil
 }
@@ -103,6 +148,95 @@ func before(ctx context.Context, model string) error {
 			Err: fmt.Errorf("unknown mock model %q", model),
 		}
 	}
+}
+
+// chatFault applies the fault directive of an echo request (package comment) and returns
+// the chunk delay of the answer, or the error of the step.
+func (a *Adapter) chatFault(ctx context.Context, req provider.ChatRequest) (time.Duration, error) {
+	if req.Model != ModelEcho {
+		return a.chunkDelay, nil
+	}
+	return a.fault(ctx, lastUserMessage(req.Messages))
+}
+
+// fault applies the fault directive in text, if it has one, for the attempt in ctx. It
+// returns the chunk delay of a normal answer, or the error of the step. No error quotes
+// the text.
+func (a *Adapter) fault(ctx context.Context, text string) (time.Duration, error) {
+	steps, ok := faultSteps(text)
+	if !ok {
+		return a.chunkDelay, nil
+	}
+	if len(steps) == 0 {
+		return 0, &provider.Error{
+			Class: provider.ClassProviderError, Provider: name, Status: http.StatusBadRequest,
+			Err: errors.New("unknown mock fault step"),
+		}
+	}
+	switch steps[min(provider.AttemptFromContext(ctx), len(steps))-1] {
+	case Fault429:
+		return 0, &provider.Error{
+			Class: provider.ClassRateLimited, Retryable: true, Provider: name, Status: http.StatusTooManyRequests,
+			RetryAfter: FaultRetryAfter, Err: errors.New("simulated rate limit"),
+		}
+	case Fault500:
+		return 0, &provider.Error{
+			Class: provider.ClassProviderError, Retryable: true, Provider: name, Status: http.StatusInternalServerError,
+			Err: errors.New("simulated server error"),
+		}
+	case Fault529:
+		return 0, &provider.Error{
+			Class: provider.ClassProviderUnavailable, Retryable: true, NotSent: true, Provider: name,
+			Status: statusOverloaded, Err: errors.New("simulated overload"),
+		}
+	case FaultTimeout:
+		<-ctx.Done()
+		return 0, provider.FromContext(ctx, name)
+	case FaultSlow:
+		return FaultSlowDelay, nil
+	default: // FaultOK
+		return a.chunkDelay, nil
+	}
+}
+
+// statusOverloaded is Claude's 529 overloaded_error, which net/http has no name for.
+const statusOverloaded = 529
+
+// faultSteps parses a fault directive. ok is false when text has none; steps is empty
+// when the directive has no steps or an unknown one.
+func faultSteps(text string) (steps []string, ok bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(text), FaultPrefix)
+	if !ok {
+		return nil, false
+	}
+	if rest == "" {
+		return nil, true
+	}
+	if rest[0] != ' ' {
+		// Such as "mock:faulty": not the directive.
+		return nil, false
+	}
+	for step := range strings.SplitSeq(strings.TrimSpace(rest), ",") {
+		step = strings.TrimSpace(step)
+		switch step {
+		case FaultOK, Fault429, Fault500, Fault529, FaultTimeout, FaultSlow:
+			steps = append(steps, step)
+		default:
+			return nil, true
+		}
+	}
+	return steps, true
+}
+
+// lastUserMessage is the content of the last user message, or "".
+func lastUserMessage(msgs []provider.Message) string {
+	var last string
+	for _, m := range msgs {
+		if m.Role == provider.RoleUser {
+			last = m.Content
+		}
+	}
+	return last
 }
 
 type answer struct {
@@ -211,7 +345,8 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // Embed implements provider.EmbeddingProvider. It returns one deterministic unit vector
 // per input text, in input order, of length req.Dimensions. ModelError fails as an
-// unavailable provider before any work is done.
+// unavailable provider before any work is done. The first text may hold a fault directive
+// (package comment); slow waits FaultSlowDelay once.
 func (a *Adapter) Embed(ctx context.Context, req provider.EmbeddingRequest) (provider.EmbeddingResult, error) {
 	start := time.Now()
 	if e := provider.FromContext(ctx, name); e != nil {
@@ -229,7 +364,15 @@ func (a *Adapter) Embed(ctx context.Context, req provider.EmbeddingRequest) (pro
 			Err: fmt.Errorf("invalid embedding dimensions %d", req.Dimensions),
 		}
 	}
-	if err := sleep(ctx, a.chunkDelay); err != nil {
+	delay := a.chunkDelay
+	if len(req.Texts) > 0 {
+		d, err := a.fault(ctx, req.Texts[0])
+		if err != nil {
+			return provider.EmbeddingResult{}, err
+		}
+		delay = d
+	}
+	if err := sleep(ctx, delay); err != nil {
 		return provider.EmbeddingResult{}, err
 	}
 

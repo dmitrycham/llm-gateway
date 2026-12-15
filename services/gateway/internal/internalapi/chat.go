@@ -20,6 +20,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -59,18 +60,29 @@ type ChatConfig struct {
 	MaxDeadline time.Duration
 }
 
-// ChatHandler serves POST /internal/v1/chat/completions: one provider attempt, without
-// retries or fallback yet.
+// ChatHandler serves POST /internal/v1/chat/completions: provider attempts through the
+// retry runner, without fallback yet.
 type ChatHandler struct {
 	cfg      ChatConfig
 	recorder AttemptRecorder
 	observer AttemptObserver
+	retry    *retry.Runner
 	logger   *slog.Logger
 }
 
 // NewChat returns the handler for POST /internal/v1/chat/completions.
 func NewChat(cfg ChatConfig, recorder AttemptRecorder, observer AttemptObserver, logger *slog.Logger) *ChatHandler {
-	return &ChatHandler{cfg: cfg, recorder: recorder, observer: observer, logger: logger}
+	return &ChatHandler{cfg: cfg, recorder: recorder, observer: observer, retry: retry.Single(), logger: logger}
+}
+
+// WithRetry sets the runner of provider attempts; the default is retry.Single(), and nil
+// restores it.
+func (h *ChatHandler) WithRetry(r *retry.Runner) *ChatHandler {
+	if r == nil {
+		r = retry.Single()
+	}
+	h.retry = r
+	return h
 }
 
 // chatInput is a decoded and checked request body.
@@ -174,8 +186,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		redactions:  redactions,
 		promptHash:  provider.PromptHash(in.messages),
 	}
-	start := time.Now()
-	res, callErr := route.Adapter.Generate(callCtx, provider.ChatRequest{
+	req := provider.ChatRequest{
 		Model:           route.Entry.ProviderModel,
 		Messages:        in.messages,
 		MaxOutputTokens: &in.maxOutputTokens,
@@ -184,10 +195,22 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// max_output_tokens is required here, so the default is only a fallback.
 		DefaultMaxOutputTokens: route.Entry.MaxOutputTokensDefault(),
 		Operation:              in.operation,
-	})
-	a.latency = time.Since(start)
+	}
+	var res provider.ChatResult
+	key := retry.Key{Provider: route.Entry.Provider, Model: route.Entry.ProviderModel}
+	run, callErr := h.retry.Run(callCtx, key, func(at retry.Attempt) error {
+		var err error
+		res, err = route.Adapter.Generate(at.Ctx, req)
+		return err
+	}, h.report(ctx, a))
+	a.n, a.latency = run.Attempt, run.Latency
 	if callErr != nil {
-		h.fail(w, r, a, callErr, errors.Is(callCtx.Err(), context.DeadlineExceeded))
+		deadlineHit := errors.Is(callCtx.Err(), context.DeadlineExceeded)
+		if run.Attempt == 0 {
+			notCalled(w, r, h.logger, callErr, key, deadlineHit)
+			return
+		}
+		h.fail(w, r, a, callErr, deadlineHit)
 		return
 	}
 	a.usage, a.usageSource = res.Usage, res.UsageSource
@@ -422,7 +445,9 @@ type chatAttempt struct {
 	requestID   string
 	operation   string
 	route       provider.Route
-	latency     time.Duration
+	// n is the 1-based attempt number.
+	n       int
+	latency time.Duration
 	// redactions are the personal-data counts by type; nil for a local model.
 	redactions pii.Counts
 	// promptHash covers the messages as sent, after redaction.
@@ -437,14 +462,11 @@ type chatAttempt struct {
 // own time budget ran out during the call.
 func (h *ChatHandler) fail(w http.ResponseWriter, r *http.Request, a chatAttempt, callErr error, deadlineHit bool) {
 	ctx := r.Context()
-	pe, ok := errors.AsType[*provider.Error](callErr)
-	if !ok {
-		pe = &provider.Error{Class: provider.ClassProviderError, Provider: a.route.Entry.Provider, Err: callErr}
-	}
+	pe := asProviderError(callErr, a.route.Entry.Provider)
 	m := mapError(pe, deadlineHit)
 	attrs := []any{
 		"request_id", a.requestID, "operation", a.operation, "model_alias", a.route.Entry.Alias,
-		"provider", a.route.Entry.Provider, "error_class", string(pe.Class),
+		"provider", a.route.Entry.Provider, "attempt", a.n, "error_class", string(pe.Class),
 	}
 	if pe.Status != 0 {
 		// The text of a provider's error reply can quote the prompt, so only the status is logged.
@@ -470,6 +492,17 @@ func (h *ChatHandler) fail(w http.ResponseWriter, r *http.Request, a chatAttempt
 	h.record(ctx, a, store.OutcomeError, string(m.code))
 }
 
+// report records a failed attempt that the runner retries, and logs the retry with the
+// provider's status only: the text of its error reply can quote the prompt.
+func (h *ChatHandler) report(ctx context.Context, a chatAttempt) retry.Report {
+	return func(n int, latency time.Duration, err error) {
+		a.n, a.latency = n, latency
+		outcome, code := reportAttempt(ctx, h.logger, n, err,
+			retry.Key{Provider: a.route.Entry.Provider, Model: a.route.Entry.ProviderModel}, a.requestID)
+		h.record(ctx, a, outcome, code)
+	}
+}
+
 // record logs the attempt, counts it in the metrics and stores its usage row and audit
 // event.
 func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorCode string) {
@@ -477,7 +510,8 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 	ms := min(a.latency.Milliseconds(), math.MaxInt32)
 	attrs := []any{
 		"request_id", a.requestID, "operation", a.operation, "model_alias", entry.Alias, "provider", entry.Provider,
-		"model", entry.ProviderModel, "outcome", outcome, "error_code", errorCode, "latency_ms", ms,
+		"model", entry.ProviderModel, "attempt", attemptNumber(a.n), "outcome", outcome, "error_code", errorCode,
+		"latency_ms", ms,
 	}
 	if a.redactions != nil {
 		attrs = append(attrs, "pii_redactions", a.redactions)
@@ -499,7 +533,7 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 		Operation:        a.operation,
 		Provider:         entry.Provider,
 		Model:            entry.ProviderModel,
-		Attempt:          1,
+		Attempt:          attemptNumber(a.n),
 		LatencyMs:        int32(ms), //nolint:gosec // clamped to MaxInt32 above
 		Outcome:          outcome,
 		ErrorCode:        errorCode,
@@ -517,7 +551,7 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 		Locality:    entry.LocalityName(),
 		Provider:    entry.Provider,
 		Model:       entry.ProviderModel,
-		Attempt:     1,
+		Attempt:     attemptNumber(a.n),
 		// The policy of internal calls, also for a local model, where it does not apply.
 		PIIMode:      pii.ModeRedact,
 		Outcome:      outcome,
