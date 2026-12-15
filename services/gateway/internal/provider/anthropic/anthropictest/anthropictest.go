@@ -27,26 +27,31 @@ import (
 
 // Scenario names: the text of the last user message.
 const (
-	ScenarioStopSequence     = "mock:stop-sequence"
-	ScenarioMaxTokens        = "mock:max-tokens"
-	ScenarioContextWindow    = "mock:context-window"
-	ScenarioRefusal          = "mock:refusal"
-	ScenarioPauseTurn        = "mock:pause-turn"
-	ScenarioUnknownStop      = "mock:unknown-stop"
-	ScenarioThinkingOnly     = "mock:thinking-only"
-	ScenarioToolUse          = "mock:tool-use"
-	ScenarioCutBeforeFirst   = "mock:cut-before-first"
-	ScenarioCutAfterFirst    = "mock:cut-after-first"
-	ScenarioErrorBeforeFirst = "mock:error-before-first"
-	ScenarioErrorAfterFirst  = "mock:error-after-first"
-	ScenarioNoStop           = "mock:no-stop"
-	ScenarioStatus429        = "mock:status-429"
-	ScenarioStatus500        = "mock:status-500"
-	ScenarioStatus529        = "mock:status-529"
-	ScenarioStatus401        = "mock:status-401"
-	ScenarioStatus400        = "mock:status-400"
-	ScenarioSlow             = "mock:slow"
+	ScenarioStopSequence                = "mock:stop-sequence"
+	ScenarioMaxTokens                   = "mock:max-tokens"
+	ScenarioContextWindow               = "mock:context-window"
+	ScenarioRefusal                     = "mock:refusal"
+	ScenarioPauseTurn                   = "mock:pause-turn"
+	ScenarioUnknownStop                 = "mock:unknown-stop"
+	ScenarioThinkingOnly                = "mock:thinking-only"
+	ScenarioToolUse                     = "mock:tool-use"
+	ScenarioCutBeforeFirst              = "mock:cut-before-first"
+	ScenarioCutAfterFirst               = "mock:cut-after-first"
+	ScenarioErrorBeforeFirst            = "mock:error-before-first"
+	ScenarioErrorAfterFirst             = "mock:error-after-first"
+	ScenarioErrorInvalidJSONBeforeFirst = "mock:error-invalid-json-before-first"
+	ScenarioErrorInvalidJSONAfterFirst  = "mock:error-invalid-json-after-first"
+	ScenarioNoStop                      = "mock:no-stop"
+	ScenarioStatus429                   = "mock:status-429"
+	ScenarioStatus500                   = "mock:status-500"
+	ScenarioStatus529                   = "mock:status-529"
+	ScenarioStatus401                   = "mock:status-401"
+	ScenarioStatus400                   = "mock:status-400"
+	ScenarioSlow                        = "mock:slow"
 )
+
+// RawEventText is in the data of the non-JSON error events; it must never reach an error or a log.
+const RawEventText = "mock-raw-event-text"
 
 // Usage of the normal answer (and of every SSE scenario): input_tokens 11,
 // cache_creation_input_tokens 5, cache_read_input_tokens 7, output_tokens 13.
@@ -85,20 +90,22 @@ type stream struct {
 }
 
 var streams = map[string]stream{
-	"":                       {file: "answer.sse"},
-	ScenarioStopSequence:     {file: "stop-sequence.sse"},
-	ScenarioMaxTokens:        {file: "max-tokens.sse"},
-	ScenarioContextWindow:    {file: "context-window.sse"},
-	ScenarioRefusal:          {file: "refusal.sse"},
-	ScenarioPauseTurn:        {file: "pause-turn.sse"},
-	ScenarioUnknownStop:      {file: "unknown-stop.sse"},
-	ScenarioThinkingOnly:     {file: "thinking-only.sse"},
-	ScenarioToolUse:          {file: "tool-use.sse"},
-	ScenarioCutBeforeFirst:   {file: "cut-before-first.sse", cut: true},
-	ScenarioCutAfterFirst:    {file: "cut-after-first.sse", cut: true},
-	ScenarioErrorBeforeFirst: {file: "error-before-first.sse"},
-	ScenarioErrorAfterFirst:  {file: "error-after-first.sse"},
-	ScenarioNoStop:           {file: "no-stop.sse"},
+	"":                                  {file: "answer.sse"},
+	ScenarioStopSequence:                {file: "stop-sequence.sse"},
+	ScenarioMaxTokens:                   {file: "max-tokens.sse"},
+	ScenarioContextWindow:               {file: "context-window.sse"},
+	ScenarioRefusal:                     {file: "refusal.sse"},
+	ScenarioPauseTurn:                   {file: "pause-turn.sse"},
+	ScenarioUnknownStop:                 {file: "unknown-stop.sse"},
+	ScenarioThinkingOnly:                {file: "thinking-only.sse"},
+	ScenarioToolUse:                     {file: "tool-use.sse"},
+	ScenarioCutBeforeFirst:              {file: "cut-before-first.sse", cut: true},
+	ScenarioCutAfterFirst:               {file: "cut-after-first.sse", cut: true},
+	ScenarioErrorBeforeFirst:            {file: "error-before-first.sse"},
+	ScenarioErrorAfterFirst:             {file: "error-after-first.sse"},
+	ScenarioErrorInvalidJSONBeforeFirst: {file: "error-invalid-json-before-first.sse"},
+	ScenarioErrorInvalidJSONAfterFirst:  {file: "error-invalid-json-after-first.sse"},
+	ScenarioNoStop:                      {file: "no-stop.sse"},
 }
 
 // statusError is a scenario answered with an HTTP error status.
@@ -231,8 +238,7 @@ const errNoCredentials = "missing credentials: set the x-api-key or the Authoriz
 // check validates a request as the real API would, and returns the error message of a
 // refused one.
 func check(h http.Header, body []byte) (wireRequest, string) {
-	// The real API accepts the key in either header; the SDK sends "Authorization: Bearer".
-	if strings.TrimSpace(h.Get("x-api-key")) == "" && strings.TrimSpace(strings.TrimPrefix(h.Get("Authorization"), "Bearer")) == "" {
+	if !hasCredential(h) {
 		return wireRequest{}, errNoCredentials
 	}
 	if h.Get("anthropic-version") == "" {
@@ -273,6 +279,17 @@ func check(h http.Header, body []byte) (wireRequest, string) {
 		return wireRequest{}, "messages: the last message must have the user role"
 	}
 	return req, ""
+}
+
+// hasCredential reports a non-blank x-api-key, or an Authorization header of exactly
+// "Bearer " followed by a non-blank token. The real API accepts the key in either header;
+// the SDK sends "Authorization: Bearer".
+func hasCredential(h http.Header) bool {
+	if strings.TrimSpace(h.Get("x-api-key")) != "" {
+		return true
+	}
+	token, ok := strings.CutPrefix(h.Get("Authorization"), "Bearer ")
+	return ok && strings.TrimSpace(token) != ""
 }
 
 // lastUserText returns the text of the last user message: a string content, or its text
@@ -418,6 +435,11 @@ func fold(events []event) (map[string]any, *wireError, error) {
 		partial = map[int]string{}
 	)
 	for _, e := range events {
+		if e.name == "error" && !json.Valid([]byte(e.data)) {
+			// A non-JSON error event: a plain 500, as the real API answers a failed
+			// regular request, without any part of the raw data.
+			return nil, &wireError{Type: "api_error", Message: "Internal server error"}, nil
+		}
 		var ev wireEvent
 		if err := json.Unmarshal([]byte(e.data), &ev); err != nil {
 			return nil, nil, fmt.Errorf("decode %s event: %w", e.name, err)

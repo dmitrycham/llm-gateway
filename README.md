@@ -270,7 +270,8 @@ scenario. Plain text gets `Mock answer: <text>` with usage 11 / 5 / 7 / 13 (inpu
 write, cache read, output); `mock:<name>` gives a fault, such as `mock:status-429`,
 `mock:status-500`, `mock:status-529`, `mock:status-401`, `mock:status-400`,
 `mock:cut-before-first`, `mock:cut-after-first`, `mock:error-before-first`,
-`mock:error-after-first`, `mock:no-stop`, `mock:stop-sequence`, `mock:max-tokens`,
+`mock:error-after-first`, `mock:error-invalid-json-before-first`,
+`mock:error-invalid-json-after-first`, `mock:no-stop`, `mock:stop-sequence`, `mock:max-tokens`,
 `mock:context-window`, `mock:refusal`, `mock:pause-turn`, `mock:tool-use` and `mock:slow`. It is
 for tests only and never in the gateway image or the Helm chart.
 

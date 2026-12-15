@@ -1,0 +1,10 @@
+: Hand-written in the documented Claude Messages streaming format (event: and data: lines),
+: not recorded from the API. The adapter's live test checks the format against a real server.
+: A ping, then an error event whose data is not JSON (as a broken proxy may send), before
+: message_start. The raw data must never reach an error or a log.
+
+event: ping
+data: {"type":"ping"}
+
+event: error
+data: upstream proxy failure: <html>mock-raw-event-text</html>

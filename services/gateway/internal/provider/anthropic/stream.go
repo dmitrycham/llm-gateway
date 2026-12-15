@@ -57,7 +57,8 @@ type stream struct {
 
 // awaitStart reads the first event, which must be message_start. An HTTP error status or
 // a failed connection is classified as for Generate; anything else that goes wrong here
-// is a broken stream that sent no content yet.
+// is a broken stream that sent no content yet, an error event the SDK cannot decode
+// (its data is not JSON) included.
 func (s *stream) awaitStart() error {
 	if s.events.Next() {
 		ev := s.events.Current()
@@ -71,7 +72,7 @@ func (s *stream) awaitStart() error {
 	if apiErr, ok := errors.AsType[*sdk.Error](err); ok && apiErr.StatusCode >= http.StatusBadRequest {
 		return s.adapter.classify(s.ctx, err)
 	}
-	if err != nil && !isEventError(err) && !isDecodeError(err) {
+	if err != nil && !isEventError(err) && !isDecodeError(err) && !isRawEventError(err) {
 		return s.adapter.classify(s.ctx, err)
 	}
 	return s.fail(err)
@@ -185,7 +186,8 @@ func (s *stream) takeDeltaUsage(ev sdk.MessageStreamEventUnion) {
 
 // fail ends the stream with an error that wraps provider.ErrStreamBroken, and keeps it
 // for later Recv calls. Before the first text delta an error event is classified by its
-// type (so the route answers with the right status, and LGW-57 can retry); NotSent holds
+// type (so the route answers with the right status, and LGW-57 can retry), except one
+// whose data is not JSON, which has no type and is a malformed stream; NotSent holds
 // only while the provider has produced no output at all, thinking included. After the
 // first text delta the stream is broken and never retryable. A nil cause means the body ended early.
 func (s *stream) fail(cause error) error {
@@ -200,7 +202,7 @@ func (s *stream) fail(cause error) error {
 	default:
 		if e := provider.FromContext(s.ctx, name); e != nil {
 			err = e
-		} else if apiErr, ok := errors.AsType[*sdk.Error](cause); ok {
+		} else if apiErr, ok := errors.AsType[*sdk.Error](cause); ok && !isRawEventError(cause) {
 			err = s.adapter.fromAPIError(apiErr, statusForType(string(apiErr.Type())))
 			if s.worked {
 				// The model already produced output (thinking, which the client never
@@ -218,8 +220,13 @@ func (s *stream) fail(cause error) error {
 }
 
 // safeCause returns cause in a form that may be printed: an SDK API error holds the
-// request and the raw body, so it becomes its description.
+// request and the raw body, so it becomes its description; an error event whose data is
+// not JSON (see isRawEventError) holds the raw data, so it becomes a fixed text.
 func (s *stream) safeCause(cause error) error {
+	if isRawEventError(cause) {
+		// Not wrapped: the cause holds the raw event data.
+		return errors.New("error event: invalid JSON")
+	}
 	if apiErr, ok := errors.AsType[*sdk.Error](cause); ok {
 		status := apiErr.StatusCode
 		if status < http.StatusBadRequest {
@@ -274,6 +281,25 @@ func (s *stream) Close() error {
 func isEventError(err error) bool {
 	apiErr, ok := errors.AsType[*sdk.Error](err)
 	return ok && apiErr.StatusCode < http.StatusBadRequest
+}
+
+// sdkEventErrorPrefix starts the plain error the SDK (v2.21.0, packages/ssestream) returns
+// for an SSE error event it cannot turn into an *anthropic.Error; its text holds the raw
+// event data, which must never be printed.
+const sdkEventErrorPrefix = "received error while streaming: "
+
+// isRawEventError reports an error event whose data is not valid JSON. SDK v2.21.0 returns
+// it as an API error with the stream's own (2xx) status, no type and the raw data in
+// RawJSON (apierror.Error.UnmarshalJSON accepts invalid JSON); without a response it
+// returns a plain error that starts with sdkEventErrorPrefix. Both hold the raw data.
+func isRawEventError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apiErr, ok := errors.AsType[*sdk.Error](err); ok {
+		return apiErr.StatusCode < http.StatusBadRequest && !json.Valid([]byte(apiErr.RawJSON()))
+	}
+	return strings.HasPrefix(err.Error(), sdkEventErrorPrefix)
 }
 
 func isDecodeError(err error) bool {
