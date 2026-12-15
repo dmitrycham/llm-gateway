@@ -1543,6 +1543,98 @@ func TestStreamNonJSONErrorEventAfterThinking(t *testing.T) {
 	wantNotPrinted(t, err, anthropictest.RawEventText)
 }
 
+// SDK v2.21.0 returns a plain error with sdkEventErrorPrefix only when it has no response, so
+// no server test reaches that branch of isRawEventError: it is checked here on the error
+// itself. An API error counts by its status and data, not by this prefix.
+func TestIsRawEventError(t *testing.T) {
+	apiErr := func(status int, data string) *sdk.Error {
+		e := &sdk.Error{StatusCode: status}
+		// Called directly: json.Unmarshal would refuse invalid JSON before the method.
+		_ = e.UnmarshalJSON([]byte(data))
+		// The case means what its name says only if RawJSON is as valid as the data.
+		if json.Valid([]byte(e.RawJSON())) != json.Valid([]byte(data)) {
+			t.Fatalf("RawJSON = %q for data %q", e.RawJSON(), data)
+		}
+		return e
+	}
+	const validJSON = `{"type":"error","error":{"type":"api_error","message":"boom"}}`
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "prefix error with non-JSON data",
+			err:  fmt.Errorf("received error while streaming: %s", "upstream proxy failure "+testKey),
+			want: true,
+		},
+		{name: "prefix error without data", err: fmt.Errorf("received error while streaming: %s", ""), want: true},
+		{name: "nil"},
+		{name: "unexpected EOF", err: io.ErrUnexpectedEOF},
+		{name: "dial error", err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}},
+		{name: "context cancelled", err: context.Canceled},
+		{name: "prefix not at the start", err: errors.New("proxy: received error while streaming: boom")},
+		{name: "API error with valid JSON", err: apiErr(http.StatusOK, validJSON)},
+		{name: "HTTP error status with non-JSON data", err: apiErr(http.StatusBadGateway, "<html>bad gateway</html>")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRawEventError(tc.err); got != tc.want {
+				t.Errorf("isRawEventError = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The plain prefix error holds the raw event data: it ends as a final broken stream with a
+// fixed text, before and after the first text delta, and a cancelled request still wins.
+func TestStreamFailPrefixEventError(t *testing.T) {
+	const raw = "upstream proxy failure: <html>" + anthropictest.RawEventText + " x-api-key " + testKey + "</html>"
+	cause := fmt.Errorf("received error while streaming: %s", raw)
+	for _, tc := range []struct {
+		name      string
+		sent      bool
+		cancelled bool
+	}{
+		{name: "before the first text delta"},
+		{name: "after the first text delta", sent: true},
+		{name: "cancelled before the first text delta", cancelled: true},
+		{name: "cancelled after the first text delta", sent: true, cancelled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+			s := &stream{adapter: New("http://claude.test", testKey, &http.Transport{}), ctx: ctx, sent: tc.sent}
+
+			safe := s.safeCause(cause)
+			if safe.Error() != "error event: invalid JSON" {
+				t.Errorf("safeCause = %q, want the fixed text", safe)
+			}
+			wantNotPrinted(t, safe, raw, anthropictest.RawEventText, testKey)
+
+			err := s.fail(cause)
+			if tc.cancelled {
+				pe := asErr(t, err)
+				if pe.Class != provider.ClassCancelled || pe.Retryable || pe.NotSent || pe.Status != 0 {
+					t.Errorf("error = %+v, want a final cancelled error", pe)
+				}
+				if !errors.Is(err, provider.ErrStreamBroken) || !strings.Contains(err.Error(), "error event: invalid JSON") {
+					t.Errorf("error = %v, want a broken stream with the fixed text", err)
+				}
+			} else {
+				wantInvalidEventError(t, err)
+			}
+			wantNotPrinted(t, err, raw, anthropictest.RawEventText, testKey)
+			// The error is kept for later calls.
+			if _, again := s.Recv(); again != err { //nolint:errorlint // the identical value
+				t.Errorf("Recv = %v, want %v", again, err)
+			}
+		})
+	}
+}
+
 // A regular request with the non-JSON scenarios is a plain 500, retryable as any other.
 func TestGenerateNonJSONErrorScenarios(t *testing.T) {
 	for _, scenario := range []string{
