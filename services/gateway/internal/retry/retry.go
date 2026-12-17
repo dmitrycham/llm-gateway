@@ -127,10 +127,10 @@ func Single() *Runner { return single }
 // A nil error from fn is always a success, even when the attempt timer fired after fn got
 // its result: a complete result is already paid and must not be retried. A stream fn must
 // therefore call Attempt.Settle at its commit point and fail when Settle returns false. An
-// error from fn when the attempt timer had ended the attempt before ctx did becomes a
-// retryable timeout and a breaker failure; it is retried only while ctx has time. A timer
-// that fires only after fn returned changes nothing: the error is then the provider's own
-// answer.
+// error that the attempt timer caused (a cancel with no answer from the provider) becomes a
+// retryable timeout and a breaker failure when the timer ended the attempt before ctx did;
+// it is retried only while ctx has time. A provider answer with a status, or any other
+// error, keeps its own class even when the timer fired at the same time.
 //
 // A ctx that has already ended makes no attempt: Run returns Result.Attempt == 0 and the
 // timeout or cancelled error of ctx.
@@ -186,7 +186,7 @@ func (r *Runner) Run(ctx context.Context, key Key, fn func(Attempt) error, repor
 		}
 		latency := end.Sub(start)
 		// finish always runs: it stops the timer of a successful attempt too.
-		timedOut := at.finish(end, err) && err != nil
+		timedOut := at.finish(err)
 		if timedOut {
 			// The attempt's own timeout ended it before the request did; the adapter saw a
 			// cancelled context and called it cancelled. A success stays a success: a stream
@@ -314,7 +314,8 @@ func backoffCeiling(base, maxDelay time.Duration, n int) time.Duration {
 // attemptTimeoutError is the retryable timeout of an attempt that hit its own timeout. It
 // keeps the status, the Retry-After and NotSent of the original error, if it had them, so a
 // provider's requested wait still bounds the backoff and an attempt that certainly never
-// reached the provider is not taken for a possibly billed one.
+// reached the provider is not taken for a possibly billed one. An error that Run reclassifies
+// is timer-caused (timerCaused), so it normally has no status.
 func attemptTimeoutError(providerName string, d time.Duration, original error) *provider.Error {
 	e := &provider.Error{Class: provider.ClassTimeout, Retryable: true, Provider: providerName}
 	if pe, ok := errors.AsType[*provider.Error](original); ok {
@@ -338,9 +339,9 @@ type attempt struct {
 	mu       sync.Mutex
 	timer    *time.Timer
 	finished bool
+	// timedOut reports that the timer fired and cancelled the context with errAttemptTimeout;
+	// finish then decides from the error whether the timer ended the attempt.
 	timedOut bool
-	// firedAt is when the timer cancelled the context; set with timedOut.
-	firedAt time.Time
 }
 
 // newAttempt returns the context of attempt n. Not context.WithDeadline: a stream's context
@@ -368,7 +369,6 @@ func (r *Runner) newAttempt(ctx context.Context, n int, start time.Time) *attemp
 		defer a.mu.Unlock()
 		if !a.finished {
 			a.timedOut = true
-			a.firedAt = time.Now()
 			cancel(errAttemptTimeout)
 		}
 	})
@@ -382,7 +382,7 @@ func (r *Runner) newAttempt(ctx context.Context, n int, start time.Time) *attemp
 func (a *attempt) call(fn func(Attempt) error, at Attempt, ticket *Ticket) error {
 	defer func() {
 		if p := recover(); p != nil {
-			a.finish(time.Now(), nil)
+			a.finish(nil)
 			a.cancel(errAttemptPanicked)
 			ticket.Done(Neutral)
 			panic(p)
@@ -406,30 +406,41 @@ func (a *attempt) settle() bool {
 	return true
 }
 
-// finish stops the attempt timer and reports whether the attempt timeout had ended the
-// attempt when fn returned at end with err. Both conditions must hold:
+// finish stops the attempt timer and reports whether the attempt timeout ended the attempt
+// that fn finished with err. Both conditions must hold:
 //
 //   - The timer's cancel won: the attempt context's cause is errAttemptTimeout. Go keeps the
 //     first cause, so a request cancel or deadline that came first stays the request's own
 //     end, which says nothing about the provider; a request that ends only after the timer
 //     does not hide the timeout.
-//   - The timer fired no later than end. The timer runs on its own goroutine and may fire
-//     between fn's return and finish; such a late timer did not end the attempt, so a
-//     completed answer (a 400, say) stays what it is, even when its error wraps a context
-//     error of its own: a generic context error is no proof that this timer caused it. The
-//     clock readings are monotonic, and the timer records firedAt before it cancels, so a
-//     return the timer caused has firedAt <= end. Only an err that carries the timer's own
-//     cause (errAttemptTimeout, from context.Cause of the attempt context) proves the timer
-//     came first whatever the readings say.
-func (a *attempt) finish(end time.Time, err error) bool {
+//   - err is timer-caused (timerCaused): a cancel with no answer from the provider. Once the
+//     cause is errAttemptTimeout, only the timer cancelled the attempt context (Run calls
+//     the attempt's cancel only after finish), so such an err is the timer's. A reply that
+//     arrives as the timer fires (a 400, a 429, a validation error) stays the reply.
+func (a *attempt) finish(err error) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.finished = true
 	if a.timer != nil {
 		a.timer.Stop()
 	}
-	if !a.timedOut || !errors.Is(context.Cause(a.ctx), errAttemptTimeout) {
+	return a.timedOut && errors.Is(context.Cause(a.ctx), errAttemptTimeout) && timerCaused(err)
+}
+
+// timerCaused reports whether err is what an adapter returns when its attempt context was
+// cancelled: it carries the timer's own cause, or it is a cancel with no answer from the
+// provider. A *provider.Error with a status is the provider's answer, never the timer's.
+func timerCaused(err error) bool {
+	if err == nil {
 		return false
 	}
-	return !a.firedAt.After(end) || errors.Is(err, errAttemptTimeout)
+	if pe, ok := errors.AsType[*provider.Error](err); ok {
+		if pe.Status != 0 {
+			return false
+		}
+		if pe.Class == provider.ClassCancelled {
+			return true
+		}
+	}
+	return errors.Is(err, errAttemptTimeout) || errors.Is(err, context.Canceled)
 }
