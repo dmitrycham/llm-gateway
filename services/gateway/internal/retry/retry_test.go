@@ -235,12 +235,16 @@ func TestAttemptTimeout(t *testing.T) {
 	cases := map[string]struct {
 		// fail is what the adapter returns once its context ended.
 		fail   func(ctx context.Context) error
+		class  provider.Class
 		status int
 	}{
-		"adapter reports cancelled":    {func(ctx context.Context) error { return provider.FromContext(ctx, "anthropic") }, 0},
-		"adapter returns a bare error": {func(ctx context.Context) error { return ctx.Err() }, 0},
-		"original status kept": {
-			func(context.Context) error { return status(http.StatusInternalServerError) }, http.StatusInternalServerError,
+		"adapter reports cancelled": {
+			func(ctx context.Context) error { return provider.FromContext(ctx, "anthropic") }, provider.ClassTimeout, 0,
+		},
+		"adapter returns a bare error": {func(ctx context.Context) error { return ctx.Err() }, provider.ClassTimeout, 0},
+		"status answer kept": {
+			func(context.Context) error { return status(http.StatusInternalServerError) },
+			provider.ClassProviderError, http.StatusInternalServerError,
 		},
 	}
 	for name, tc := range cases {
@@ -266,8 +270,8 @@ func TestAttemptTimeout(t *testing.T) {
 					t.Fatalf("calls %d, result %+v, reported %d; want 3 attempts", calls, res, len(reported))
 				}
 				for _, pe := range append(reported, asError(t, err)) {
-					if pe.Class != provider.ClassTimeout || !pe.Retryable || pe.Status != tc.status {
-						t.Errorf("error = %+v, want a retryable timeout with status %d", pe, tc.status)
+					if pe.Class != tc.class || !pe.Retryable || pe.Status != tc.status {
+						t.Errorf("error = %+v, want a retryable %s with status %d", pe, tc.class, tc.status)
 					}
 				}
 			})
@@ -665,8 +669,8 @@ func TestCancelAfterFailureStillCountsForBreaker(t *testing.T) {
 	})
 }
 
-// An attempt timeout that replaces the adapter's error keeps its Retry-After, so the provider's
-// requested wait still bounds the backoff.
+// The provider's requested wait bounds the backoff, also when its answer arrives as the attempt
+// timer fires: the answer stays the answer. The timeout wrapper keeps Retry-After too.
 func TestAttemptTimeoutKeepsRetryAfter(t *testing.T) {
 	t.Run("error wrapper", func(t *testing.T) {
 		original := &provider.Error{
@@ -706,8 +710,8 @@ func TestAttemptTimeoutKeepsRetryAfter(t *testing.T) {
 			if err != nil || res.Attempt != 2 || len(starts) != 2 || len(reported) != 1 {
 				t.Fatalf("result %+v, error %v, attempts %d, reported %d; want success on attempt 2", res, err, len(starts), len(reported))
 			}
-			if reported[0].Class != provider.ClassTimeout || reported[0].RetryAfter != 3*time.Second {
-				t.Errorf("reported = %+v, want a timeout with RetryAfter 3s", reported[0])
+			if reported[0].Class != provider.ClassRateLimited || reported[0].RetryAfter != 3*time.Second {
+				t.Errorf("reported = %+v, want the rate_limited answer with RetryAfter 3s", reported[0])
 			}
 			// 1s until the attempt timeout, then the 3s Retry-After although the jitter is 0.
 			if got := starts[1].Sub(starts[0]); got != 4*time.Second {
@@ -957,29 +961,49 @@ func TestBreakerRetryAfterHugeCooldown(t *testing.T) {
 	})
 }
 
-// finish tells whether the attempt timeout ended the attempt, judged at the moment fn
-// returned: a timer that fires after fn returned does not reclassify the answer.
-func TestAttemptFinishLateTimer(t *testing.T) {
+// finish reports an attempt timeout only when the timer fired and the error is what a cancelled
+// context produces: a provider answer or any other error stays itself.
+func TestAttemptFinishTimerCaused(t *testing.T) {
+	cancelled := &provider.Error{Class: provider.ClassCancelled}
 	cases := map[string]struct {
-		fired     bool          // the timer fires before finish is called
-		endOffset time.Duration // fn's return time relative to the timer firing
-		err       error
-		want      bool
+		fired bool // the timer fires before finish is called
+		err   error
+		want  bool
 	}{
-		"timer never fired":                   {false, 0, status(http.StatusBadRequest), false},
-		"timer fired after a finished 400":    {true, -time.Nanosecond, status(http.StatusBadRequest), false},
-		"timer fired after a finished 429":    {true, -time.Millisecond, status(http.StatusTooManyRequests), false},
-		"timer fired after a 500":             {true, -time.Nanosecond, status(http.StatusInternalServerError), false},
-		"fn returned at the instant of timer": {true, 0, status(http.StatusBadRequest), true},
-		"fn returned after the timer":         {true, time.Second, status(http.StatusBadRequest), true},
-		// A generic context error is no proof that this timer caused it: the clock order decides.
-		"late timer, cancelled error":       {true, -time.Second, &provider.Error{Class: provider.ClassCancelled}, false},
-		"late timer, context.Canceled":      {true, -time.Second, context.Canceled, false},
-		"late timer, own DeadlineExceeded":  {true, -time.Second, fmt.Errorf("call: %w", context.DeadlineExceeded), false},
-		"cancelled error after the timer":   {true, time.Second, &provider.Error{Class: provider.ClassCancelled}, true},
-		"context.Canceled after the timer":  {true, time.Second, context.Canceled, true},
-		"wrapped attempt cause":             {true, -time.Second, errors.Join(errors.New("x"), errAttemptTimeout), true},
-		"provider error with attempt cause": {true, -time.Second, &provider.Error{Class: provider.ClassCancelled, Err: errAttemptTimeout}, true},
+		"400 answer":               {true, status(http.StatusBadRequest), false},
+		"429 answer":               {true, status(http.StatusTooManyRequests), false},
+		"500 answer":               {true, status(http.StatusInternalServerError), false},
+		"unsent 529 answer":        {true, unsent(nil), false},
+		"cancelled error":          {true, cancelled, true},
+		"wrapped cancelled error":  {true, fmt.Errorf("call: %w", cancelled), true},
+		"context.Canceled":         {true, context.Canceled, true},
+		"wrapped context.Canceled": {true, fmt.Errorf("call: %w", context.Canceled), true},
+		"own DeadlineExceeded":     {true, fmt.Errorf("call: %w", context.DeadlineExceeded), false},
+		"adapter's own timeout": {
+			true, &provider.Error{Class: provider.ClassTimeout, Retryable: true, Err: context.DeadlineExceeded}, false,
+		},
+		"plain error":           {true, errors.New("invalid embedding"), false},
+		"wrapped attempt cause": {true, errors.Join(errors.New("x"), errAttemptTimeout), true},
+		"provider error with attempt cause": {
+			true, &provider.Error{Class: provider.ClassCancelled, Err: errAttemptTimeout}, true,
+		},
+		"cancelled class with a status": {true, &provider.Error{Class: provider.ClassCancelled, Status: 499}, false},
+		"status answer wrapping a cancel": {
+			true, &provider.Error{Class: provider.ClassProviderError, Status: 500, Err: context.Canceled}, false,
+		},
+		"status answer wrapping the attempt cause": {
+			true, &provider.Error{Class: provider.ClassProviderError, Status: 500, Err: errAttemptTimeout}, false,
+		},
+		"no status, wrapping a cancel": {
+			true, &provider.Error{Class: provider.ClassProviderUnavailable, Err: context.Canceled}, true,
+		},
+		"broken stream without a cancel": {
+			true, &provider.Error{Class: provider.ClassProviderError, Err: provider.ErrStreamBroken}, false,
+		},
+		"success": {true, nil, false},
+
+		"timer not fired, context.Canceled": {false, context.Canceled, false},
+		"timer not fired, cancelled error":  {false, cancelled, false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -992,9 +1016,8 @@ func TestAttemptFinishLateTimer(t *testing.T) {
 				if tc.fired {
 					<-at.ctx.Done()
 				}
-				end := time.Now().Add(tc.endOffset)
-				if got := at.finish(end, tc.err); got != tc.want {
-					t.Errorf("finish(end %v, %v) = %v, want %v", tc.endOffset, tc.err, got, tc.want)
+				if got := at.finish(tc.err); got != tc.want {
+					t.Errorf("finish(%v) = %v, want %v", tc.err, got, tc.want)
 				}
 				if !tc.fired {
 					// finish stopped the timer: nothing cancels the context later.
@@ -1013,7 +1036,7 @@ func TestAttemptFinishWithoutTimer(t *testing.T) {
 	p := testPolicy()
 	p.AttemptTimeout = 0
 	at := New(p, nil).newAttempt(t.Context(), 1, time.Now())
-	if at.finish(time.Now(), context.Canceled) {
+	if at.finish(context.Canceled) {
 		t.Error("finish reported a timeout for an attempt without a timer")
 	}
 }
@@ -1044,7 +1067,7 @@ func TestAttemptFinishWhichCancelCameFirst(t *testing.T) {
 					cancel()
 					<-time.After(2 * time.Second) // the timer fires too, but too late to be the cause
 				}
-				if got := at.finish(time.Now(), cancelled); got != tc.want {
+				if got := at.finish(cancelled); got != tc.want {
 					t.Errorf("finish = %v, want %v (cause %v)", got, tc.want, context.Cause(at.ctx))
 				}
 			})
@@ -1210,8 +1233,8 @@ func TestRunNotSentWhenBreakerAlreadyOpen(t *testing.T) {
 	}
 }
 
-// An attempt timeout that replaces an adapter's unsent error keeps NotSent: the attempt never
-// reached the provider, so it is not taken for a possibly billed one.
+// An unsent attempt stays unsent when the attempt timer fired, whether the adapter's answer is
+// kept or replaced by the timeout: it is not taken for a possibly billed one.
 func TestAttemptTimeoutKeepsNotSent(t *testing.T) {
 	t.Run("error wrapper", func(t *testing.T) {
 		if got := attemptTimeoutError("p", time.Second, unsent(nil)); !got.NotSent {
@@ -1239,9 +1262,118 @@ func TestAttemptTimeoutKeepsNotSent(t *testing.T) {
 			if err != nil || res.Attempt != 2 || len(reported) != 1 {
 				t.Fatalf("result %+v, error %v, reported %d; want success on attempt 2 after one report", res, err, len(reported))
 			}
-			if got := reported[0]; got.Class != provider.ClassTimeout || !got.NotSent || got.Status != 529 {
-				t.Errorf("reported = %+v, want a timeout with NotSent and status 529", got)
+			if got := reported[0]; got.Class != provider.ClassProviderUnavailable || !got.NotSent || got.Status != 529 {
+				t.Errorf("reported = %+v, want the provider_unavailable answer with NotSent and status 529", got)
 			}
 		})
 	})
+	t.Run("through Run, cancelled before sending", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			p := testPolicy()
+			p.MaxAttempts = 2
+			p.AttemptTimeout = time.Second
+			var reported []*provider.Error
+			res, err := pinned(p, nil, noJitter).Run(ctx, testKey, func(a Attempt) error {
+				if a.N > 1 {
+					return nil
+				}
+				<-a.Ctx.Done()
+				return &provider.Error{Class: provider.ClassCancelled, NotSent: true}
+			}, func(_ int, _ time.Duration, err error) { reported = append(reported, asError(t, err)) })
+			if err != nil || res.Attempt != 2 || len(reported) != 1 {
+				t.Fatalf("result %+v, error %v, reported %d; want success on attempt 2 after one report", res, err, len(reported))
+			}
+			if got := reported[0]; got.Class != provider.ClassTimeout || !got.Retryable || !got.NotSent {
+				t.Errorf("reported = %+v, want a retryable timeout with NotSent", got)
+			}
+		})
+	})
+}
+
+// An answer that arrives after the attempt timer fired reaches the caller unchanged and counts
+// for the breaker as it would without the timer: a 4xx is a success, a 5xx or any other error
+// that is not a *provider.Error is a failure.
+func TestAnswerAfterAttemptTimerKeepsItsOutcome(t *testing.T) {
+	cases := map[string]struct {
+		answer error
+		opens  bool // the breaker of threshold 1 opens
+	}{
+		"400":          {status(http.StatusBadRequest), false},
+		"429":          {provider.FromStatus(testKey.Provider, http.StatusTooManyRequests, "3", "boom"), false},
+		"500":          {status(http.StatusInternalServerError), true},
+		"unsent 529":   {unsent(nil), true},
+		"plain error":  {errors.New("invalid result"), true},
+		"own deadline": {fmt.Errorf("call: %w", context.DeadlineExceeded), true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := testPolicy()
+				p.MaxAttempts = 1
+				p.AttemptTimeout = time.Second
+				r := pinned(p, NewBreakers(1, 30*time.Second, nil, nil), noJitter)
+				var want provider.Error
+				pe, isProvider := errors.AsType[*provider.Error](tc.answer)
+				if isProvider {
+					want = *pe
+				}
+				res, err := r.Run(t.Context(), testKey, func(a Attempt) error {
+					<-a.Ctx.Done()
+					return tc.answer
+				}, nil)
+				if res.Attempt != 1 || !errors.Is(err, tc.answer) {
+					t.Fatalf("result %+v, error %v; want attempt 1 and %v", res, err, tc.answer)
+				}
+				got, ok := errors.AsType[*provider.Error](err)
+				if ok != isProvider {
+					t.Fatalf("error = %#v, want the answer's own type", err)
+				}
+				if ok && (got.Class != want.Class || got.Retryable != want.Retryable || got.Status != want.Status ||
+					got.RetryAfter != want.RetryAfter || got.NotSent != want.NotSent) {
+					t.Errorf("error = %+v, want %+v", got, &want)
+				}
+
+				admitted := false
+				_, err = r.Run(t.Context(), testKey, func(Attempt) error {
+					admitted = true
+					return nil
+				}, nil)
+				if admitted == tc.opens || errors.Is(err, ErrCircuitOpen) != tc.opens {
+					t.Errorf("second run admitted = %v, error %v; want breaker open = %v", admitted, err, tc.opens)
+				}
+			})
+		})
+	}
+}
+
+// An error the timer did not cause is not retried as a timeout: a non-retryable 400 or a plain
+// validation error makes one call, although attempts are left.
+func TestAnswerAfterAttemptTimerIsNotRetried(t *testing.T) {
+	cases := map[string]error{
+		"400":         status(http.StatusBadRequest),
+		"plain error": errors.New("invalid result"),
+	}
+	for name, answer := range cases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := testPolicy()
+				p.AttemptTimeout = time.Second
+				calls, reports := 0, 0
+				res, err := pinned(p, nil, noJitter).Run(t.Context(), testKey, func(a Attempt) error {
+					calls++
+					<-a.Ctx.Done()
+					return answer
+				}, func(int, time.Duration, error) { reports++ })
+				if calls != 1 || reports != 0 || res.Attempt != 1 {
+					t.Errorf("calls %d, reports %d, result %+v; want one attempt, no retry", calls, reports, res)
+				}
+				// The very error the adapter returned, not a timeout around it.
+				if err != answer { //nolint:errorlint // identity is the assertion
+					t.Errorf("error = %v, want %v unchanged", err, answer)
+				}
+			})
+		})
+	}
 }
