@@ -12,18 +12,21 @@ import (
 )
 
 // auditEvent is the audit row of a provider attempt; the usage row gets the same outcome.
+// ModelAlias is the alias the client asked for; the locality, provider and model are those
+// of the attempt's candidate.
 func auditEvent(a attempt, outcome, errorCode string) store.AuditEvent {
 	return store.AuditEvent{
 		WorkspaceID:   a.principal.WorkspaceID,
 		ApplicationID: uuid.NullUUID{UUID: a.principal.ApplicationID, Valid: true},
 		RequestID:     a.requestID,
 		Operation:     Operation,
-		ModelAlias:    a.route.Entry.Alias,
+		ModelAlias:    a.alias,
 		Locality:      a.route.Entry.LocalityName(),
 		Provider:      a.route.Entry.Provider,
 		Model:         a.route.Entry.ProviderModel,
 		Attempt:       attemptNumber(a.n),
 		PIIMode:       auditPIIMode(a.principal.PIIMode),
+		LocalOnly:     a.principal.Policy.LocalOnly,
 		Outcome:       outcome,
 		ErrorCode:     errorCode,
 		PromptSHA256:  a.promptHash,
@@ -41,9 +44,11 @@ func auditPIIMode(m pii.Mode) pii.Mode {
 }
 
 // recordBlocked stores the audit event of a request that a policy refused before any
-// provider attempt: no usage row, no attempt, no prompt hash. Like record, it outlives
-// the request, and a failed insert does not change the response already sent.
-func (h *Handler) recordBlocked(ctx context.Context, principal store.Principal, route provider.Route,
+// provider attempt: no usage row, no attempt, no prompt hash. alias is the model the
+// client asked for, and route the candidate the policy protected (the first cloud one).
+// Like record, it outlives the request, and a failed insert does not change the response
+// already sent.
+func (h *Handler) recordBlocked(ctx context.Context, principal store.Principal, alias string, route provider.Route,
 	errorCode string,
 ) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageWriteTimeout)
@@ -54,11 +59,12 @@ func (h *Handler) recordBlocked(ctx context.Context, principal store.Principal, 
 		ApplicationID: uuid.NullUUID{UUID: principal.ApplicationID, Valid: true},
 		RequestID:     reqID,
 		Operation:     Operation,
-		ModelAlias:    route.Entry.Alias,
+		ModelAlias:    alias,
 		Locality:      route.Entry.LocalityName(),
 		Provider:      route.Entry.Provider,
 		Model:         route.Entry.ProviderModel,
 		PIIMode:       auditPIIMode(principal.PIIMode),
+		LocalOnly:     principal.Policy.LocalOnly,
 		Outcome:       store.OutcomeBlocked,
 		ErrorCode:     errorCode,
 	})

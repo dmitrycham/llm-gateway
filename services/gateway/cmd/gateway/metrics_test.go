@@ -14,9 +14,11 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apikey"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/routing"
 )
 
 // metricsEnv is the production wiring of both listeners around one metrics.Metrics,
@@ -40,7 +42,8 @@ func newMetricsEnv(t *testing.T) metricsEnv {
 	key, _, hash := apikey.Generate()
 	m := metrics.New()
 	return metricsEnv{
-		public:   publicHandler(fakeKeys{hash: hash}, chatapi.New(reg, nopUsage{}, m, 10*time.Second, logger), m, logger),
+		public: publicHandler(fakeKeys{hash: hash}, chatapi.New(routing.New(cat, reg, config.DefaultRoutingThresholdChars),
+			nopUsage{}, m, 10*time.Second, logger), m, logger),
 		internal: internalHandler(func(context.Context) bool { return true }, m, func() bool { return false }),
 		key:      key,
 	}

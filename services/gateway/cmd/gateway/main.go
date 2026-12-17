@@ -44,6 +44,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/ollama"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/routing"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/telemetry"
 )
@@ -61,6 +62,9 @@ const (
 	// claudeAlias is the alias of the embedded Claude entry (catalog/anthropic.json), whose
 	// model GATEWAY_ANTHROPIC_MODEL replaces.
 	claudeAlias = "claude"
+	// autoAlias is the rule that withAnthropic adds with the embedded Claude entry: local
+	// default-chat for a short request, claude for a long one (spec §6.5, rule mode).
+	autoAlias = "auto"
 )
 
 // listenFunc opens the listener; tests pass one that needs no port.
@@ -86,8 +90,9 @@ func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
 }
 
 // newProviders loads the model catalog, adds the Claude entries when the Claude API key is
-// set, builds the chat registry, and selects the active embedding adapter for LLM_PROVIDER.
-func newProviders(cfg config.Config, logger *slog.Logger) (*provider.Registry, provider.EmbeddingProvider, error) {
+// set, builds the chat registry and its router, and selects the active embedding adapter
+// for LLM_PROVIDER.
+func newProviders(cfg config.Config, logger *slog.Logger) (*routing.Router, provider.EmbeddingProvider, error) {
 	cat, err := catalog.Load(cfg.LLMProvider, cfg.ModelCatalog)
 	if err != nil {
 		return nil, nil, err //nolint:wrapcheck // catalog errors name the file
@@ -115,6 +120,13 @@ func newProviders(cfg config.Config, logger *slog.Logger) (*provider.Registry, p
 			// Spec §6.1: the mock is for development and tests, and is clearly marked in logs.
 			logger.Warn("mock provider active: answers are fake", "alias", e.Alias)
 		}
+		if e.Fallback != "" {
+			logger.Info("fallback", "alias", e.Alias, "fallback", e.Fallback)
+		}
+	}
+	for _, rule := range cat.Rules {
+		logger.Info("rule", "alias", rule.Alias, "local", rule.Local, "cloud", rule.Cloud,
+			"threshold_chars", cfg.RoutingThresholdChars)
 	}
 	if cfg.AnthropicAPIKey != "" {
 		// The host only, never the key. A URL with credentials cannot leak: Host has none.
@@ -134,14 +146,17 @@ func newProviders(cfg config.Config, logger *slog.Logger) (*provider.Registry, p
 	}
 	logger.Info("embeddings", "provider", cfg.LLMProvider, "model", cfg.EmbeddingModel,
 		"dimensions", cfg.EmbeddingDimensions, "max_batch_size", cfg.EmbeddingMaxBatchSize)
-	return reg, embedder, nil
+	return routing.New(cat, reg, cfg.RoutingThresholdChars), embedder, nil
 }
 
 // withAnthropic applies GATEWAY_ANTHROPIC_API_KEY to the loaded catalog. With the key, the
 // embedded claude entry (its model replaced by GATEWAY_ANTHROPIC_MODEL, when set) is added,
-// unless the catalog has anthropic entries of its own; a duplicate alias is an error.
-// Without the key, an anthropic entry is an error that names the variable and the aliases,
-// so the gateway stops before anything listens.
+// unless the catalog has anthropic entries of its own; a duplicate alias is an error. With
+// it comes the rule auto (local default-chat, cloud claude) when the catalog has a local
+// default-chat and no alias auto; a custom catalog with its own anthropic entries gets no
+// rule, it defines its own. No fallback is ever added: a fallback to a cloud model is
+// opt-in through the catalog. Without the key, an anthropic entry is an error that names
+// the variable and the aliases, so the gateway stops before anything listens.
 func withAnthropic(cat catalog.Catalog, cfg config.Config) (catalog.Catalog, error) {
 	if cfg.AnthropicAPIKey == "" {
 		var aliases []string
@@ -170,24 +185,69 @@ func withAnthropic(cat catalog.Catalog, cfg config.Config) (catalog.Catalog, err
 			}
 		}
 	}
-	return cat.With(entries...) //nolint:wrapcheck // already prefixed
+	out, err := cat.With(entries...)
+	if err != nil {
+		return catalog.Catalog{}, err //nolint:wrapcheck // already prefixed
+	}
+	// claude is the embedded entry here: a catalog alias claude would have failed With.
+	defaultChat, ok := out.Lookup(config.DefaultChatModel)
+	_, autoModel := out.Lookup(autoAlias)
+	_, autoRule := out.LookupRule(autoAlias)
+	if !ok || defaultChat.Cloud() || autoModel || autoRule {
+		return out, nil
+	}
+	//nolint:wrapcheck // already prefixed
+	return out.WithRules(catalog.Rule{Alias: autoAlias, Local: config.DefaultChatModel, Cloud: claudeAlias})
 }
 
-// internalChatConfig resolves the models of condense and generate. An alias that is not in
-// the catalog is an error that names its variable.
-func internalChatConfig(cfg config.Config, models *provider.Registry) (internalapi.ChatConfig, error) {
-	condense, condenseErr := models.Resolve(cfg.CondenseModel)
-	if condenseErr != nil {
-		condenseErr = fmt.Errorf("GATEWAY_CONDENSE_MODEL: %w", condenseErr)
+// internalChatConfig checks the models of condense and generate against the router under
+// the internal data policy (GATEWAY_INTERNAL_*). Each alias must be a model or a rule, and
+// must keep at least one candidate for a short and for a long request, since a rule picks
+// by length. An error names the variable and says whether the alias is unknown or the
+// policy allows none of its models.
+func internalChatConfig(cfg config.Config, models internalapi.Router) (internalapi.ChatConfig, error) {
+	long := []provider.Message{{Role: provider.RoleUser, Content: strings.Repeat("x", cfg.RoutingThresholdChars+1)}}
+	check := func(name, alias string) error {
+		for _, msgs := range [][]provider.Message{nil, long} {
+			_, err := models.Candidates(alias, msgs, cfg.InternalPolicy)
+			switch {
+			case err == nil:
+			case errors.Is(err, provider.ErrUnknownModel):
+				return fmt.Errorf("%s: %q is not a model or rule of the catalog: %w", name, alias, err)
+			case errors.Is(err, routing.ErrNotAllowed):
+				return fmt.Errorf("%s: the internal data policy (GATEWAY_INTERNAL_LOCAL_ONLY, "+
+					"GATEWAY_INTERNAL_ALLOWED_PROVIDERS) allows none of the models of %q: %w", name, alias, err)
+			default:
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+		return nil
 	}
-	generate, generateErr := models.Resolve(cfg.GenerateModel)
-	if generateErr != nil {
-		generateErr = fmt.Errorf("GATEWAY_GENERATE_MODEL: %w", generateErr)
-	}
-	if err := errors.Join(condenseErr, generateErr); err != nil {
+	if err := errors.Join(
+		check("GATEWAY_CONDENSE_MODEL", cfg.CondenseModel),
+		check("GATEWAY_GENERATE_MODEL", cfg.GenerateModel),
+	); err != nil {
 		return internalapi.ChatConfig{}, err
 	}
-	return internalapi.ChatConfig{Condense: condense, Generate: generate, MaxDeadline: cfg.MaxDeadline}, nil
+	return internalapi.ChatConfig{
+		Router: models, Policy: cfg.InternalPolicy,
+		CondenseModel: cfg.CondenseModel, GenerateModel: cfg.GenerateModel, MaxDeadline: cfg.MaxDeadline,
+	}, nil
+}
+
+// checkEmbedderPolicy fails when GATEWAY_INTERNAL_ALLOWED_PROVIDERS is set and leaves out
+// the embedder's provider (LLM_PROVIDER). Embeddings never fall back, since another model's
+// vectors do not match the index, so there is no other model to use: the gateway does not
+// start, like internalChatConfig. The embedder is local (Ollama or the mock), so
+// GATEWAY_INTERNAL_LOCAL_ONLY needs no check.
+func checkEmbedderPolicy(cfg config.Config) error {
+	allowed := cfg.InternalPolicy.AllowedProviders
+	if allowed == nil || slices.Contains(allowed, cfg.LLMProvider) {
+		return nil
+	}
+	return fmt.Errorf("GATEWAY_INTERNAL_ALLOWED_PROVIDERS (%s) does not allow the embedding provider "+
+		"LLM_PROVIDER=%s: embeddings never fall back to another provider",
+		cfg.InternalPolicy.ProvidersName(), cfg.LLMProvider)
 }
 
 // The metrics export the breaker state and refusals.
@@ -222,7 +282,12 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	if err != nil {
 		return fmt.Errorf("models: %w", err)
 	}
+	if err := checkEmbedderPolicy(cfg); err != nil {
+		return fmt.Errorf("models: %w", err)
+	}
 	logger.Info("internal chat", "condense_model", cfg.CondenseModel, "generate_model", cfg.GenerateModel)
+	logger.Info("internal data policy", "local_only", cfg.InternalPolicy.LocalOnly,
+		"allowed_providers", cfg.InternalPolicy.ProvidersName())
 	if cfg.ServiceToken == "" {
 		logger.Warn("GATEWAY_SERVICE_TOKEN is not set: /internal/v1/* will reject all requests")
 	}

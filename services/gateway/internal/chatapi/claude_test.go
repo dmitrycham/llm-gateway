@@ -21,6 +21,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
@@ -28,6 +29,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/anthropic/anthropictest"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/routing"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -144,7 +146,8 @@ func newClaudeEnv(t *testing.T) *claudeEnv {
 	logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	obs := &attemptObserver{}
 	m := metrics.New()
-	chat := chatapi.New(reg, usage, teeObserver{obs, m}, 10*time.Second, logger)
+	chat := chatapi.New(routing.New(cat, reg, config.DefaultRoutingThresholdChars),
+		usage, teeObserver{obs, m}, 10*time.Second, logger)
 	route := func(*http.Request) string { return "/v1/chat/completions" }
 	h := m.Middleware(route, requestid.Middleware(auth.Middleware(keys{p: p}, logger)(chat)))
 	return &claudeEnv{

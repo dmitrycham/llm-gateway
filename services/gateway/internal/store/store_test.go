@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apikey"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
@@ -70,7 +72,7 @@ func issueKeyMode(t *testing.T, db *store.Store, mode pii.Mode) issued {
 	ctx := t.Context()
 	k := issued{workspaceID: uuid.Must(uuid.NewV7())}
 	var err error
-	if k.appID, err = db.CreateApplication(ctx, k.workspaceID, "store-test", mode); err != nil {
+	if k.appID, err = db.CreateApplication(ctx, k.workspaceID, "store-test", mode, catalog.Policy{}); err != nil {
 		t.Fatal(err)
 	}
 	k.key, k.prefix, k.hash = apikey.Generate()
@@ -104,7 +106,7 @@ func TestLookupKey(t *testing.T) {
 	want := store.Principal{
 		KeyID: k.keyID, ApplicationID: k.appID, WorkspaceID: k.workspaceID, PIIMode: pii.ModeRedact,
 	}
-	if p != want {
+	if !reflect.DeepEqual(p, want) {
 		t.Errorf("LookupKey = %+v, want %+v", p, want)
 	}
 }
@@ -397,15 +399,15 @@ func TestPIIModeRejected(t *testing.T) {
 
 	cases := map[string]func() error{
 		"CreateApplication unknown mode": func() error {
-			_, err := db.CreateApplication(ctx, uuid.Must(uuid.NewV7()), "store-test", pii.Mode("strict"))
+			_, err := db.CreateApplication(ctx, uuid.Must(uuid.NewV7()), "store-test", pii.Mode("strict"), catalog.Policy{})
 			return err
 		},
 		"CreateApplication empty mode": func() error {
-			_, err := db.CreateApplication(ctx, uuid.Must(uuid.NewV7()), "store-test", pii.Mode(""))
+			_, err := db.CreateApplication(ctx, uuid.Must(uuid.NewV7()), "store-test", pii.Mode(""), catalog.Policy{})
 			return err
 		},
 		"CreateApplication upper case": func() error {
-			_, err := db.CreateApplication(ctx, uuid.Must(uuid.NewV7()), "store-test", pii.Mode("REDACT"))
+			_, err := db.CreateApplication(ctx, uuid.Must(uuid.NewV7()), "store-test", pii.Mode("REDACT"), catalog.Policy{})
 			return err
 		},
 		"UPDATE to unknown mode": func() error {

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -171,7 +172,7 @@ func TestMiddlewareAcceptsValidKey(t *testing.T) {
 			if res.rec.Code != http.StatusNoContent {
 				t.Errorf("status = %d, want next's 204", res.rec.Code)
 			}
-			if !res.hasP || res.principal != fake.p {
+			if !res.hasP || !reflect.DeepEqual(res.principal, fake.p) {
 				t.Errorf("FromContext = %+v, %v; want %+v, true", res.principal, res.hasP, fake.p)
 			}
 			calls := fake.calls()
@@ -352,7 +353,7 @@ func records(t *testing.T, logs, level string) []map[string]any {
 }
 
 func TestFromContextWithoutPrincipal(t *testing.T) {
-	if p, ok := auth.FromContext(t.Context()); ok || p != (store.Principal{}) {
+	if p, ok := auth.FromContext(t.Context()); ok || !reflect.DeepEqual(p, store.Principal{}) {
 		t.Errorf("FromContext(empty) = %+v, %v; want zero, false", p, ok)
 	}
 }

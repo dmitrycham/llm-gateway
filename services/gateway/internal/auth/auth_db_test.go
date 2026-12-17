@@ -5,12 +5,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apikey"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
@@ -31,7 +33,7 @@ func TestMiddlewareWithStore(t *testing.T) {
 	t.Cleanup(db.Close)
 
 	workspaceID := uuid.Must(uuid.NewV7())
-	appID, err := db.CreateApplication(ctx, workspaceID, "auth-test", pii.ModeBlock)
+	appID, err := db.CreateApplication(ctx, workspaceID, "auth-test", pii.ModeBlock, catalog.Policy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +76,7 @@ func TestMiddlewareWithStore(t *testing.T) {
 				want := store.Principal{
 					KeyID: keyID, ApplicationID: appID, WorkspaceID: workspaceID, PIIMode: pii.ModeBlock,
 				}
-				if got != want {
+				if !reflect.DeepEqual(got, want) {
 					t.Errorf("principal = %+v, want %+v", got, want)
 				}
 			}

@@ -2,6 +2,7 @@ package config
 
 import (
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -40,8 +41,10 @@ func TestDefaults(t *testing.T) {
 		MinAttemptTime:        5 * time.Second,
 		BreakerFailures:       5,
 		BreakerOpenDuration:   30 * time.Second,
+		RoutingThresholdChars: 12000,
 	}
-	if cfg != want {
+	// InternalPolicy holds a slice, so Config is not comparable.
+	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
 	}
 }
@@ -100,8 +103,9 @@ func TestOverrides(t *testing.T) {
 		MinAttemptTime:        2 * time.Second,
 		BreakerFailures:       7,
 		BreakerOpenDuration:   time.Minute,
+		RoutingThresholdChars: DefaultRoutingThresholdChars,
 	}
-	if cfg != want {
+	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
 	}
 }

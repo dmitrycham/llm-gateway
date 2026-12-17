@@ -24,6 +24,20 @@
       "provider": "mock",
       "provider_model": "error",
       "capabilities": []
+    },
+    {
+      "alias": "mock-fallback",
+      "provider": "mock",
+      "provider_model": "error",
+      "capabilities": [],
+      "fallback": "mock-cloud"
+    }
+  ],
+  "rules": [
+    {
+      "alias": "mock-auto",
+      "local": "default-chat",
+      "cloud": "mock-cloud"
     }
   ]
 }

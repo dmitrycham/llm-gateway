@@ -2,11 +2,15 @@
 // OpenAI-compatible subset of gateway.yaml (ADR-013), as JSON or, with stream=true, as
 // Server-Sent Events (ADR-004).
 //
-// A retryable provider failure is retried by the retry runner (ADR-003), but never once
-// the first chunk of a stream was sent; fallback comes later. Every attempt is recorded
-// in gateway.llm_usage_events, in the append-only gateway.audit_events (LGW-31) and in
-// the metrics (ADR-011). A request that a policy
-// blocks gets an audit event only.
+// The model alias names a route, not one model: the router turns it into the candidates
+// the application's data policy allows (a model and its fallback, or a rule's local and
+// cloud model), and the request parameters remove the candidates that do not support them
+// (ADR-003, ADR-013, spec §6.1, §6.5). A retryable provider failure is retried by the retry
+// runner, and when the retries of a model end, or its breaker is open, the next candidate
+// takes over; neither ever happens once the first chunk of a stream was sent. Every
+// attempt is recorded in gateway.llm_usage_events, in the append-only gateway.audit_events
+// (LGW-31) and in the metrics (ADR-011). A request that a policy blocks gets an audit
+// event only.
 package chatapi
 
 import (
@@ -25,11 +29,13 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/routing"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -73,9 +79,11 @@ func arrivedAt(ctx context.Context) time.Time {
 	return time.Now()
 }
 
-// Resolver maps a public model alias to its route (*provider.Registry).
-type Resolver interface {
-	Resolve(alias string) (provider.Route, error)
+// Router returns the candidates of a request for a public model alias under a data
+// policy, primary first (*routing.Router). An unknown alias wraps provider.ErrUnknownModel;
+// an alias the policy leaves without a candidate is routing.ErrNotAllowed.
+type Router interface {
+	Candidates(alias string, messages []provider.Message, p catalog.Policy) ([]provider.Route, error)
 }
 
 // AttemptRecorder stores the usage row and the audit event of every provider attempt,
@@ -95,7 +103,7 @@ type AttemptObserver interface {
 // Handler serves POST /v1/chat/completions. auth.Middleware and requestid.Middleware
 // must run first.
 type Handler struct {
-	models      Resolver
+	models      Router
 	recorder    AttemptRecorder
 	observer    AttemptObserver
 	maxDeadline time.Duration
@@ -104,7 +112,7 @@ type Handler struct {
 }
 
 // New returns the handler. maxDeadline bounds every request (GATEWAY_MAX_DEADLINE).
-func New(models Resolver, recorder AttemptRecorder, observer AttemptObserver, maxDeadline time.Duration,
+func New(models Router, recorder AttemptRecorder, observer AttemptObserver, maxDeadline time.Duration,
 	logger *slog.Logger,
 ) *Handler {
 	return &Handler{
@@ -163,34 +171,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	route, err := h.models.Resolve(in.alias)
+	cands, err := h.models.Candidates(in.alias, in.req.Messages, principal.Policy)
 	if err != nil {
-		// The only Resolve error is an unknown alias.
+		// An unknown alias, or one whose models the application's data policy excludes: the
+		// same reply, so the policy is not disclosed. Any other error is a wiring bug.
+		if !errors.Is(err, provider.ErrUnknownModel) && !errors.Is(err, routing.ErrNotAllowed) {
+			h.logger.ErrorContext(ctx, "model routing failed", "request_id", reqID, "error", err)
+		}
 		apierror.Write(w, r, http.StatusNotFound, apierror.Error{
 			Message: fmt.Sprintf("The model '%s' does not exist or you do not have access to it", in.alias),
 			Type:    apierror.TypeInvalidRequest, Code: apierror.CodeModelNotFound, Param: paramPtr("model"),
 		})
 		return
 	}
-	if e := in.checkCapabilities(route.Entry); e != nil {
+	cands, e = in.capable(cands)
+	if e != nil {
 		apierror.Write(w, r, http.StatusBadRequest, *e)
 		return
 	}
-	req := in.req
-	req.Model = route.Entry.ProviderModel
-	// From the catalog only; the closed schema keeps clients from setting it (ADR-013).
-	req.ReasoningEffort = route.Entry.ReasoningEffort
-	// The output limit when the client sets none; the Claude API requires one (ADR-013).
-	req.DefaultMaxOutputTokens = route.Entry.MaxOutputTokensDefault()
-	// Once, before any provider call: every attempt of this request, including a later
-	// retry or fallback, must get the redacted messages (ADR-016).
-	redactions, blocked := h.applyPIIPolicy(ctx, principal, route, &req)
+	// The client's fields and, after the PII policy, the messages every attempt sends; each
+	// attempt adds its candidate's model settings (candidateRequest).
+	base := in.req
+	// Once, before any provider call: every attempt of this request, local or cloud, retry
+	// or fallback, must get the same redacted messages (ADR-016).
+	cloud, anyCloud := firstCloud(cands)
+	redactions, blocked := h.applyPIIPolicy(ctx, principal, anyCloud, in.alias, &base)
 	if blocked != nil {
 		// Reply first, as for an attempt: the audit insert must not delay the 400.
 		limitWrite(w)
 		apierror.Write(w, r, http.StatusBadRequest, *blocked)
 		flush(w)
-		h.recordBlocked(ctx, principal, route, blocked.Code)
+		h.recordBlocked(ctx, principal, in.alias, cloud, blocked.Code)
 		return
 	}
 
@@ -202,20 +213,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a := attempt{
-		principal: principal, requestID: reqID, route: route, redactions: redactions,
-		promptHash: provider.PromptHash(req.Messages),
+		principal: principal, requestID: reqID, alias: in.alias, route: cands[0], redactions: redactions,
+		promptHash: provider.PromptHash(base.Messages),
 	}
 	if in.stream {
-		h.serveStream(callCtx, w, r, a, in, req, arrived)
+		h.serveStream(callCtx, w, r, a, in, cands, base, arrived)
 		return
 	}
 
 	var res provider.ChatResult
-	run, callErr := h.retry.Run(callCtx, breakerKey(route), func(at retry.Attempt) error {
+	run, callErr := h.retry.RunRoute(callCtx, breakerKeys(cands), func(at retry.Attempt) error {
+		c := cands[at.Candidate]
 		var err error
-		res, err = route.Adapter.Generate(at.Ctx, req)
+		res, err = c.Adapter.Generate(at.Ctx, candidateRequest(base, c.Entry))
 		return err
-	}, h.report(ctx, a))
+	}, h.report(ctx, a, cands))
+	a.route = cands[run.Candidate]
 	a.n, a.latency = run.Attempt, run.Latency
 	deadlineHit := errors.Is(callCtx.Err(), context.DeadlineExceeded)
 	switch {
@@ -239,26 +252,91 @@ func breakerKey(route provider.Route) retry.Key {
 	return retry.Key{Provider: route.Entry.Provider, Model: route.Entry.ProviderModel}
 }
 
-// report records a failed attempt that the runner retries, and logs the retry. The
-// provider's error text is not logged: the final failure logs it once.
-func (h *Handler) report(ctx context.Context, a attempt) retry.Report {
-	return func(n int, latency time.Duration, err error) {
-		a.n, a.latency = n, latency
-		pe := asProviderError(err, a.route.Entry.Provider)
-		attrs := []any{
-			"request_id", a.requestID, "provider", a.route.Entry.Provider, "model", a.route.Entry.ProviderModel,
-			"attempt", n, "error_class", string(pe.Class),
+// breakerKeys are the circuit breakers of the candidates, in order.
+func breakerKeys(cands []provider.Route) []retry.Key {
+	keys := make([]retry.Key, len(cands))
+	for i, c := range cands {
+		keys[i] = breakerKey(c)
+	}
+	return keys
+}
+
+// capable keeps the candidates that support every optional field the request sets, in
+// order (ADR-013: a field is never dropped, so a model that does not honour it is never
+// called). With none left, it returns the error of the first candidate, which names the
+// alias the client asked for.
+func (in chatInput) capable(cands []provider.Route) ([]provider.Route, *apierror.Error) {
+	out := make([]provider.Route, 0, len(cands))
+	for _, c := range cands {
+		if in.checkCapabilities(c.Entry) == nil {
+			out = append(out, c)
 		}
-		if pe.Status != 0 {
-			attrs = append(attrs, "provider_status", pe.Status)
+	}
+	if len(out) == 0 {
+		return nil, in.checkCapabilities(cands[0].Entry)
+	}
+	return out, nil
+}
+
+// firstCloud returns the first cloud candidate, and whether there is one.
+func firstCloud(cands []provider.Route) (provider.Route, bool) {
+	for _, c := range cands {
+		if c.Entry.Cloud() {
+			return c, true
 		}
-		h.logger.InfoContext(ctx, "retrying provider attempt", attrs...)
+	}
+	return provider.Route{}, false
+}
+
+// candidateRequest is the provider request of one attempt: the shared base (the client's
+// fields and the messages after the PII policy) with the model settings of the candidate's
+// catalog entry. The messages are never read from the client again.
+func candidateRequest(base provider.ChatRequest, e catalog.Entry) provider.ChatRequest {
+	req := base
+	req.Model = e.ProviderModel
+	// From the catalog only; the closed schema keeps clients from setting it (ADR-013).
+	req.ReasoningEffort = e.ReasoningEffort
+	// The output limit when the client sets none; the Claude API requires one (ADR-013).
+	req.DefaultMaxOutputTokens = e.MaxOutputTokensDefault()
+	return req
+}
+
+// report records a failed attempt after which the runner retries the same model or falls
+// back to the next candidate, and logs which. The provider's error text is not logged:
+// the final failure logs it once.
+func (h *Handler) report(ctx context.Context, a attempt, cands []provider.Route) retry.RouteReport {
+	return func(f retry.FailedAttempt) {
+		a.route = cands[f.Candidate]
+		a.n, a.latency = f.N, f.Latency
+		pe := asProviderError(f.Err, a.route.Entry.Provider)
+		if f.Next == f.Candidate {
+			h.logger.InfoContext(ctx, "retrying provider attempt", withStatus([]any{
+				"request_id", a.requestID, "provider", a.route.Entry.Provider, "model", a.route.Entry.ProviderModel,
+				"attempt", f.N, "error_class", string(pe.Class),
+			}, pe)...)
+		} else {
+			next := cands[f.Next].Entry
+			h.logger.InfoContext(ctx, "falling back to the next model", withStatus([]any{
+				"request_id", a.requestID, "model_alias", a.alias,
+				"from_provider", a.route.Entry.Provider, "from_model", a.route.Entry.ProviderModel,
+				"to_provider", next.Provider, "to_model", next.ProviderModel,
+				"attempt", f.N, "error_class", string(pe.Class),
+			}, pe)...)
+		}
 		outcome, code := store.OutcomeError, string(mapError(pe, false).code)
 		if pe.Class == provider.ClassCancelled {
 			outcome, code = store.OutcomeCancelled, string(provider.ClassCancelled)
 		}
 		h.record(ctx, a, outcome, code)
 	}
+}
+
+// withStatus adds the provider's status to the log attributes, when it answered with one.
+func withStatus(attrs []any, pe *provider.Error) []any {
+	if pe.Status != 0 {
+		attrs = append(attrs, "provider_status", pe.Status)
+	}
+	return attrs
 }
 
 // asProviderError returns err as a *provider.Error; anything else is a provider_error.
@@ -289,7 +367,10 @@ func (h *Handler) notCalled(w http.ResponseWriter, r *http.Request, a attempt, c
 type attempt struct {
 	principal store.Principal
 	requestID string
-	route     provider.Route
+	// alias is the model alias the client asked for; route is the candidate of this
+	// attempt, which may be a fallback or a rule's model.
+	alias string
+	route provider.Route
 	// n is the 1-based attempt number.
 	n       int
 	latency time.Duration
@@ -306,14 +387,17 @@ type attempt struct {
 	usageSource string
 }
 
-// applyPIIPolicy applies the application's pii_mode to a request for a cloud model
-// (ADR-016). It rewrites req.Messages in redact mode and returns the counts, or returns
-// the error for a request that block mode refuses. Local models are not checked, and the
-// counts are nil for them and for mode off.
-func (h *Handler) applyPIIPolicy(ctx context.Context, principal store.Principal, route provider.Route,
+// applyPIIPolicy applies the application's pii_mode to a request that may reach a cloud
+// model: anyCloud reports that any of its candidates is one, even when the primary is
+// local, because a fallback must not send what the primary got unredacted (ADR-016). It
+// rewrites req.Messages in redact mode and returns the counts, or returns the error for a
+// request that block mode refuses; alias is the model the client asked for. A request
+// with local candidates only is not checked, and the counts are nil for it and for mode
+// off.
+func (h *Handler) applyPIIPolicy(ctx context.Context, principal store.Principal, anyCloud bool, alias string,
 	req *provider.ChatRequest,
 ) (pii.Counts, *apierror.Error) {
-	if !route.Entry.Cloud() {
+	if !anyCloud {
 		return nil, nil
 	}
 	switch principal.PIIMode {
@@ -326,11 +410,11 @@ func (h *Handler) applyPIIPolicy(ctx context.Context, principal store.Principal,
 		}
 		// Types and counts only: the values never reach a log or a response.
 		h.logger.InfoContext(ctx, "request blocked by pii_mode",
-			"request_id", requestid.FromContext(ctx), "model_alias", route.Entry.Alias, "pii", found)
+			"request_id", requestid.FromContext(ctx), "model_alias", alias, "pii", found)
 		types := found.Types()
 		return nil, &apierror.Error{
 			Message: fmt.Sprintf("The request contains personal data (%s), which this application does not send to "+
-				"the model '%s'", strings.Join(types, ", "), route.Entry.Alias),
+				"the model '%s'", strings.Join(types, ", "), alias),
 			Type: apierror.TypeInvalidRequest, Code: apierror.CodePIIDetected, Param: paramPtr("messages"),
 			Details: map[string]any{"types": types},
 		}
@@ -486,7 +570,7 @@ func mapError(pe *provider.Error, deadlineHit bool) mapped {
 func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode string) {
 	ms := min(a.latency.Milliseconds(), math.MaxInt32)
 	attrs := []any{
-		"request_id", a.requestID, "model_alias", a.route.Entry.Alias, "provider", a.route.Entry.Provider,
+		"request_id", a.requestID, "model_alias", a.alias, "provider", a.route.Entry.Provider,
 		"model", a.route.Entry.ProviderModel, "attempt", attemptNumber(a.n), "outcome", outcome,
 		"error_code", errorCode, "latency_ms", ms,
 	}

@@ -23,6 +23,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/routing"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -144,7 +145,8 @@ func internalChatRoutes(t *testing.T, usage internalapi.AttemptRecorder, m *metr
 	}
 	cfg, err := internalChatConfig(config.Config{
 		CondenseModel: "default-chat", GenerateModel: "mock-cloud", MaxDeadline: 10 * time.Second,
-	}, reg)
+		RoutingThresholdChars: config.DefaultRoutingThresholdChars,
+	}, routing.New(cat, reg, config.DefaultRoutingThresholdChars))
 	if err != nil {
 		t.Fatal(err)
 	}

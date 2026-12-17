@@ -25,11 +25,13 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/routing"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -421,7 +423,8 @@ func newEnv(t *testing.T, s setup) *env {
 	}
 	obs := &attemptObserver{}
 	h := requestid.Middleware(auth.Middleware(keys{p: p, delay: s.lookupDelay}, logger)(
-		chatapi.New(reg, usage, obs, maxDeadline, logger).WithRetry(s.retry)))
+		chatapi.New(routing.New(cat, reg, config.DefaultRoutingThresholdChars), usage, obs, maxDeadline, logger).
+			WithRetry(s.retry)))
 	if s.arrival {
 		h = chatapi.Arrival(h)
 	}
@@ -1960,14 +1963,16 @@ func TestIdempotencyKeyCheckOrder(t *testing.T) {
 func TestWithoutPrincipal(t *testing.T) {
 	e := newEnv(t, setup{})
 	usage := &usageRecorder{t: t}
-	reg, err := provider.NewRegistry(catalog.Catalog{Models: []catalog.Entry{{
+	cat := catalog.Catalog{Models: []catalog.Entry{{
 		Alias: aliasFake, Provider: catalog.ProviderOllama, ProviderModel: fakeModel,
-	}}}, map[string]provider.ChatProvider{catalog.ProviderOllama: e.fake})
+	}}}
+	reg, err := provider.NewRegistry(cat, map[string]provider.ChatProvider{catalog.ProviderOllama: e.fake})
 	if err != nil {
 		t.Fatal(err)
 	}
 	obs := &attemptObserver{}
-	h := requestid.Middleware(chatapi.New(reg, usage, obs, time.Second, slog.New(slog.DiscardHandler)))
+	h := requestid.Middleware(chatapi.New(routing.New(cat, reg, config.DefaultRoutingThresholdChars),
+		usage, obs, time.Second, slog.New(slog.DiscardHandler)))
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(chatBody(aliasFake, "")))
 	req.Header.Set(requestid.Header, reqID)
