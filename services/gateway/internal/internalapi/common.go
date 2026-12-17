@@ -256,6 +256,31 @@ func reportAttempt(ctx context.Context, logger *slog.Logger, n int, err error, k
 		attrs = append(attrs, "provider_status", pe.Status)
 	}
 	logger.InfoContext(ctx, "retrying provider attempt", attrs...)
+	return attemptOutcome(pe)
+}
+
+// reportFallback logs the fallback from the model of failed attempt f (from) to the next
+// candidate (to), and returns the attempt's usage outcome and error code. Only the
+// provider's status is logged, never its error text.
+func reportFallback(ctx context.Context, logger *slog.Logger, f retry.FailedAttempt, from, to retry.Key,
+	requestID, alias string,
+) (outcome, code string) {
+	pe := asProviderError(f.Err, from.Provider)
+	attrs := []any{
+		"request_id", requestID, "model_alias", alias,
+		"from_provider", from.Provider, "from_model", from.Model, "to_provider", to.Provider, "to_model", to.Model,
+		"attempt", f.N, "error_class", string(pe.Class),
+	}
+	if pe.Status != 0 {
+		attrs = append(attrs, "provider_status", pe.Status)
+	}
+	logger.InfoContext(ctx, "falling back to the next model", attrs...)
+	return attemptOutcome(pe)
+}
+
+// attemptOutcome is the usage outcome and error code of a failed attempt that is not the
+// last one.
+func attemptOutcome(pe *provider.Error) (outcome, code string) {
 	if pe.Class == provider.ClassCancelled {
 		return store.OutcomeCancelled, string(provider.ClassCancelled)
 	}

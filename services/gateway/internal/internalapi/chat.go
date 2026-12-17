@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
@@ -52,16 +54,28 @@ var (
 	knownMessageFields = []string{"role", "content"}
 )
 
-// ChatConfig holds the route of each operation. The gateway picks the model; the caller
-// cannot (ADR-003).
+// Router returns the candidates of a request for a model alias under a data policy,
+// primary first (*routing.Router).
+type Router interface {
+	Candidates(alias string, messages []provider.Message, p catalog.Policy) ([]provider.Route, error)
+}
+
+// ChatConfig holds the model alias of each operation and the data policy of internal
+// calls. The gateway picks the model; the caller cannot (ADR-003). An alias may be a rule,
+// which picks its model per request, so the candidates are found per request; startup
+// (cmd/gateway) checks that the policy leaves each alias a candidate.
 type ChatConfig struct {
-	Condense    provider.Route
-	Generate    provider.Route
-	MaxDeadline time.Duration
+	Router Router
+	// Policy is the data policy of every internal call (GATEWAY_INTERNAL_*): internal calls
+	// have no application.
+	Policy        catalog.Policy
+	CondenseModel string
+	GenerateModel string
+	MaxDeadline   time.Duration
 }
 
 // ChatHandler serves POST /internal/v1/chat/completions: provider attempts through the
-// retry runner, without fallback yet.
+// retry runner, with the fallback to the next candidate before any reply.
 type ChatHandler struct {
 	cfg      ChatConfig
 	recorder AttemptRecorder
@@ -147,15 +161,33 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		apierror.Write(w, r, http.StatusUnprocessableEntity, *e)
 		return
 	}
-	route := h.cfg.Generate
+	alias := h.cfg.GenerateModel
 	if in.operation == OperationCondense {
-		route = h.cfg.Condense
+		alias = h.cfg.CondenseModel
 	}
-	// Never dropped silently (ADR-013).
-	if in.temperature != nil && !route.Entry.Supports("temperature") {
-		apierror.Write(w, r, http.StatusUnprocessableEntity, *validationFailed("temperature",
-			"temperature is not supported by the model configured for "+in.operation, nil))
+	cands, err := h.cfg.Router.Candidates(alias, in.messages, h.cfg.Policy)
+	if err != nil {
+		// Startup checks every configured alias under the internal policy, so this is a
+		// wiring bug. Nothing was sent, but a repeat would fail the same way.
+		h.logger.ErrorContext(ctx, "internal chat routing failed",
+			"request_id", reqID, "operation", in.operation, "model_alias", alias, "error", err)
+		writeFailure(w, r, mapped{
+			status: http.StatusServiceUnavailable, code: provider.ClassProviderUnavailable,
+			body: apierror.Error{
+				Message: "The model service is temporarily unavailable", Type: apierror.TypeAPI,
+				Code: apierror.CodeProviderUnavailable,
+			},
+		})
 		return
+	}
+	if in.temperature != nil {
+		// Never dropped silently (ADR-013): only the candidates that support it remain.
+		cands = slices.DeleteFunc(cands, func(c provider.Route) bool { return !c.Entry.Supports("temperature") })
+		if len(cands) == 0 {
+			apierror.Write(w, r, http.StatusUnprocessableEntity, *validationFailed("temperature",
+				"temperature is not supported by the model configured for "+in.operation, nil))
+			return
+		}
 	}
 	if idempotent && in.operation == OperationCondense {
 		apierror.Write(w, r, http.StatusBadRequest, *invalid(IdempotencyKeyHashHeader,
@@ -163,11 +195,11 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// An internal call has no application and so no pii_mode: a cloud model always gets
-	// redacted text (ADR-016). Once, before any provider call: later retries and fallbacks
-	// must reuse the redacted messages.
+	// An internal call has no application and so no pii_mode: a request that may reach a
+	// cloud model always gets redacted text (ADR-016), also on a local primary. Once,
+	// before any provider call: every retry and fallback reuses the redacted messages.
 	var redactions pii.Counts
-	if route.Entry.Cloud() {
+	if slices.ContainsFunc(cands, func(c provider.Route) bool { return c.Entry.Cloud() }) {
 		in.messages, redactions = pii.Redact(in.messages)
 	}
 
@@ -182,32 +214,38 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		workspaceID: hdr.workspaceID,
 		requestID:   reqID,
 		operation:   in.operation,
-		route:       route,
+		alias:       alias,
+		localOnly:   h.cfg.Policy.LocalOnly,
+		route:       cands[0],
 		redactions:  redactions,
 		promptHash:  provider.PromptHash(in.messages),
 	}
-	req := provider.ChatRequest{
-		Model:           route.Entry.ProviderModel,
-		Messages:        in.messages,
-		MaxOutputTokens: &in.maxOutputTokens,
-		Temperature:     in.temperature,
-		ReasoningEffort: route.Entry.ReasoningEffort,
-		// max_output_tokens is required here, so the default is only a fallback.
-		DefaultMaxOutputTokens: route.Entry.MaxOutputTokensDefault(),
-		Operation:              in.operation,
+	keys := make([]retry.Key, len(cands))
+	for i, c := range cands {
+		keys[i] = retry.Key{Provider: c.Entry.Provider, Model: c.Entry.ProviderModel}
 	}
 	var res provider.ChatResult
-	key := retry.Key{Provider: route.Entry.Provider, Model: route.Entry.ProviderModel}
-	run, callErr := h.retry.Run(callCtx, key, func(at retry.Attempt) error {
+	run, callErr := h.retry.RunRoute(callCtx, keys, func(at retry.Attempt) error {
+		c := cands[at.Candidate]
 		var err error
-		res, err = route.Adapter.Generate(at.Ctx, req)
+		res, err = c.Adapter.Generate(at.Ctx, provider.ChatRequest{
+			Model:           c.Entry.ProviderModel,
+			Messages:        in.messages,
+			MaxOutputTokens: &in.maxOutputTokens,
+			Temperature:     in.temperature,
+			ReasoningEffort: c.Entry.ReasoningEffort,
+			// max_output_tokens is required here, so the default is only a fallback.
+			DefaultMaxOutputTokens: c.Entry.MaxOutputTokensDefault(),
+			Operation:              in.operation,
+		})
 		return err
-	}, h.report(ctx, a))
+	}, h.report(ctx, a, cands))
+	a.route = cands[run.Candidate]
 	a.n, a.latency = run.Attempt, run.Latency
 	if callErr != nil {
 		deadlineHit := errors.Is(callCtx.Err(), context.DeadlineExceeded)
 		if run.Attempt == 0 {
-			notCalled(w, r, h.logger, callErr, key, deadlineHit)
+			notCalled(w, r, h.logger, callErr, keys[run.Candidate], deadlineHit)
 			return
 		}
 		h.fail(w, r, a, callErr, deadlineHit)
@@ -444,7 +482,12 @@ type chatAttempt struct {
 	workspaceID uuid.UUID
 	requestID   string
 	operation   string
-	route       provider.Route
+	// alias is the configured alias of the operation; route is the candidate of this
+	// attempt, which may be a fallback or a rule's model.
+	alias string
+	// localOnly is the internal data policy (GATEWAY_INTERNAL_LOCAL_ONLY), for the audit.
+	localOnly bool
+	route     provider.Route
 	// n is the 1-based attempt number.
 	n       int
 	latency time.Duration
@@ -465,7 +508,7 @@ func (h *ChatHandler) fail(w http.ResponseWriter, r *http.Request, a chatAttempt
 	pe := asProviderError(callErr, a.route.Entry.Provider)
 	m := mapError(pe, deadlineHit)
 	attrs := []any{
-		"request_id", a.requestID, "operation", a.operation, "model_alias", a.route.Entry.Alias,
+		"request_id", a.requestID, "operation", a.operation, "model_alias", a.alias,
 		"provider", a.route.Entry.Provider, "attempt", a.n, "error_class", string(pe.Class),
 	}
 	if pe.Status != 0 {
@@ -492,13 +535,22 @@ func (h *ChatHandler) fail(w http.ResponseWriter, r *http.Request, a chatAttempt
 	h.record(ctx, a, store.OutcomeError, string(m.code))
 }
 
-// report records a failed attempt that the runner retries, and logs the retry with the
-// provider's status only: the text of its error reply can quote the prompt.
-func (h *ChatHandler) report(ctx context.Context, a chatAttempt) retry.Report {
-	return func(n int, latency time.Duration, err error) {
-		a.n, a.latency = n, latency
-		outcome, code := reportAttempt(ctx, h.logger, n, err,
-			retry.Key{Provider: a.route.Entry.Provider, Model: a.route.Entry.ProviderModel}, a.requestID)
+// report records a failed attempt after which the runner retries the same model or falls
+// back to the next candidate, and logs which, with the provider's status only: the text
+// of its error reply can quote the prompt.
+func (h *ChatHandler) report(ctx context.Context, a chatAttempt, cands []provider.Route) retry.RouteReport {
+	return func(f retry.FailedAttempt) {
+		a.route = cands[f.Candidate]
+		a.n, a.latency = f.N, f.Latency
+		from := retry.Key{Provider: a.route.Entry.Provider, Model: a.route.Entry.ProviderModel}
+		var outcome, code string
+		if f.Next == f.Candidate {
+			outcome, code = reportAttempt(ctx, h.logger, f.N, f.Err, from, a.requestID)
+		} else {
+			next := cands[f.Next].Entry
+			outcome, code = reportFallback(ctx, h.logger, f, from,
+				retry.Key{Provider: next.Provider, Model: next.ProviderModel}, a.requestID, a.alias)
+		}
 		h.record(ctx, a, outcome, code)
 	}
 }
@@ -509,7 +561,7 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 	entry := a.route.Entry
 	ms := min(a.latency.Milliseconds(), math.MaxInt32)
 	attrs := []any{
-		"request_id", a.requestID, "operation", a.operation, "model_alias", entry.Alias, "provider", entry.Provider,
+		"request_id", a.requestID, "operation", a.operation, "model_alias", a.alias, "provider", entry.Provider,
 		"model", entry.ProviderModel, "attempt", attemptNumber(a.n), "outcome", outcome, "error_code", errorCode,
 		"latency_ms", ms,
 	}
@@ -547,13 +599,15 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 		WorkspaceID: a.workspaceID,
 		RequestID:   a.requestID,
 		Operation:   a.operation,
-		ModelAlias:  entry.Alias,
-		Locality:    entry.LocalityName(),
-		Provider:    entry.Provider,
-		Model:       entry.ProviderModel,
-		Attempt:     attemptNumber(a.n),
+		// The configured alias; the locality, provider and model are the candidate's.
+		ModelAlias: a.alias,
+		Locality:   entry.LocalityName(),
+		Provider:   entry.Provider,
+		Model:      entry.ProviderModel,
+		Attempt:    attemptNumber(a.n),
 		// The policy of internal calls, also for a local model, where it does not apply.
 		PIIMode:      pii.ModeRedact,
+		LocalOnly:    a.localOnly,
 		Outcome:      outcome,
 		ErrorCode:    errorCode,
 		PromptSHA256: a.promptHash,

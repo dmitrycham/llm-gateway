@@ -29,9 +29,7 @@ func newRetryChatEnv(stub *stubChat, r *retry.Runner) *chatEnv {
 	e := &chatEnv{stub: stub, rec: &fakeRecorder{}, obs: &fakeObserver{}, logs: &bytes.Buffer{}}
 	logger := slog.New(slog.NewJSONHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	route := provider.Route{Entry: localEntry(), Adapter: stub}
-	e.h = chatChain(internalapi.NewChat(internalapi.ChatConfig{
-		Condense: route, Generate: route, MaxDeadline: 10 * time.Second,
-	}, e.rec, e.obs, logger).WithRetry(r))
+	e.h = chatChain(internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second), e.rec, e.obs, logger).WithRetry(r))
 	return e
 }
 

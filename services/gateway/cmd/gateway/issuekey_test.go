@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apikey"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
@@ -104,6 +105,7 @@ type fakeIssuer struct {
 	gotWorkspace uuid.UUID
 	gotName      string
 	gotMode      pii.Mode
+	gotPolicy    catalog.Policy
 	keyCalled    bool
 	gotAppID     uuid.UUID
 	gotPrefix    string
@@ -111,8 +113,9 @@ type fakeIssuer struct {
 }
 
 func (f *fakeIssuer) CreateApplication(_ context.Context, workspaceID uuid.UUID, name string, piiMode pii.Mode,
+	policy catalog.Policy,
 ) (uuid.UUID, error) {
-	f.gotWorkspace, f.gotName, f.gotMode = workspaceID, name, piiMode
+	f.gotWorkspace, f.gotName, f.gotMode, f.gotPolicy = workspaceID, name, piiMode, policy
 	if f.appErr != nil {
 		return uuid.Nil, f.appErr
 	}
@@ -132,7 +135,7 @@ func TestIssue(t *testing.T) {
 	f := &fakeIssuer{appID: uuid.Must(uuid.NewV7()), keyID: uuid.Must(uuid.NewV7())}
 	workspace := uuid.Must(uuid.NewV7())
 	var stdout, stderr bytes.Buffer
-	if err := issue(t.Context(), f, workspace, "my-app", pii.ModeBlock, &stdout, &stderr); err != nil {
+	if err := issue(t.Context(), f, workspace, "my-app", pii.ModeBlock, catalog.Policy{}, &stdout, &stderr); err != nil {
 		t.Fatalf("issue = %v", err)
 	}
 
@@ -188,7 +191,7 @@ func TestIssueErrors(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			err := issue(t.Context(), tc.f, uuid.Must(uuid.NewV7()), "dev", pii.ModeRedact, &stdout, &stderr)
+			err := issue(t.Context(), tc.f, uuid.Must(uuid.NewV7()), "dev", pii.ModeRedact, catalog.Policy{}, &stdout, &stderr)
 			if !errors.Is(err, errDB) {
 				t.Errorf("issue = %v, want %v", err, errDB)
 			}
@@ -212,7 +215,7 @@ func (failWriter) Write([]byte) (int, error) { return 0, errors.New("closed pipe
 func TestIssueStdoutFailure(t *testing.T) {
 	f := &fakeIssuer{appID: uuid.Must(uuid.NewV7()), keyID: uuid.Must(uuid.NewV7())}
 	var stderr bytes.Buffer
-	err := issue(t.Context(), f, uuid.Must(uuid.NewV7()), "dev", pii.ModeRedact, failWriter{}, &stderr)
+	err := issue(t.Context(), f, uuid.Must(uuid.NewV7()), "dev", pii.ModeRedact, catalog.Policy{}, failWriter{}, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "print key") {
 		t.Errorf("issue = %v, want the print error", err)
 	}
@@ -308,7 +311,7 @@ func TestIssuePIIMode(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			f := &fakeIssuer{appID: uuid.Must(uuid.NewV7()), keyID: uuid.Must(uuid.NewV7())}
 			var stdout, stderr bytes.Buffer
-			if err := issue(t.Context(), f, uuid.Must(uuid.NewV7()), "dev", mode, &stdout, &stderr); err != nil {
+			if err := issue(t.Context(), f, uuid.Must(uuid.NewV7()), "dev", mode, catalog.Policy{}, &stdout, &stderr); err != nil {
 				t.Fatalf("issue = %v", err)
 			}
 			if f.gotMode != mode {

@@ -133,9 +133,11 @@ func (s *sseWriter) sendChunk(c chunk) error {
 // byte is sent, a failure is a normal JSON error. After it, a failure just ends the
 // stream without [DONE], so the client can tell a broken stream from a finished one.
 // The attempt that streams is recorded once, when the stream ends; an attempt that failed
-// before its first delta is retried like a plain call, and recorded by the runner's report.
+// before its first delta is retried, or falls back to the next candidate, like a plain
+// call, and is recorded by the runner's report. After the first delta neither can happen.
+// base is the request every attempt sends, with its candidate's model settings.
 func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r *http.Request,
-	a attempt, in chatInput, req provider.ChatRequest, arrived time.Time,
+	a attempt, in chatInput, cands []provider.Route, base provider.ChatRequest, arrived time.Time,
 ) {
 	// Set by the attempt that got its first delta (or io.EOF); relay goes on from there.
 	var (
@@ -143,14 +145,15 @@ func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r 
 		text   string
 		err    error
 	)
-	run, callErr := h.retry.Run(callCtx, breakerKey(a.route), func(at retry.Attempt) error {
+	run, callErr := h.retry.RunRoute(callCtx, breakerKeys(cands), func(at retry.Attempt) error {
 		if stream != nil {
-			// Defensive: a stream from an earlier attempt is never left open. Run ends at the
-			// first success, so this should not happen.
+			// Defensive: a stream from an earlier attempt is never left open. RunRoute ends at
+			// the first success, so this should not happen.
 			_ = stream.Close()
 			stream, text, err = nil, "", nil
 		}
-		s, serr := a.route.Adapter.Stream(at.Ctx, req)
+		c := cands[at.Candidate]
+		s, serr := c.Adapter.Stream(at.Ctx, candidateRequest(base, c.Entry))
 		if serr != nil {
 			return serr
 		}
@@ -162,7 +165,7 @@ func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r 
 			// The first delta came after the attempt or the budget ended or the client left:
 			// nothing is sent yet, so this is still a normal JSON error, not a 200 with no
 			// content.
-			rerr = provider.FromContext(at.Ctx, a.route.Entry.Provider)
+			rerr = provider.FromContext(at.Ctx, c.Entry.Provider)
 		}
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
 			// Stop the provider before the error reply, the usage insert or the next attempt.
@@ -174,18 +177,19 @@ func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r 
 		// stream cannot be read, so drop it and let Run make it a retryable attempt timeout.
 		if !at.Settle() {
 			_ = s.Close()
-			return provider.FromContext(at.Ctx, a.route.Entry.Provider)
+			return provider.FromContext(at.Ctx, c.Entry.Provider)
 		}
 		stream, text, err = s, t, rerr
 		// A success for the runner and the breaker (also as a half-open probe): a stream
-		// fault after the first delta is never retried and does not count for the breaker
-		// (retry.Health); relay records it as this attempt's outcome.
+		// fault after the first delta is never retried, never falls back and does not count
+		// for the breaker (retry.Health); relay records it as this attempt's outcome.
 		return nil
-	}, h.report(r.Context(), a))
+	}, h.report(r.Context(), a, cands))
+	a.route = cands[run.Candidate]
 	a.n = run.Attempt
 	if callErr != nil {
 		if stream != nil {
-			// Defensive: Run ends at the first success, so a failed Run should hold no stream.
+			// Defensive: RunRoute ends at the first success, so a failed run holds no stream.
 			_ = stream.Close()
 		}
 		a.latency = run.Latency

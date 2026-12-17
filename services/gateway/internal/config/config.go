@@ -54,6 +54,11 @@ const (
 	DefaultMinAttemptTime      = 5 * time.Second
 	DefaultBreakerFailures     = 5
 	DefaultBreakerOpenDuration = 30 * time.Second
+	// DefaultRoutingThresholdChars is the rule threshold (spec §6.5, §10): a request whose
+	// message text is longer goes to a rule's cloud model first.
+	DefaultRoutingThresholdChars = 12000
+	// MaxRoutingThresholdChars bounds GATEWAY_ROUTING_THRESHOLD_CHARS.
+	MaxRoutingThresholdChars = 100_000_000
 )
 
 // Config holds the gateway settings.
@@ -139,6 +144,15 @@ type Config struct {
 	// BreakerOpenDuration is how long an open breaker refuses calls before it lets one
 	// probe through (GATEWAY_BREAKER_OPEN_DURATION, a Go duration above 0).
 	BreakerOpenDuration time.Duration
+	// RoutingThresholdChars is the rule threshold in Unicode code points of message text: a
+	// longer request goes to a rule's cloud model first, any other to its local model first
+	// (GATEWAY_ROUTING_THRESHOLD_CHARS, 1 to 100000000).
+	RoutingThresholdChars int
+	// InternalPolicy is the data policy of internal calls (condense, generate), which have
+	// no application: GATEWAY_INTERNAL_LOCAL_ONLY (a bool) and
+	// GATEWAY_INTERNAL_ALLOWED_PROVIDERS (a comma-separated list; empty allows every
+	// provider). It applies to every workspace.
+	InternalPolicy catalog.Policy
 }
 
 // Load reads the settings through getenv (os.Getenv in production). An unset or empty
@@ -177,6 +191,7 @@ func Load(getenv func(string) string) (Config, error) {
 		MinAttemptTime:        DefaultMinAttemptTime,
 		BreakerFailures:       DefaultBreakerFailures,
 		BreakerOpenDuration:   DefaultBreakerOpenDuration,
+		RoutingThresholdChars: DefaultRoutingThresholdChars,
 	}
 	var errs []error
 
@@ -256,6 +271,7 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 	errs = append(errs, loadRetry(getenv, &cfg)...)
+	errs = append(errs, loadRouting(getenv, &cfg)...)
 
 	if err := errors.Join(errs...); err != nil {
 		return Config{}, err
@@ -312,6 +328,39 @@ func loadRetry(getenv func(string) string, cfg *Config) []error {
 	durationVar("GATEWAY_MIN_ATTEMPT_TIME", 0, "not negative", &cfg.MinAttemptTime)
 	intVar("GATEWAY_BREAKER_FAILURES", 0, math.MaxInt32, &cfg.BreakerFailures)
 	durationVar("GATEWAY_BREAKER_OPEN_DURATION", 1, "above 0", &cfg.BreakerOpenDuration)
+	return errs
+}
+
+// loadRouting reads the rule threshold and the data policy of internal calls into cfg,
+// which holds their defaults, and returns their errors.
+func loadRouting(getenv func(string) string, cfg *Config) []error {
+	var errs []error
+	if v := getenv("GATEWAY_ROUTING_THRESHOLD_CHARS"); v != "" {
+		n, err := strconv.Atoi(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("GATEWAY_ROUTING_THRESHOLD_CHARS: %w", err))
+		case n < 1 || n > MaxRoutingThresholdChars:
+			errs = append(errs, fmt.Errorf("GATEWAY_ROUTING_THRESHOLD_CHARS: must be between 1 and %d, got %q",
+				MaxRoutingThresholdChars, v))
+		default:
+			cfg.RoutingThresholdChars = n
+		}
+	}
+	if v := getenv("GATEWAY_INTERNAL_LOCAL_ONLY"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("GATEWAY_INTERNAL_LOCAL_ONLY: want true or false, got %q", v))
+		} else {
+			cfg.InternalPolicy.LocalOnly = b
+		}
+	}
+	providers, err := catalog.ParseProviders(getenv("GATEWAY_INTERNAL_ALLOWED_PROVIDERS"))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("GATEWAY_INTERNAL_ALLOWED_PROVIDERS: %w", err))
+	} else {
+		cfg.InternalPolicy.AllowedProviders = providers
+	}
 	return errs
 }
 

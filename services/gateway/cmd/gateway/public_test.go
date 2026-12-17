@@ -23,10 +23,12 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/routing"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -245,7 +247,8 @@ func TestPublicHandlerBudgetCoversLookup(t *testing.T) {
 				key, _, hash := apikey.Generate()
 				m := metrics.New()
 				h := publicHandler(fakeKeys{hash: hash, delay: 150 * time.Millisecond},
-					chatapi.New(reg, nopUsage{}, m, 10*time.Second, logger), m, logger)
+					chatapi.New(routing.New(cat, reg, config.DefaultRoutingThresholdChars),
+						nopUsage{}, m, 10*time.Second, logger), m, logger)
 
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
 					strings.NewReader(`{"model":"default-chat","messages":[{"role":"user","content":"hi"}]}`))
@@ -356,8 +359,9 @@ func TestPublicServerStreamOutlivesReadTimeout(t *testing.T) {
 	key, _, hash := apikey.Generate()
 	usage := make(usageCh, 1)
 	m := metrics.New()
-	srv := newServer(publicHandler(fakeKeys{hash: hash}, chatapi.New(reg, usage, m, 10*time.Second, logger), m, logger),
-		logger)
+	srv := newServer(publicHandler(fakeKeys{hash: hash},
+		chatapi.New(routing.New(cat, reg, config.DefaultRoutingThresholdChars), usage, m, 10*time.Second, logger),
+		m, logger), logger)
 	srv.ReadTimeout = readTimeout
 	ln := newPipeListener()
 	served := make(chan error, 1)

@@ -144,6 +144,10 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var res provider.EmbeddingResult
 	key := retry.Key{Provider: h.cfg.ProviderName, Model: h.cfg.Model}
+	// Run, not RunRoute: embeddings never fall back, only retry (spec §6.1), because another
+	// model's vectors do not match the index. The embedding adapter is local (Ollama or the
+	// mock), so GATEWAY_INTERNAL_LOCAL_ONLY needs no check here yet; the gateway does not
+	// start when GATEWAY_INTERNAL_ALLOWED_PROVIDERS leaves out its provider (main.go).
 	run, callErr := h.retry.Run(callCtx, key, func(at retry.Attempt) error {
 		var err error
 		if res, err = h.embedder.Embed(at.Ctx, req); err != nil {

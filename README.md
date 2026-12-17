@@ -92,7 +92,9 @@ make smoke                    # scripts/smoke-test.sh
 - `make dev-key` issues a gateway API key for local clients
   (`Authorization: Bearer <key>`). The key is printed once; only its hash is stored.
   `PII_MODE=off|redact|block` sets the application's personal-data policy for cloud
-  models (default `redact`, see "Personal data" below).
+  models (default `redact`, see "Personal data" below). `LOCAL_ONLY=true` and
+  `ALLOWED_PROVIDERS=ollama,anthropic` set its data policy (default: cloud allowed, every
+  provider; see "Routing, fallback and data policies" below).
 - `make test-db` runs the gateway DB tests against the running stack. It rolls the
   `gateway` migrations down and up first, so it **deletes all `gateway.*` rows**,
   including issued dev keys.
@@ -107,8 +109,10 @@ make smoke                    # scripts/smoke-test.sh
   - `ollama` (default): `default-chat` is `qwen3.5:4b`; pull it once with
     `ollama pull qwen3.5:4b`;
   - `mock`: deterministic fake answers for tests and CI, with the extra aliases
-    `mock-broken-stream`, `mock-error` and `mock-cloud` (the echo model marked as a cloud
-    model, for the personal-data policy). The gateway logs a warning while it is active.
+    `mock-broken-stream`, `mock-error`, `mock-cloud` (the echo model marked as a cloud
+    model, for the personal-data policy), `mock-fallback` (always unavailable before the
+    first chunk, so its fallback `mock-cloud` answers) and the rule `mock-auto` (local
+    `default-chat`, cloud `mock-cloud`). The gateway logs a warning while it is active.
     To test retries, a last user message (embeddings: a first text) such as
     `mock:fault 429,500,ok` fails per attempt: attempt n uses step n, and the last step
     repeats. Steps: `ok` (the normal answer), `429` (with `Retry-After: 1`), `500`, `529`,
@@ -116,8 +120,8 @@ make smoke                    # scripts/smoke-test.sh
     or unknown step list is a `502 provider_error`, never retried.
 
   `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead. With
-  `GATEWAY_ANTHROPIC_API_KEY` set, either catalog also gets the `claude` alias (see
-  "Claude API" below).
+  `GATEWAY_ANTHROPIC_API_KEY` set, either catalog also gets the `claude` alias and the rule
+  `auto` (see "Claude API" and "Routing, fallback and data policies" below).
 - Indexing: `ai-worker` takes jobs from the queue in PostgreSQL, reads the source files from
   the `documents` volume (`ai-service` writes them there), and embeds the chunks through the
   gateway. `LLM_PROVIDER` also picks its embedding profile; with `ollama`, pull the model once
@@ -147,10 +151,11 @@ make smoke                    # scripts/smoke-test.sh
   rejected with `400 unsupported_parameter` until idempotent replay is built (ADR-009).
 
   Retries and circuit breaker (spec §4.3, §6.2): only the gateway retries, on all three
-  provider routes (public chat, internal chat, embeddings), always with the same model. A
-  retryable failure (`429`, `5xx`, `529`, a connection failure, a timeout) gets another
-  attempt; any other `4xx`, a cancelled call and anything after the first streamed chunk
-  do not.
+  provider routes (public chat, internal chat, embeddings); a retry always uses the same
+  model, and the next model of the alias takes over only when its retries end (see
+  "Routing, fallback and data policies" below). A retryable failure (`429`, `5xx`, `529`,
+  a connection failure, a timeout) gets another attempt; any other `4xx`, a cancelled call
+  and anything after the first streamed chunk do not.
   The wait before attempt n+1 is full jitter, random in `[0, min(max delay, base · 2^(n-1)))`,
   or the provider's `Retry-After` when that is longer. One attempt may take up to
   `GATEWAY_ATTEMPT_TIMEOUT`; for a stream, this bounds only the wait for the first chunk.
@@ -178,6 +183,63 @@ make smoke                    # scripts/smoke-test.sh
   - `GATEWAY_BREAKER_FAILURES`: consecutive failures that open a breaker (default `5`; `0`
     disables the breakers).
   - `GATEWAY_BREAKER_OPEN_DURATION`: time an open breaker refuses calls (default `30s`).
+- Routing, fallback and data policies (ADR-003, spec §6.1, §6.5): an alias names a route, not
+  one model. A catalog entry may name a `fallback`, another model entry that takes over when
+  it fails; a rule in `rules` picks its `local` or its `cloud` model by the request's length:
+
+  ```json
+  {
+    "models": [
+      {"alias": "default-chat", "provider": "ollama", "provider_model": "qwen3.5:4b",
+       "capabilities": ["temperature"], "fallback": "claude"},
+      {"alias": "claude", "provider": "anthropic", "provider_model": "claude-opus-5-5",
+       "capabilities": ["stop"], "locality": "cloud", "default_max_output_tokens": 16000}
+    ],
+    "rules": [{"alias": "auto", "local": "default-chat", "cloud": "claude"}]
+  }
+  ```
+
+  Only one level counts: a fallback's own `fallback` is ignored, so two entries may name each
+  other. A rule's `local` must be a local entry and its `cloud` a cloud one; aliases are
+  unique across models and rules. The embedded catalogs have no fallback to a cloud model:
+  that is opt-in through `GATEWAY_MODEL_CATALOG`. With `GATEWAY_ANTHROPIC_API_KEY` set, the
+  gateway adds the rule `auto` (local `default-chat`, cloud `claude`) when the catalog has a
+  local `default-chat` and no `auto`. So the routing modes of spec §6.5 are aliases:
+  `default-chat` (local), `claude` (cloud) and `auto` (rule). Changing providers is a config
+  change only: the catalog and the env vars below.
+  - Rule: a request whose message text (Unicode code points of every message's content and
+    name) is longer than `GATEWAY_ROUTING_THRESHOLD_CHARS` (default `12000`, range
+    `1..100000000`) goes to the cloud model first, any other to the local one first; the
+    other one is the fallback.
+  - Fallback happens only before the first chunk, and only within the time left. A fast
+    retryable failure (`429`, `5xx`, `529`, connection refused) is retried on the first model
+    as above; when its retries end with a retryable error, the next model takes over at once,
+    without a backoff wait. An attempt that hits `GATEWAY_ATTEMPT_TIMEOUT` goes to the next
+    model at once, without retries on the slow one. An open breaker sends the request to the
+    next model at once. There is no fallback after a final provider error (any other `4xx`),
+    a cancel, with less than `GATEWAY_MIN_ATTEMPT_TIME` left, after the first streamed chunk,
+    or for embeddings. Attempt numbers run on across models (1, 2, 3 on the first model, 4 on
+    the next one, same `request_id`); each model gets up to `GATEWAY_RETRY_MAX_ATTEMPTS`.
+  - When the data policy or the request's parameters exclude the first model (a
+    `temperature` that it does not support, for example), its fallback serves the request.
+    The reply's `model` is still the alias the client sent; usage rows and audit events name
+    the provider, model and locality that made each attempt, and the audit `model_alias` is
+    the alias asked for.
+  - Application data policy (`gateway.applications`): `data_policy` `local_only` never calls a
+    cloud model, not even as a fallback, so a failing local model returns its error;
+    `cloud_allowed` (the default) allows both. `allowed_providers` limits the providers by
+    name (`anthropic`, `ollama`, `openai`, `mock`; NULL, the default, allows every one). An
+    alias with no allowed model left is `404 model_not_found`, as an unknown alias. Set them
+    with `make dev-key LOCAL_ONLY=true ALLOWED_PROVIDERS=ollama`. The audit column
+    `local_only` records the policy in force.
+  - Internal calls (`condense`, `generate`) have no application: one policy applies to every
+    workspace. `GATEWAY_INTERNAL_LOCAL_ONLY` (`true`/`false`, default `false`) and
+    `GATEWAY_INTERNAL_ALLOWED_PROVIDERS` (a comma-separated list, default every provider). A
+    configured model that this policy leaves without a model, for a short or a long
+    request, stops the gateway at startup. Embeddings never fall back, so the allowed list
+    must also contain the embedder's `LLM_PROVIDER`, or the gateway does not start: Claude
+    for internal chat with Ollama embeddings needs
+    `GATEWAY_INTERNAL_ALLOWED_PROVIDERS=anthropic,ollama`.
 - Internal listener (`:8081`, private network only — never published in Compose or the
   Ingress; the public `:8080` answers `404` for `/internal/*`):
   - `/internal/health/live`, `/internal/health/ready`, and `/metrics` require no token.
@@ -203,14 +265,18 @@ make smoke                    # scripts/smoke-test.sh
     - `GATEWAY_EMBEDDING_MAX_BATCH_SIZE`: maximum texts per request (default `64`; above it
       returns `422 validation_failed`).
     - `GATEWAY_CONDENSE_MODEL`, `GATEWAY_GENERATE_MODEL`: the model of each chat operation, as a
-      catalog alias, not a provider model name (default `default-chat`). An alias that is not in
-      the catalog stops the gateway at startup, so with a custom `GATEWAY_MODEL_CATALOG` that has
-      no `default-chat`, set both.
-- Personal data (ADR-016): for catalog entries with `"locality": "cloud"`, the
-  application's `pii_mode` applies to message text. `redact` replaces email addresses,
-  phone numbers, card numbers and IBANs with placeholders such as `[EMAIL_1]` before the
-  provider call; `block` refuses the request with `400 pii_detected`; `off` sends the text
-  unchanged. Local models are never checked. Usage rows keep only the counts by type, in
+      catalog alias, not a provider model name (default `default-chat`). It may be a rule alias
+      such as `auto`, which picks the model per request. An alias that is not in the catalog
+      stops the gateway at startup, so with a custom `GATEWAY_MODEL_CATALOG` that has no
+      `default-chat`, set both.
+- Personal data (ADR-016): when any model a request may use (after the data policy and the
+  parameter checks) has `"locality": "cloud"`, the application's `pii_mode` applies to the
+  message text, also when the first model is local: the policy runs once, before the first
+  attempt, and every attempt, retry or fallback, local or cloud, sends the same text.
+  `redact` replaces email addresses, phone numbers, card numbers and IBANs with
+  placeholders such as `[EMAIL_1]`; `block` refuses the request with `400 pii_detected`;
+  `off` sends the text unchanged. A request that can only reach local models is never
+  checked. Usage rows keep only the counts by type, in
   `gateway.llm_usage_events.pii_redactions`. With `LLM_PROVIDER=mock`:
 
   ```sh
@@ -223,8 +289,9 @@ make smoke                    # scripts/smoke-test.sh
   The echoed answer contains `[EMAIL_1]` instead of the address.
 
   Internal chat calls (`condense`, `generate`) have no application, so they always use `redact`
-  for cloud models. Contact details in the source documents are replaced too: a cloud answer may
-  say `[PHONE_1]`, and a query condensed by a cloud model may hold a placeholder.
+  when a cloud model may serve them. Contact details in the source documents are replaced
+  too: a cloud answer may say `[PHONE_1]`, and a query condensed by a cloud model may hold a
+  placeholder.
 - `docker compose down` keeps the data. `docker compose down -v` is **destructive**: it
   deletes the database volume and the `documents` volume with the source files. Roles and
   their passwords are created only on the first start of an empty database volume.
@@ -235,8 +302,9 @@ make smoke                    # scripts/smoke-test.sh
 The gateway calls the Claude API through the official Go SDK
 (`services/gateway/internal/provider/anthropic`, provider name `anthropic`). It serves the
 public `/v1/chat/completions` (plain and streaming) and the internal chat route. The gateway
-retries a failed attempt (see "Retries and circuit breaker" above); there is no fallback yet,
-and the SDK's own retries are off.
+retries a failed attempt and falls back to the next model of the alias (see "Retries and
+circuit breaker" and "Routing, fallback and data policies" above); the SDK's own retries are
+off.
 
 | Variable                     | Default                     | Meaning                                                                 |
 |------------------------------|-----------------------------|-------------------------------------------------------------------------|
@@ -247,12 +315,15 @@ and the SDK's own retries are off.
 - With the key set, the embedded entry
   (`services/gateway/internal/catalog/anthropic.json`) adds the alias `claude`:
   Claude Opus 5.5, effort `medium`, `default_max_output_tokens` 16000, `locality: cloud`.
-  `default-chat` and `LLM_PROVIDER` do not change. To send the RAG answers to Claude, set
-  `GATEWAY_GENERATE_MODEL=claude`. Without the key, `claude` is an unknown model and the
-  gateway behaves as before.
+  `default-chat` and `LLM_PROVIDER` do not change. With it comes the rule `auto` (local
+  `default-chat`, cloud `claude`), unless the catalog has no local `default-chat` or already
+  has an `auto`. To send the RAG answers to Claude, set `GATEWAY_GENERATE_MODEL=claude`; to
+  send only long ones, `GATEWAY_GENERATE_MODEL=auto`. Without the key, `claude` and `auto`
+  are unknown models and the gateway behaves as before.
 - A custom catalog (`GATEWAY_MODEL_CATALOG`) may hold its own `anthropic` entries; then
-  `claude` is not added, and `GATEWAY_ANTHROPIC_MODEL` does not apply. Rules for `anthropic`
-  entries, checked at startup:
+  `claude` and `auto` are not added (the catalog defines its own rules), and
+  `GATEWAY_ANTHROPIC_MODEL` does not apply. Rules for `anthropic` entries, checked at
+  startup:
   - `default_max_output_tokens` is required (at least 1). The Claude API requires
     `max_tokens`; this is sent when the client sets none. Other entries may set it (at least
     1); their adapters ignore it for now.

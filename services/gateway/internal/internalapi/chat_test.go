@@ -24,12 +24,14 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/internalapi"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider/mock"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/routing"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
@@ -110,9 +112,7 @@ func newChatEnv(entry catalog.Entry, stub *stubChat) *chatEnv {
 	e := &chatEnv{stub: stub, rec: &fakeRecorder{}, obs: &fakeObserver{}, logs: &bytes.Buffer{}}
 	logger := slog.New(slog.NewJSONHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	route := provider.Route{Entry: entry, Adapter: stub}
-	e.h = chatChain(internalapi.NewChat(internalapi.ChatConfig{
-		Condense: route, Generate: route, MaxDeadline: 10 * time.Second,
-	}, e.rec, e.obs, logger))
+	e.h = chatChain(internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second), e.rec, e.obs, logger))
 	return e
 }
 
@@ -279,9 +279,8 @@ func TestInternalChatHappyPaths(t *testing.T) {
 			rec, obs := &fakeRecorder{}, &fakeObserver{}
 			entry := catalog.Entry{Alias: "default-chat", Provider: catalog.ProviderMock, ProviderModel: mock.ModelEcho}
 			route := provider.Route{Entry: entry, Adapter: mock.New(0)}
-			h := chatChain(internalapi.NewChat(internalapi.ChatConfig{
-				Condense: route, Generate: route, MaxDeadline: 10 * time.Second,
-			}, rec, obs, slog.New(slog.DiscardHandler)))
+			h := chatChain(internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second),
+				rec, obs, slog.New(slog.DiscardHandler)))
 
 			body := `{"operation":"` + tc.operation + `","max_output_tokens":64,"messages":[` +
 				`{"role":"system","content":"be brief"},{"role":"user","content":"two plus two"}]`
@@ -382,11 +381,11 @@ func TestInternalChatRoutesByOperation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			stubs := map[string]*stubChat{"condense": {}, "generate": {}}
 			e := &chatEnv{stub: stubs[tc.operation], rec: &fakeRecorder{}, obs: &fakeObserver{}}
-			e.h = chatChain(internalapi.NewChat(internalapi.ChatConfig{
-				Condense:    provider.Route{Entry: condense, Adapter: stubs["condense"]},
-				Generate:    provider.Route{Entry: generate, Adapter: stubs["generate"]},
-				MaxDeadline: 10 * time.Second,
-			}, e.rec, e.obs, slog.New(slog.DiscardHandler)))
+			e.h = chatChain(internalapi.NewChat(fixedChatConfig(
+				provider.Route{Entry: condense, Adapter: stubs["condense"]},
+				provider.Route{Entry: generate, Adapter: stubs["generate"]},
+				10*time.Second,
+			), e.rec, e.obs, slog.New(slog.DiscardHandler)))
 
 			rr := serve(e.h, newChatRequest(t.Context(), internalChatBody(tc.operation, tc.extra)))
 			if rr.Code != http.StatusOK {
@@ -647,9 +646,8 @@ func TestInternalChatDeadlineExpiredBeforeCall(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e := &chatEnv{stub: &stubChat{}, rec: &fakeRecorder{}, obs: &fakeObserver{}}
 				route := provider.Route{Entry: entry, Adapter: e.stub}
-				h := delayed(internalapi.NewChat(internalapi.ChatConfig{
-					Condense: route, Generate: route, MaxDeadline: 10 * time.Second,
-				}, e.rec, e.obs, slog.New(slog.DiscardHandler)), 100*time.Millisecond)
+				h := delayed(internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second),
+					e.rec, e.obs, slog.New(slog.DiscardHandler)), 100*time.Millisecond)
 
 				req := newChatRequest(t.Context(), internalChatBody("generate", ""))
 				req.Header.Set(internalapi.DeadlineHeader, "50")
@@ -669,9 +667,8 @@ func TestInternalChatLatency(t *testing.T) {
 		}}
 		rec := &fakeRecorder{}
 		route := provider.Route{Entry: localEntry(), Adapter: stub}
-		h := delayed(internalapi.NewChat(internalapi.ChatConfig{
-			Condense: route, Generate: route, MaxDeadline: 10 * time.Second,
-		}, rec, &fakeObserver{}, slog.New(slog.DiscardHandler)), 100*time.Millisecond)
+		h := delayed(internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second),
+			rec, &fakeObserver{}, slog.New(slog.DiscardHandler)), 100*time.Millisecond)
 
 		rr := serve(h, newChatRequest(t.Context(), internalChatBody("generate", "")))
 		var resp struct {
@@ -1264,7 +1261,8 @@ func TestInternalChatHashMatchesPublicRoute(t *testing.T) {
 		t.Run(alias, func(t *testing.T) {
 			publicRec := &publicRecorder{}
 			public := requestid.Middleware(auth.Middleware(oneKey{}, logger)(
-				chatapi.New(reg, publicRec, metrics.New(), 10*time.Second, logger)))
+				chatapi.New(routing.New(cat, reg, config.DefaultRoutingThresholdChars),
+					publicRec, metrics.New(), 10*time.Second, logger)))
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions",
 				strings.NewReader(`{"model":"`+alias+`","messages":`+messagesJSON(t, msgs)+`}`))
 			req.Header.Set("Authorization", "Bearer lgw_test")
@@ -1277,9 +1275,8 @@ func TestInternalChatHashMatchesPublicRoute(t *testing.T) {
 				t.Fatal(err)
 			}
 			internalRec := &fakeRecorder{}
-			h := chatChain(internalapi.NewChat(internalapi.ChatConfig{
-				Condense: route, Generate: route, MaxDeadline: 10 * time.Second,
-			}, internalRec, &fakeObserver{}, logger))
+			h := chatChain(internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second),
+				internalRec, &fakeObserver{}, logger))
 			body := `{"operation":"generate","max_output_tokens":64,"messages":` + messagesJSON(t, msgs) + `}`
 			if rr := serve(h, newChatRequest(t.Context(), body)); rr.Code != http.StatusOK {
 				t.Fatalf("internal status = %d, want 200; body %s", rr.Code, rr.Body)
@@ -1322,9 +1319,8 @@ func TestInternalChatReplyFlushedBeforeRecord(t *testing.T) {
 				Entry:   catalog.Entry{Alias: "m", Provider: catalog.ProviderMock, ProviderModel: model},
 				Adapter: mock.New(0),
 			}
-			h := chatChain(internalapi.NewChat(internalapi.ChatConfig{
-				Condense: route, Generate: route, MaxDeadline: 10 * time.Second,
-			}, rec, &fakeObserver{}, slog.New(slog.DiscardHandler)))
+			h := chatChain(internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second),
+				rec, &fakeObserver{}, slog.New(slog.DiscardHandler)))
 			h.ServeHTTP(rr, newChatRequest(t.Context(), internalChatBody("generate", "")))
 
 			if rec.calls != 1 {

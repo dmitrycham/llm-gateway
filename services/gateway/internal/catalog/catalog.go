@@ -1,6 +1,8 @@
 // Package catalog loads the gateway's model catalog: the public model aliases, the
 // adapter and provider model behind each one, and the optional request fields each
-// model honours (ADR-013).
+// model honours (ADR-013), each model's fallback and the rule aliases that route by the
+// request's length (ADR-003, spec §6.1, §6.5). It also holds the data policy type that
+// limits the models a request may use.
 package catalog
 
 import (
@@ -11,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 )
 
 // Provider names. Each one has an adapter in internal/provider.
@@ -86,6 +89,20 @@ type Entry struct {
 	// other adapters ignore it for now. Nil means unset; a pointer, so that an explicit 0
 	// is an error rather than "unset".
 	DefaultMaxOutputTokens *int `json:"default_max_output_tokens,omitempty"`
+	// Fallback is the alias of the model that serves a request when this one fails before
+	// its first chunk, or when the data policy or the request's parameters exclude this one
+	// (ADR-003, spec §6.1). It names another model entry, never a rule. Only one level is
+	// used: the fallback's own fallback is ignored, so two entries may name each other.
+	Fallback string `json:"fallback,omitempty"`
+}
+
+// Rule is an alias that routes by the request's length (spec §6.5, rule mode): longer
+// than the threshold goes to Cloud first, anything else to Local first; the other one is
+// the fallback.
+type Rule struct {
+	Alias string `json:"alias"`
+	Local string `json:"local"`
+	Cloud string `json:"cloud"`
 }
 
 // MaxOutputTokensDefault returns DefaultMaxOutputTokens, or 0 when it is unset.
@@ -115,9 +132,10 @@ func (e Entry) Supports(field string) bool {
 	return slices.Contains(e.Capabilities, field)
 }
 
-// Catalog is a validated list of entries with unique aliases.
+// Catalog is a validated list of model entries and rules, with aliases unique across both.
 type Catalog struct {
 	Models []Entry `json:"models"`
+	Rules  []Rule  `json:"rules,omitempty"`
 }
 
 // Load returns the catalog in the file at path, or the embedded catalog of the
@@ -199,7 +217,74 @@ func (c Catalog) validate() error {
 			errs = append(errs, fmt.Errorf("models[%d] %q: unknown reasoning_effort %q", i, m.Alias, m.ReasoningEffort))
 		}
 	}
+	errs = append(errs, c.validateFallbacks()...)
+	errs = append(errs, c.validateRules(seen)...)
 	return errors.Join(errs...)
+}
+
+// validateFallbacks checks that every fallback names another model entry.
+func (c Catalog) validateFallbacks() []error {
+	var errs []error
+	for i, m := range c.Models {
+		if m.Fallback == "" {
+			continue
+		}
+		_, isModel := c.Lookup(m.Fallback)
+		switch {
+		case m.Fallback == m.Alias:
+			errs = append(errs, fmt.Errorf("models[%d] %q: fallback names the model itself", i, m.Alias))
+		case !isModel && c.isRule(m.Fallback):
+			errs = append(errs, fmt.Errorf("models[%d] %q: fallback %q is a rule, not a model", i, m.Alias, m.Fallback))
+		case !isModel:
+			errs = append(errs, fmt.Errorf("models[%d] %q: fallback %q is not a model of the catalog",
+				i, m.Alias, m.Fallback))
+		}
+	}
+	return errs
+}
+
+// validateRules checks the rules. seen holds the model aliases; the rule aliases are added
+// to it, so an alias is unique across models and rules.
+func (c Catalog) validateRules(seen map[string]bool) []error {
+	var errs []error
+	for i, r := range c.Rules {
+		switch {
+		case r.Alias == "":
+			errs = append(errs, fmt.Errorf("rules[%d]: empty alias", i))
+		case seen[r.Alias]:
+			errs = append(errs, fmt.Errorf("rules[%d]: duplicate alias %q", i, r.Alias))
+		}
+		seen[r.Alias] = true
+		if err := c.ruleTarget(i, r.Alias, "local", r.Local, false); err != nil {
+			errs = append(errs, err)
+		}
+		if err := c.ruleTarget(i, r.Alias, "cloud", r.Cloud, true); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// ruleTarget checks the local or the cloud model of rule i: a model entry with the
+// matching locality.
+func (c Catalog) ruleTarget(i int, alias, field, target string, cloud bool) error {
+	if target == "" {
+		return fmt.Errorf("rules[%d] %q: empty %s", i, alias, field)
+	}
+	e, ok := c.Lookup(target)
+	if !ok {
+		return fmt.Errorf("rules[%d] %q: %s %q is not a model of the catalog", i, alias, field, target)
+	}
+	if e.Cloud() != cloud {
+		return fmt.Errorf("rules[%d] %q: %s %q is a %s model", i, alias, field, target, e.LocalityName())
+	}
+	return nil
+}
+
+// isRule reports whether alias names a rule.
+func (c Catalog) isRule(alias string) bool {
+	_, ok := c.LookupRule(alias)
+	return ok
 }
 
 // validateAnthropic applies the rules of the Claude API to an anthropic entry (ADR-013).
@@ -252,14 +337,24 @@ func (c Catalog) HasProvider(provider string) bool {
 // With returns a copy of the catalog with entries added at the end, validated again, so
 // an alias that is already in the catalog is an error.
 func (c Catalog) With(entries ...Entry) (Catalog, error) {
-	out := Catalog{Models: slices.Concat(c.Models, entries)}
+	out := Catalog{Models: slices.Concat(c.Models, entries), Rules: slices.Clone(c.Rules)}
 	if err := out.validate(); err != nil {
 		return Catalog{}, fmt.Errorf("catalog: %w", err)
 	}
 	return out, nil
 }
 
-// Lookup returns the entry for a public alias.
+// WithRules returns a copy of the catalog with rules added at the end, validated again, so
+// an alias that is already in the catalog is an error.
+func (c Catalog) WithRules(rules ...Rule) (Catalog, error) {
+	out := Catalog{Models: slices.Clone(c.Models), Rules: slices.Concat(c.Rules, rules)}
+	if err := out.validate(); err != nil {
+		return Catalog{}, fmt.Errorf("catalog: %w", err)
+	}
+	return out, nil
+}
+
+// Lookup returns the model entry for a public alias; a rule alias is not one.
 func (c Catalog) Lookup(alias string) (Entry, bool) {
 	i := slices.IndexFunc(c.Models, func(e Entry) bool { return e.Alias == alias })
 	if i < 0 {
@@ -268,11 +363,78 @@ func (c Catalog) Lookup(alias string) (Entry, bool) {
 	return c.Models[i], true
 }
 
-// Aliases returns the public aliases in catalog order.
+// LookupRule returns the rule for a public alias.
+func (c Catalog) LookupRule(alias string) (Rule, bool) {
+	i := slices.IndexFunc(c.Rules, func(r Rule) bool { return r.Alias == alias })
+	if i < 0 {
+		return Rule{}, false
+	}
+	return c.Rules[i], true
+}
+
+// Aliases returns the public aliases in catalog order: the models, then the rules.
 func (c Catalog) Aliases() []string {
-	out := make([]string, len(c.Models))
-	for i, m := range c.Models {
-		out[i] = m.Alias
+	out := make([]string, 0, len(c.Models)+len(c.Rules))
+	for _, m := range c.Models {
+		out = append(out, m.Alias)
+	}
+	for _, r := range c.Rules {
+		out = append(out, r.Alias)
 	}
 	return out
+}
+
+// Policy is a data policy: an application's (gateway.applications) or the one of internal
+// calls (GATEWAY_INTERNAL_*). Spec §6.1, §6.5.
+type Policy struct {
+	// LocalOnly allows local models only.
+	LocalOnly bool
+	// AllowedProviders limits the providers by name; nil allows every provider.
+	AllowedProviders []string
+}
+
+// Allows reports whether a request under p may use the model e.
+func (p Policy) Allows(e Entry) bool {
+	if p.LocalOnly && e.Cloud() {
+		return false
+	}
+	return p.AllowedProviders == nil || slices.Contains(p.AllowedProviders, e.Provider)
+}
+
+// ProvidersName returns AllowedProviders as a comma-separated list for logs, or "all" when
+// every provider is allowed.
+func (p Policy) ProvidersName() string {
+	if p.AllowedProviders == nil {
+		return "all"
+	}
+	return strings.Join(p.AllowedProviders, ",")
+}
+
+// PolicyProviders are the names allowed_providers may hold: the spec's three providers
+// and the mock (development and tests). openai has no adapter yet. The CHECK of
+// gateway.applications.allowed_providers (migration 000007) holds the same list.
+var PolicyProviders = []string{ProviderAnthropic, ProviderOllama, "openai", ProviderMock}
+
+// ParseProviders parses a comma-separated list such as "ollama, anthropic": names are
+// trimmed and lower-cased, must be in PolicyProviders, and must not repeat. An empty or
+// blank string returns nil (every provider). A list with an empty item ("ollama,") is an error.
+func ParseProviders(s string) ([]string, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
+	items := strings.Split(s, ",")
+	out := make([]string, 0, len(items))
+	for i, item := range items {
+		name := strings.ToLower(strings.TrimSpace(item))
+		switch {
+		case name == "":
+			return nil, fmt.Errorf("empty provider name at position %d", i+1)
+		case !slices.Contains(PolicyProviders, name):
+			return nil, fmt.Errorf("unknown provider %q (want one of %v)", name, PolicyProviders)
+		case slices.Contains(out, name):
+			return nil, fmt.Errorf("provider %q is listed twice", name)
+		}
+		out = append(out, name)
+	}
+	return out, nil
 }

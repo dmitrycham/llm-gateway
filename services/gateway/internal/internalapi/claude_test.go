@@ -92,9 +92,7 @@ func newClaudeChatEnv(t *testing.T) (*chatEnv, *anthropictest.Server) {
 	}
 	e := &chatEnv{rec: &fakeRecorder{}, obs: &fakeObserver{}, logs: &bytes.Buffer{}}
 	logger := slog.New(slog.NewJSONHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	e.h = chatChain(internalapi.NewChat(internalapi.ChatConfig{
-		Condense: route, Generate: route, MaxDeadline: 10 * time.Second,
-	}, e.rec, e.obs, logger))
+	e.h = chatChain(internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second), e.rec, e.obs, logger))
 	return e, srv
 }
 

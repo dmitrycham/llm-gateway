@@ -14,7 +14,14 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
+)
+
+// Values of gateway.applications.data_policy (migration 000007).
+const (
+	DataPolicyCloudAllowed = "cloud_allowed"
+	DataPolicyLocalOnly    = "local_only"
 )
 
 // ErrKeyNotFound means no active key has the hash: it is unknown or revoked, or its
@@ -28,6 +35,8 @@ type Principal struct {
 	WorkspaceID   uuid.UUID
 	// PIIMode is the application's policy for personal data sent to cloud models.
 	PIIMode pii.Mode
+	// Policy is the application's data policy: data_policy and allowed_providers.
+	Policy catalog.Policy
 }
 
 // Outcome values of gateway.llm_usage_events.
@@ -100,7 +109,10 @@ type AuditEvent struct {
 	Attempt int16
 	// PIIMode is the application's policy, also where it did not apply.
 	PIIMode pii.Mode
-	Outcome string
+	// LocalOnly is the data policy in force: true for local_only (migration 000007). It is
+	// always written; only rows from before the migration hold NULL.
+	LocalOnly bool
+	Outcome   string
 	// ErrorCode is empty for a success and required otherwise (a table CHECK).
 	ErrorCode string
 	// PromptSHA256 is the hash of the messages as sent; nil (NULL) for a blocked request.
@@ -146,18 +158,20 @@ func (s *Store) Close() {
 // LookupKey returns the principal of the active key whose hash is keyHash.
 func (s *Store) LookupKey(ctx context.Context, keyHash []byte) (Principal, error) {
 	var (
-		p    Principal
-		mode string
+		p          Principal
+		mode       string
+		dataPolicy string
+		providers  []string
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT k.id, a.id, a.workspace_id, a.pii_mode
+		SELECT k.id, a.id, a.workspace_id, a.pii_mode, a.data_policy, a.allowed_providers
 		FROM gateway.api_keys k
 		JOIN gateway.applications a ON a.id = k.application_id
 		WHERE k.key_hash = $1
 		  AND k.revoked_at IS NULL
 		  AND a.disabled_at IS NULL`,
 		keyHash,
-	).Scan(&p.KeyID, &p.ApplicationID, &p.WorkspaceID, &mode)
+	).Scan(&p.KeyID, &p.ApplicationID, &p.WorkspaceID, &mode, &dataPolicy, &providers)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrKeyNotFound
 	}
@@ -168,17 +182,39 @@ func (s *Store) LookupKey(ctx context.Context, keyHash []byte) (Principal, error
 	if p.PIIMode, err = pii.ParseMode(mode); err != nil {
 		return Principal{}, fmt.Errorf("store: lookup key: %w", err)
 	}
+	// Fails closed in the same way: an unknown data policy never counts as cloud_allowed.
+	switch dataPolicy {
+	case DataPolicyLocalOnly:
+		p.Policy.LocalOnly = true
+	case DataPolicyCloudAllowed:
+	default:
+		return Principal{}, fmt.Errorf("store: lookup key: unknown data_policy %q", dataPolicy)
+	}
+	// NULL scans as nil: every provider. The CHECK rejects an empty array.
+	p.Policy.AllowedProviders = providers
 	return p, nil
 }
 
-// CreateApplication inserts an application with its personal-data policy and returns
-// its ID.
+// CreateApplication inserts an application with its personal-data policy and its data
+// policy, and returns its ID. The provider names must already be valid
+// (catalog.ParseProviders); the column CHECK is the last line. A nil AllowedProviders is
+// stored as NULL: every provider.
 func (s *Store) CreateApplication(ctx context.Context, workspaceID uuid.UUID, name string, piiMode pii.Mode,
+	policy catalog.Policy,
 ) (uuid.UUID, error) {
 	id := newID()
-	if _, err := s.pool.Exec(ctx,
-		`INSERT INTO gateway.applications (id, workspace_id, name, pii_mode) VALUES ($1, $2, $3, $4)`,
-		id, workspaceID, name, string(piiMode),
+	dataPolicy := DataPolicyCloudAllowed
+	if policy.LocalOnly {
+		dataPolicy = DataPolicyLocalOnly
+	}
+	var providers any
+	if policy.AllowedProviders != nil {
+		providers = policy.AllowedProviders
+	}
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO gateway.applications (id, workspace_id, name, pii_mode, data_policy, allowed_providers)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		id, workspaceID, name, string(piiMode), dataPolicy, providers,
 	); err != nil {
 		return uuid.Nil, fmt.Errorf("store: create application: %w", err)
 	}
@@ -236,11 +272,12 @@ func insertAuditEvent(ctx context.Context, db execer, a AuditEvent, usageEventID
 	if _, err := db.Exec(ctx, `
 		INSERT INTO gateway.audit_events
 			(id, workspace_id, application_id, request_id, operation, model_alias, locality,
-			 provider, model, attempt, pii_mode, outcome, error_code, prompt_sha256, usage_event_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+			 provider, model, attempt, pii_mode, outcome, error_code, prompt_sha256, usage_event_id,
+			 local_only)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
 		newID(), a.WorkspaceID, a.ApplicationID, a.RequestID, a.Operation, a.ModelAlias, a.Locality,
 		a.Provider, a.Model, attempt, string(a.PIIMode), a.Outcome, nullable(a.ErrorCode), a.PromptSHA256,
-		usageEventID,
+		usageEventID, a.LocalOnly,
 	); err != nil {
 		return fmt.Errorf("store: insert audit event: %w", err)
 	}

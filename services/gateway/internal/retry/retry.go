@@ -1,6 +1,7 @@
 // Package retry runs the provider attempts of one request: a per-attempt timeout, bounded
-// retries with full-jitter backoff, and a circuit breaker per provider and model (spec §4.3,
-// §6.2, ADR-003). Only the gateway retries; its callers never do.
+// retries with full-jitter backoff, a circuit breaker per provider and model, and the
+// fallback to the next candidate model before the first chunk (spec §4.3, §6.1, §6.2,
+// ADR-003). Only the gateway retries; its callers never do.
 //
 // An attempt is retried only when its error is a *provider.Error with Retryable set, the
 // request still has time and the attempt limit is not reached. The handler records every
@@ -48,6 +49,8 @@ type Key struct{ Provider, Model string }
 type Attempt struct {
 	// N is the 1-based attempt number.
 	N int
+	// Candidate is the index into RunRoute's keys of the model this attempt calls; 0 in Run.
+	Candidate int
 	// Ctx carries N (provider.WithAttempt), the attempt timeout and the request deadline.
 	Ctx context.Context //nolint:containedctx // handed to one attempt only
 
@@ -73,11 +76,35 @@ type Result struct {
 	// first attempt, the breaker refused the call, ctx ended before the next attempt, or too
 	// little time was left for it. Any earlier attempt was already recorded through Report.
 	Attempt int
+	// Candidate is the index into RunRoute's keys of the candidate of Attempt; when Attempt
+	// is 0, the candidate whose error is returned. Always 0 in Run.
+	Candidate int
 	// Start is when that attempt started.
 	Start time.Time
 	// Latency is its duration, until fn returned.
 	Latency time.Duration
 }
+
+// FailedAttempt is a failed attempt after which RunRoute plans another one.
+type FailedAttempt struct {
+	// Candidate is the index into RunRoute's keys of the model the attempt called.
+	Candidate int
+	// N is the request-wide 1-based attempt number.
+	N       int
+	Latency time.Duration
+	Err     error
+	// Next is the candidate of the planned attempt: Candidate for a retry, a later index for
+	// a fallback.
+	Next int
+}
+
+// RouteReport is RunRoute's Report: called for every failed attempt that is not the one
+// Result names, before the next attempt. The handler records the attempt there. The
+// planned attempt may never start (as for Report), and Report is then its only record.
+type RouteReport func(FailedAttempt)
+
+// errNoCandidates is RunRoute's error for an empty list of keys: a programming error.
+var errNoCandidates = errors.New("retry: no candidates")
 
 // Report is called for every failed attempt after which Run plans a retry, before the
 // backoff wait ends. The handler records the attempt there.
@@ -139,88 +166,145 @@ func Single() *Runner { return single }
 // NotSent set, even when the last attempt or the breaker refusal had it, so the handlers
 // do not mark the reply safe to repeat.
 func (r *Runner) Run(ctx context.Context, key Key, fn func(Attempt) error, report Report) (Result, error) {
+	// With one candidate, RunRoute never falls back, and its rules are those above.
+	var rr RouteReport
+	if report != nil {
+		rr = func(f FailedAttempt) { report(f.N, f.Latency, f.Err) }
+	}
+	return r.RunRoute(ctx, []Key{key}, fn, rr)
+}
+
+// RunRoute runs the candidates (keys) of one request in order: the primary first, then each
+// fallback (ADR-003, spec §6.1, §6.2). It returns the error of the last attempt, or of the
+// last breaker refusal, when none succeeds. A nil runner behaves as Single. report may be
+// nil. fn calls the model of Attempt.Candidate; what Run says about fn, Attempt.Ctx, Settle,
+// attempt timeouts and an ended ctx holds here too.
+//
+//  1. Attempt numbers run on across candidates (1, 2, 3, then 4 on the next candidate), and
+//     provider.WithAttempt gets that request-wide number. MaxAttempts, the backoff exponent
+//     and the backoff count per candidate: each candidate gets up to MaxAttempts attempts.
+//  2. The request's first provider attempt always starts, however short the deadline, also
+//     when the primary's breaker refused and the secondary makes it. Every later attempt, a
+//     candidate's first included, needs ctx alive and at least MinAttemptTime left.
+//  3. Within a candidate, retries work exactly as in Run (breaker per key, Health, attempt
+//     timer, backoff with Retry-After, report before the wait), with one change: when an
+//     attempt ended by its own attempt timeout and a next candidate exists, the candidate
+//     gets no more attempts.
+//  4. Candidate i hands over to candidate i+1, with no backoff wait, when it ends without
+//     success and either its breaker refused the call (nothing was attempted, nothing is
+//     reported), or its last attempt failed with a retryable *provider.Error and no further
+//     attempt of candidate i will run (attempts used up, the retry wait does not fit the
+//     time left, or rule 3); and in both cases ctx has not ended and rule 2 allows the next
+//     attempt. In every other case (a non-retryable error, a cancel, ctx ended, too little
+//     time, no next candidate) RunRoute returns as Run would.
+//  5. Before the first attempt of the next candidate, the last failed attempt of the
+//     previous one is reported, with FailedAttempt.Next set to the next index. A breaker
+//     refusal of the next candidate, or of any later one, moves on again when a further
+//     candidate exists; when the last candidate refuses, RunRoute returns Result.Attempt
+//     == 0 with Result.Candidate the last index and the refusal error.
+//  6. Once any attempt of any candidate may have reached a provider, the returned error
+//     never has NotSent set (sentAware).
+//  7. A success (fn returned nil; for a stream, after Attempt.Settle) ends RunRoute at once:
+//     there is never a fallback after the first chunk.
+//  8. An empty keys is a programming error: RunRoute returns an error and never calls fn.
+func (r *Runner) RunRoute(ctx context.Context, keys []Key, fn func(Attempt) error, report RouteReport,
+) (Result, error) {
 	if r == nil {
 		r = single
 	}
-	// lastErr is the error of the attempt before this one; nil on the first.
-	var lastErr error
-	// sent reports that an earlier attempt of this request may have reached the provider.
-	var sent bool
-	for n := 1; ; n++ {
+	if len(keys) == 0 {
+		return Result{}, errNoCandidates
+	}
+	s := &routeRun{r: r, ctx: ctx, keys: keys, fn: fn, report: report}
+	for c := 0; ; c++ {
+		res, next, err := s.candidate(c)
+		if !next {
+			return res, err
+		}
+	}
+}
+
+// routeRun is the state of one RunRoute call.
+type routeRun struct {
+	r      *Runner
+	ctx    context.Context //nolint:containedctx // lives for one RunRoute call
+	keys   []Key
+	fn     func(Attempt) error
+	report RouteReport
+
+	// n is the number of attempts made so far, across candidates.
+	n int
+	// sent reports that an earlier attempt of this request may have reached a provider.
+	sent bool
+	// last is the last failed attempt that was reported; its Err is returned when the
+	// planned attempt cannot start.
+	last FailedAttempt
+}
+
+// candidate runs the attempts of candidate c. It returns next == true when the request
+// moves on to candidate c+1; otherwise RunRoute returns res and err.
+func (s *routeRun) candidate(c int) (res Result, next bool, err error) {
+	ctx, key := s.ctx, s.keys[c]
+	hasNext := c+1 < len(s.keys)
+	for k := 1; ; k++ {
 		// A request that has already ended makes no call and does not touch the breaker, so
-		// it neither counts as a refusal nor takes a half-open probe slot. On n >= 2 the
-		// previous attempt was already reported, so nothing is left to record.
+		// it neither counts as a refusal nor takes a half-open probe slot. After the first
+		// attempt the previous one was already reported, so nothing is left to record.
 		if ctx.Err() != nil {
-			return Result{}, provider.FromContext(ctx, key.Provider)
+			return Result{Candidate: c}, false, provider.FromContext(ctx, key.Provider)
 		}
 		// A nil *Breakers admits every call with a nil ticket, whose Done does nothing. A
 		// request that ends while Allow waits for the breaker gets its own error, not a
 		// counted refusal.
-		ticket, perr := r.breakers.allow(ctx, key)
+		ticket, perr := s.r.breakers.allow(ctx, key)
 		if perr != nil {
-			return Result{}, sentAware(perr, sent)
+			if hasNext && errors.Is(perr, ErrCircuitOpen) && s.mayStartAttempt() {
+				// Nothing was attempted, so nothing is reported.
+				return Result{}, true, nil
+			}
+			return Result{Candidate: c}, false, sentAware(perr, s.sent)
 		}
 		// Rechecked after Allow, which may take time: a request that ended or ran short of
 		// time meanwhile makes no call, and frees a half-open probe slot for the next live
 		// request (Neutral).
 		if ctx.Err() != nil {
 			ticket.Done(Neutral)
-			return Result{}, provider.FromContext(ctx, key.Provider)
+			return Result{Candidate: c}, false, provider.FromContext(ctx, key.Provider)
 		}
-		if n > 1 && !r.timeLeft(ctx) {
+		if s.n > 0 && !s.r.timeLeft(ctx) {
 			// The attempt before this one is the last; it was reported, and the handler gets
 			// its error with nothing more to record.
 			ticket.Done(Neutral)
-			return Result{}, sentAware(lastErr, sent)
+			return Result{Candidate: s.last.Candidate}, false, sentAware(s.last.Err, s.sent)
 		}
 
-		start := time.Now()
-		at := r.newAttempt(ctx, n, start)
-		err := at.call(fn, Attempt{N: n, Ctx: at.ctx, at: at}, ticket)
-		end := time.Now()
-		// The request state when the attempt completed: a cancel that comes after the
-		// provider's answer must not change what the attempt says about the provider.
-		reqCtx := ctx
-		if ctx.Err() == nil {
-			reqCtx = context.WithoutCancel(ctx)
-		}
-		latency := end.Sub(start)
-		// finish always runs: it stops the timer of a successful attempt too.
-		timedOut := at.finish(err)
-		if timedOut {
-			// The attempt's own timeout ended it before the request did; the adapter saw a
-			// cancelled context and called it cancelled. A success stays a success: a stream
-			// fn settled before the timer fired (Attempt.Settle), and any other result is
-			// complete. The request may have ended since; then the timeout still counts for
-			// the breaker, and retryWait refuses the retry.
-			err = attemptTimeoutError(key.Provider, r.policy.AttemptTimeout, err)
-		}
-		if err != nil {
-			at.cancel(err)
-			sent = sent || mayHaveSent(err)
-		}
-		health := Health(err, reqCtx)
-		if timedOut {
-			// Health would call it Neutral when the request ended after the timer fired; the
-			// timer came first, so the provider was too slow.
-			health = Failure
-		}
-		ticket.Done(health)
-
-		res := Result{Attempt: n, Start: start, Latency: latency}
+		s.n++
+		res, timedOut, err := s.attempt(c, ticket)
 		if err == nil {
-			return res, nil
+			return res, false, nil
 		}
-		wait, ok := r.retryWait(ctx, n, err)
+		failed := FailedAttempt{Candidate: c, N: res.Attempt, Latency: res.Latency, Err: err, Next: c}
+		wait, ok := s.r.retryWait(ctx, k, err)
+		if timedOut && hasNext {
+			// Rule 3: no more time on a model that is too slow; the next one starts at once.
+			ok = false
+		}
 		if !ok {
-			return res, sentAware(err, sent)
+			if !hasNext || !retryable(err) || !s.mayStartAttempt() {
+				return res, false, sentAware(err, s.sent)
+			}
+			failed.Next = c + 1
+			s.reportFailed(failed)
+			// report may have taken time: a fallback that cannot start does not touch the
+			// next breaker. An ended ctx is checked at the top of the next candidate.
+			if ctx.Err() == nil && !s.r.timeLeft(ctx) {
+				return Result{Candidate: c}, false, sentAware(err, s.sent)
+			}
+			return Result{}, true, nil
 		}
-		lastErr = err
 		// The timer runs while report records the attempt: that time counts toward the wait.
 		timer := time.NewTimer(wait)
-		if report != nil {
-			report(n, latency, err)
-		}
+		s.reportFailed(failed)
 		select {
 		case <-ctx.Done():
 		case <-timer.C:
@@ -230,15 +314,75 @@ func (r *Runner) Run(ctx context.Context, key Key, fn func(Attempt) error, repor
 		// a cancelled request must never start another attempt.
 		if ctx.Err() != nil {
 			timer.Stop()
-			return Result{}, provider.FromContext(ctx, key.Provider)
+			return Result{Candidate: c}, false, provider.FromContext(ctx, key.Provider)
 		}
 		// retryWait counted only the backoff; report may have taken longer. Checked before
 		// Allow too, so a retry that cannot start does not touch the breaker; the next
 		// iteration checks once more after Allow, right before the attempt.
-		if !r.timeLeft(ctx) {
-			return Result{}, sentAware(err, sent)
+		if !s.r.timeLeft(ctx) {
+			return Result{Candidate: c}, false, sentAware(err, s.sent)
 		}
 	}
+}
+
+// attempt makes attempt s.n on candidate c with the admitted ticket, and reports whether
+// its own attempt timeout ended it.
+func (s *routeRun) attempt(c int, ticket *Ticket) (res Result, timedOut bool, err error) {
+	ctx, key, n := s.ctx, s.keys[c], s.n
+	start := time.Now()
+	at := s.r.newAttempt(ctx, n, start)
+	err = at.call(s.fn, Attempt{N: n, Candidate: c, Ctx: at.ctx, at: at}, ticket)
+	end := time.Now()
+	// The request state when the attempt completed: a cancel that comes after the
+	// provider's answer must not change what the attempt says about the provider.
+	reqCtx := ctx
+	if ctx.Err() == nil {
+		reqCtx = context.WithoutCancel(ctx)
+	}
+	latency := end.Sub(start)
+	// finish always runs: it stops the timer of a successful attempt too.
+	timedOut = at.finish(err)
+	if timedOut {
+		// The attempt's own timeout ended it before the request did; the adapter saw a
+		// cancelled context and called it cancelled. A success stays a success: a stream
+		// fn settled before the timer fired (Attempt.Settle), and any other result is
+		// complete. The request may have ended since; then the timeout still counts for
+		// the breaker, and retryWait refuses the retry.
+		err = attemptTimeoutError(key.Provider, s.r.policy.AttemptTimeout, err)
+	}
+	if err != nil {
+		at.cancel(err)
+		s.sent = s.sent || mayHaveSent(err)
+	}
+	health := Health(err, reqCtx)
+	if timedOut {
+		// Health would call it Neutral when the request ended after the timer fired; the
+		// timer came first, so the provider was too slow.
+		health = Failure
+	}
+	ticket.Done(health)
+	return Result{Attempt: n, Candidate: c, Start: start, Latency: latency}, timedOut, err
+}
+
+// mayStartAttempt reports whether another attempt of the request may start (rule 2):
+// ctx is alive, and the request's first attempt always may; any later one needs
+// MinAttemptTime left.
+func (s *routeRun) mayStartAttempt() bool {
+	return s.ctx.Err() == nil && (s.n == 0 || s.r.timeLeft(s.ctx))
+}
+
+// reportFailed remembers f as the last failed attempt and reports it.
+func (s *routeRun) reportFailed(f FailedAttempt) {
+	s.last = f
+	if s.report != nil {
+		s.report(f)
+	}
+}
+
+// retryable reports whether err is a *provider.Error with Retryable set.
+func retryable(err error) bool {
+	pe, ok := errors.AsType[*provider.Error](err)
+	return ok && pe.Retryable
 }
 
 // mayHaveSent reports whether a failed attempt may have reached the provider: only a

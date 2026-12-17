@@ -31,11 +31,15 @@ need no change when the cloud adapter arrives.
   `gateway issue-key --pii-mode` (`make dev-key PII_MODE=...`).
 - **Internal calls always redact.** The RAG service's `condense` and `generate` calls
   (`/internal/v1/chat/completions`) have no application and so no `pii_mode`. They always use
-  `redact`, and the audit event records that mode. There is no `off` or `block` for them; a
-  policy per workspace can come with the workspace policies (LGW-58).
+  `redact`, and the audit event records that mode. There is no `off` or `block` for them.
+  Since LGW-58 their data policy (`local_only`, allowed providers) comes from
+  `GATEWAY_INTERNAL_LOCAL_ONLY` and `GATEWAY_INTERNAL_ALLOWED_PROVIDERS`, one policy for every
+  workspace; it decides which models they may use, and redaction still applies whenever one
+  of those is cloud. A policy per workspace is out of scope.
 - **Cloud routes only.** A catalog entry declares `"locality": "cloud"`; an entry without it
-  is local. Local models get the text unchanged in every mode, because nothing leaves the
-  deployment. The locality belongs to the entry, not to the adapter, so the mock adapter
+  is local. A request that can only reach local models gets the text unchanged in every
+  mode, because nothing leaves the deployment (see "Placement" for a local model with a
+  cloud fallback). The locality belongs to the entry, not to the adapter, so the mock adapter
   stands in for a cloud model in tests and in the Compose stack (`mock-cloud`).
 - **What is detected.** Message `content` and `name`, with these patterns, in this order (a
   later pattern never sees text an earlier one replaced):
@@ -69,14 +73,13 @@ need no change when the cloud adapter arrives.
   code (`+1 2125 550 (495) 123-45-67` is two phones). The scan resumes right after the
   prefix, so a second phone in a row is found too.
 - **Placement.** The policy runs once per request in each chat handler: after validation,
-  model resolution and the capability check, and before the budget, the deadline and any
-  provider call. Every attempt of the request uses the redacted request, including retries
-  and fallbacks when they arrive; they must reuse it and never re-read the client's
-  messages. Today a request has one route, so the policy applies when that route is
-  cloud. When fallback arrives, the policy must apply, and `block` must refuse, whenever
-  any route the request may try is cloud, before the first attempt, even if that attempt
-  is local: otherwise a local attempt followed by a cloud fallback would send the client's
-  text unchanged.
+  routing (the candidates the data policy allows) and the capability check, and before the
+  budget, the deadline and any provider call. Every attempt of the request uses the
+  redacted request, retries and fallbacks included; they reuse it and never re-read the
+  client's messages. The policy applies, and `block` refuses, whenever any candidate left
+  after the data policy and capability filters is cloud, before the first attempt, even if
+  that attempt is local: otherwise a local attempt followed by a cloud fallback would send
+  the client's text unchanged (LGW-58).
 - **`redact`** replaces each value with a typed placeholder: `[EMAIL_1]`, `[PHONE_1]`,
   `[CARD_1]`, `[IBAN_1]`. Numbers count per type in order of appearance across the request,
   and the same value (email in lower case, digits only, IBAN without spaces) always gets the
@@ -100,9 +103,9 @@ exchange for detection that misses anything outside four fixed formats.
 Positive:
 
 - A cloud provider never receives a value the patterns detect, whatever attempt sends it.
-  The fault-injection tests check this for the single attempt a request makes today
-  (plain and stream, success and failure); retry and fallback tests must check that a
-  second attempt sends the same redacted request when those features arrive.
+  The fault-injection tests check this for plain and stream calls, success and failure, and
+  the retry and fallback tests check that every later attempt, on the same model or on the
+  fallback, sends the same redacted request, also when the first model is local.
 - The checks are deterministic, with no model and no network call, and their cost is
   linear in the text: every candidate has a bounded length (19 digits for a card, 34
   characters for an IBAN, 15 digits for a phone), so a 1 MB body of digit runs takes
