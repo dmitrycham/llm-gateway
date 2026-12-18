@@ -496,7 +496,7 @@ func TestStreamFailsBeforeFirstByte(t *testing.T) {
 		"Stream rate limited": {
 			alias: aliasFake, script: &streamScript{open: func(context.Context) error {
 				return &provider.Error{
-					Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 2 * time.Second,
+					Class: provider.ClassRateLimited, Retryable: true, NotSent: true, RetryAfter: 2 * time.Second,
 					Provider: "fake", Status: http.StatusTooManyRequests, Err: errors.New(providerDetail),
 				}
 			}},
@@ -511,7 +511,7 @@ func TestStreamFailsBeforeFirstByte(t *testing.T) {
 			alias: aliasFake, opened: true,
 			script: &streamScript{recv: wordsThen(func(context.Context) error {
 				return &provider.Error{
-					Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 1500 * time.Millisecond,
+					Class: provider.ClassRateLimited, Retryable: true, NotSent: true, RetryAfter: 1500 * time.Millisecond,
 					Provider: "fake", Status: http.StatusTooManyRequests,
 				}
 			})},

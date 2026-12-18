@@ -21,16 +21,18 @@ func TestFromStatus(t *testing.T) {
 		class      Class
 		retryable  bool
 		wait       time.Duration
+		notSent    bool
 	}{
-		{http.StatusTooManyRequests, "7", ClassRateLimited, true, 7 * time.Second},
-		{http.StatusTooManyRequests, "Wed, 21 Oct 2026 07:28:00 GMT", ClassRateLimited, true, 0},
-		{http.StatusServiceUnavailable, "", ClassProviderError, true, 0},
-		{http.StatusNotFound, "", ClassProviderError, false, 0},
-		{http.StatusBadRequest, "3", ClassProviderError, false, 0},
+		// A 429 is a refusal before any work: it is never billed.
+		{http.StatusTooManyRequests, "7", ClassRateLimited, true, 7 * time.Second, true},
+		{http.StatusTooManyRequests, "Wed, 21 Oct 2026 07:28:00 GMT", ClassRateLimited, true, 0, true},
+		{http.StatusServiceUnavailable, "", ClassProviderError, true, 0, false},
+		{http.StatusNotFound, "", ClassProviderError, false, 0, false},
+		{http.StatusBadRequest, "3", ClassProviderError, false, 0, false},
 	}
 	for _, c := range cases {
 		e := FromStatus("p", c.status, c.retryAfter, "msg")
-		if e.Class != c.class || e.Retryable != c.retryable || e.RetryAfter != c.wait || e.Status != c.status {
+		if e.Class != c.class || e.Retryable != c.retryable || e.RetryAfter != c.wait || e.Status != c.status || e.NotSent != c.notSent {
 			t.Errorf("FromStatus(%d, %q) = %+v", c.status, c.retryAfter, e)
 		}
 	}

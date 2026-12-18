@@ -773,7 +773,7 @@ func TestEmbeddingsProviderFailures(t *testing.T) {
 		"rate limited with Retry-After": {
 			fn: func(context.Context, provider.EmbeddingRequest) (provider.EmbeddingResult, error) {
 				return provider.EmbeddingResult{}, &provider.Error{
-					Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 1500 * time.Millisecond,
+					Class: provider.ClassRateLimited, Retryable: true, NotSent: true, RetryAfter: 1500 * time.Millisecond,
 					Provider: "ollama", Status: 429, Err: errors.New("busy"),
 				}
 			},

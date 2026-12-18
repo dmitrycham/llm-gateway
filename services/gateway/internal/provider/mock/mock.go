@@ -15,7 +15,7 @@
 // the last step repeats for later attempts:
 //
 //   - ok: the normal answer;
-//   - 429: rate_limited with Retry-After FaultRetryAfter;
+//   - 429: rate_limited, never billed, with Retry-After FaultRetryAfter;
 //   - 500: a retryable provider_error;
 //   - 529: provider_unavailable, never sent (an overloaded provider);
 //   - timeout: waits until the context ends;
@@ -176,8 +176,8 @@ func (a *Adapter) fault(ctx context.Context, text string) (time.Duration, error)
 	switch steps[min(provider.AttemptFromContext(ctx), len(steps))-1] {
 	case Fault429:
 		return 0, &provider.Error{
-			Class: provider.ClassRateLimited, Retryable: true, Provider: name, Status: http.StatusTooManyRequests,
-			RetryAfter: FaultRetryAfter, Err: errors.New("simulated rate limit"),
+			Class: provider.ClassRateLimited, Retryable: true, NotSent: true, Provider: name,
+			Status: http.StatusTooManyRequests, RetryAfter: FaultRetryAfter, Err: errors.New("simulated rate limit"),
 		}
 	case Fault500:
 		return 0, &provider.Error{

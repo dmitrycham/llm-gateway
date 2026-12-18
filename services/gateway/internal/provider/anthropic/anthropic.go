@@ -358,8 +358,8 @@ func (a *Adapter) fromStatus(status int, errType, requestID, message, retryAfter
 		e.Class, e.Retryable, e.NotSent = provider.ClassProviderUnavailable, true, true
 		return e
 	}
-	// 429: rate_limited with Retry-After; other 5xx: retryable provider_error; other 4xx:
-	// final provider_error.
+	// 429: rate_limited with Retry-After, which FromStatus marks NotSent (refused before
+	// any work); other 5xx: retryable provider_error; other 4xx: final provider_error.
 	return provider.FromStatus(name, status, retryAfter, msg)
 }
 

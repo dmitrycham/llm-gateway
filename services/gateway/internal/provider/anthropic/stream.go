@@ -206,8 +206,8 @@ func (s *stream) fail(cause error) error {
 			err = s.adapter.fromAPIError(apiErr, statusForType(string(apiErr.Type())))
 			if s.worked {
 				// The model already produced output (thinking, which the client never
-				// sees), so the provider did work and may bill it: an overload now is
-				// not a refusal before any work.
+				// sees), so the provider did work and may bill it: an overload or a rate
+				// limit now is not a refusal before any work.
 				err.NotSent = false
 			}
 		} else {

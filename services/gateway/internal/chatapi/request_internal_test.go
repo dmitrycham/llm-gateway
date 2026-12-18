@@ -117,7 +117,7 @@ func TestMapError(t *testing.T) {
 	}{
 		"429 at the deadline": {
 			pe: provider.Error{
-				Class: provider.ClassRateLimited, Retryable: true, Status: 429, RetryAfter: 2 * time.Second,
+				Class: provider.ClassRateLimited, Retryable: true, NotSent: true, Status: 429, RetryAfter: 2 * time.Second,
 			},
 			deadlineHit: true,
 			status:      http.StatusTooManyRequests, code: provider.ClassRateLimited, retryable: true,
@@ -162,8 +162,20 @@ func TestMapError(t *testing.T) {
 			status:      http.StatusGatewayTimeout, code: provider.ClassTimeout,
 		},
 		"429, no deadline": {
-			pe:     provider.Error{Class: provider.ClassRateLimited, Retryable: true, Status: 429},
+			pe:     provider.Error{Class: provider.ClassRateLimited, Retryable: true, NotSent: true, Status: 429},
 			status: http.StatusTooManyRequests, code: provider.ClassRateLimited, retryable: true,
+		},
+		"429 after a sent attempt": {
+			pe: provider.Error{
+				Class: provider.ClassRateLimited, Retryable: true, Status: 429, RetryAfter: 2 * time.Second,
+			},
+			status: http.StatusTooManyRequests, code: provider.ClassRateLimited, retryable: false,
+			retryAfter: 2 * time.Second,
+		},
+		"429 after a sent attempt at the deadline": {
+			pe:          provider.Error{Class: provider.ClassRateLimited, Retryable: true, Status: 429},
+			deadlineHit: true,
+			status:      http.StatusTooManyRequests, code: provider.ClassRateLimited, retryable: false,
 		},
 	}
 	for name, tc := range cases {

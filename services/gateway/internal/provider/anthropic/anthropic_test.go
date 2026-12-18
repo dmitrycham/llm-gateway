@@ -785,7 +785,7 @@ func TestStreamFaultBeforeFirstDelta(t *testing.T) {
 			h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				sseWrite(w, evStart, `error|{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
 			}),
-			class: provider.ClassRateLimited, retryable: true, status: 429, text: "rate_limit_error",
+			class: provider.ClassRateLimited, retryable: true, notSent: true, status: 429, text: "rate_limit_error",
 		},
 		"api_error event": {
 			h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -922,6 +922,10 @@ func TestStreamOverloadAfterWork(t *testing.T) {
 			events: []string{evStart, ping, ping, overloaded},
 			class:  provider.ClassProviderUnavailable, status: 529, notSent: true,
 		},
+		"rate limit after pings only": {
+			events: []string{evStart, ping, ping, rateLimited},
+			class:  provider.ClassRateLimited, status: 429, notSent: true,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -978,7 +982,7 @@ func TestStatusMapping(t *testing.T) {
 		text       []string
 	}{
 		{
-			anthropictest.ScenarioStatus429, provider.ClassRateLimited, true, false, 429, 7 * time.Second,
+			anthropictest.ScenarioStatus429, provider.ClassRateLimited, true, true, 429, 7 * time.Second,
 			[]string{"rate_limit_error"},
 		},
 		{anthropictest.ScenarioStatus500, provider.ClassProviderError, true, false, 500, 0, []string{"api_error"}},
@@ -1047,6 +1051,7 @@ func TestStatusMappingRaw(t *testing.T) {
 		},
 		"429 without retry-after": {
 			status: 429, errType: "rate_limit_error", message: "slow down", class: provider.ClassRateLimited, retryable: true,
+			notSent: true,
 		},
 		"long message is cut to 200 characters": {
 			status: 400, errType: "invalid_request_error", message: long, class: provider.ClassProviderError,

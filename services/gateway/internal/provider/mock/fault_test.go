@@ -41,11 +41,12 @@ func TestFaultStepsByAttempt(t *testing.T) {
 		attempt, status int
 		class           provider.Class
 		retryAfter      time.Duration
+		notSent         bool
 	}{
-		{1, http.StatusTooManyRequests, provider.ClassRateLimited, time.Second},
-		{2, http.StatusInternalServerError, provider.ClassProviderError, 0},
-		{3, 0, "", 0},
-		{4, 0, "", 0}, // the last step repeats
+		{1, http.StatusTooManyRequests, provider.ClassRateLimited, time.Second, true}, // refused before any work
+		{2, http.StatusInternalServerError, provider.ClassProviderError, 0, false},
+		{3, 0, "", 0, false},
+		{4, 0, "", 0, false}, // the last step repeats
 	}
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {
@@ -58,8 +59,8 @@ func TestFaultStepsByAttempt(t *testing.T) {
 					continue
 				}
 				pe, ok := errors.AsType[*provider.Error](err)
-				if !ok || pe.Status != s.status || pe.Class != s.class || !pe.Retryable || pe.RetryAfter != s.retryAfter {
-					t.Errorf("attempt %d: %+v, want retryable %s %d", s.attempt, err, s.class, s.status)
+				if !ok || pe.Status != s.status || pe.Class != s.class || !pe.Retryable || pe.RetryAfter != s.retryAfter || pe.NotSent != s.notSent {
+					t.Errorf("attempt %d: %+v, want retryable %s %d with NotSent %v", s.attempt, err, s.class, s.status, s.notSent)
 				}
 			}
 		})
