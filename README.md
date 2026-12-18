@@ -355,7 +355,7 @@ Errors (both routes; the provider's status is never passed through):
 
 | Claude API                                      | Gateway reply                                                  |
 |-------------------------------------------------|----------------------------------------------------------------|
-| `429 rate_limit_error`                          | `429 rate_limited`, `Retry-After` from the provider            |
+| `429 rate_limit_error`                          | `429 rate_limited`, `Retry-After` from the provider; `retryable: false` after an earlier attempt that may have been sent |
 | `500` and other `5xx`                           | `503 provider_unavailable`, `retryable: false`                 |
 | `529 overloaded_error`                          | `503 provider_unavailable`, `retryable: true` (refused before any work, not billed) |
 | `401`, `403`                                    | `502 provider_error` (the gateway's credentials were rejected) |

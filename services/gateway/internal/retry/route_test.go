@@ -366,11 +366,14 @@ func TestRunRouteCancelDuringBackoff(t *testing.T) {
 func TestRunRouteRequestEndsDuringReport(t *testing.T) {
 	limited := provider.FromStatus("ollama", http.StatusTooManyRequests, "60", "slow down")
 	cases := map[string]struct {
-		report    func(cancel context.CancelFunc)
-		wantClass provider.Class
+		report     func(cancel context.CancelFunc)
+		wantClass  provider.Class
+		wantUnsent bool
 	}{
+		// The only attempt was a 429, a refusal before any work: the error stays unsent.
 		"too little time left": {
 			report: func(context.CancelFunc) { <-time.After(27 * time.Second) }, wantClass: provider.ClassRateLimited,
+			wantUnsent: true,
 		},
 		"cancelled": {report: func(cancel context.CancelFunc) { cancel() }, wantClass: provider.ClassCancelled},
 	}
@@ -387,8 +390,8 @@ func TestRunRouteRequestEndsDuringReport(t *testing.T) {
 				if !slices.Equal(called, []int{0}) || res.Attempt != 0 {
 					t.Errorf("called %v, result %+v; want the primary only and nothing left to record", called, res)
 				}
-				if pe := asError(t, err); pe.Class != tc.wantClass || pe.NotSent {
-					t.Errorf("error = %+v, want class %s", pe, tc.wantClass)
+				if pe := asError(t, err); pe.Class != tc.wantClass || pe.NotSent != tc.wantUnsent {
+					t.Errorf("error = %+v, want class %s, not sent %v", pe, tc.wantClass, tc.wantUnsent)
 				}
 			})
 		})

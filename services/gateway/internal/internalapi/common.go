@@ -200,11 +200,12 @@ func mapError(pe *provider.Error, deadlineHit bool) mapped {
 			body: apierror.Error{Message: "The request deadline expired", Type: apierror.TypeTimeout, Code: apierror.CodeTimeout},
 		}
 	case pe.Class == provider.ClassRateLimited:
+		// Retryable only if no earlier attempt may have been billed (gateway.yaml RateLimited).
 		return mapped{
 			status: http.StatusTooManyRequests, code: provider.ClassRateLimited, retryAfter: pe.RetryAfter,
 			body: apierror.Error{
 				Message: "Too many requests, retry later", Type: apierror.TypeRateLimit,
-				Code: apierror.CodeRateLimited, Retryable: true,
+				Code: apierror.CodeRateLimited, Retryable: pe.NotSent,
 			},
 		}
 	case pe.Class == provider.ClassProviderUnavailable || (pe.Class == provider.ClassProviderError && pe.Retryable):

@@ -1102,7 +1102,7 @@ func TestProviderErrorMapping(t *testing.T) {
 	}{
 		"rate limited with Retry-After": {
 			err: &provider.Error{
-				Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 1500 * time.Millisecond,
+				Class: provider.ClassRateLimited, Retryable: true, NotSent: true, RetryAfter: 1500 * time.Millisecond,
 				Provider: "fake", Status: 429, Err: detail,
 			},
 			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,
@@ -1110,14 +1110,14 @@ func TestProviderErrorMapping(t *testing.T) {
 		},
 		"rate limited without Retry-After": {
 			err: &provider.Error{
-				Class: provider.ClassRateLimited, Retryable: true, Provider: "fake", Status: 429, Err: detail,
+				Class: provider.ClassRateLimited, Retryable: true, NotSent: true, Provider: "fake", Status: 429, Err: detail,
 			},
 			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,
 			retryable: true, usageCode: "rate_limited",
 		},
 		"wrapped rate limit": {
 			err: fmt.Errorf("call: %w", &provider.Error{
-				Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 3 * time.Second, Provider: "fake",
+				Class: provider.ClassRateLimited, Retryable: true, NotSent: true, RetryAfter: 3 * time.Second, Provider: "fake",
 			}),
 			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,
 			retryable: true, retryAfter: "3", usageCode: "rate_limited",
@@ -1262,7 +1262,7 @@ func TestReplyBeforeUsage(t *testing.T) {
 // rateLimited fails at once with a provider 429.
 func rateLimited(context.Context, provider.ChatRequest) (provider.ChatResult, error) {
 	return provider.ChatResult{}, &provider.Error{
-		Class: provider.ClassRateLimited, Retryable: true, Status: http.StatusTooManyRequests, Provider: "fake",
+		Class: provider.ClassRateLimited, Retryable: true, NotSent: true, Status: http.StatusTooManyRequests, Provider: "fake",
 	}
 }
 
@@ -1323,7 +1323,7 @@ func TestProviderReplyAtDeadline(t *testing.T) {
 	}{
 		"429 with Retry-After": {
 			err: &provider.Error{
-				Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 2 * time.Second,
+				Class: provider.ClassRateLimited, Retryable: true, NotSent: true, RetryAfter: 2 * time.Second,
 				Provider: "fake", Status: http.StatusTooManyRequests,
 			},
 			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,

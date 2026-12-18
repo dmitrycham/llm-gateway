@@ -395,8 +395,8 @@ func mayHaveSent(err error) bool {
 // sentAware returns err as the error of the whole request. When an earlier attempt may have
 // reached the provider, a *provider.Error with NotSent comes back as a copy without it: the
 // reply then does not tell the caller that repeating the request is free, because the
-// earlier attempt may have been billed (gateway.yaml ServiceUnavailable: retryable only
-// when no provider attempt was sent). The copy keeps Err, so errors.Is(err,
+// earlier attempt may have been billed (gateway.yaml ServiceUnavailable and RateLimited:
+// retryable only when no provider attempt was sent). The copy keeps Err, so errors.Is(err,
 // ErrCircuitOpen) still holds.
 func sentAware(err error, sent bool) error {
 	pe, ok := errors.AsType[*provider.Error](err)

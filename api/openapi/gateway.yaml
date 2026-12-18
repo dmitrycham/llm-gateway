@@ -1778,7 +1778,15 @@ components:
                 request_id: 0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a
 
     RateLimited:
-      description: Application, workspace or provider rate limit hit.
+      description: |
+        Application, workspace or provider rate limit hit.
+
+        For a provider rate limit, `retryable` is `true` only when no earlier provider
+        attempt of the request may have been sent. If an attempt with an unknown outcome
+        (timeout, connection reset) was sent and the next retry or fallback is rate limited,
+        that attempt may have been billed, so `retryable` (and `x-should-retry`) is `false`;
+        `Retry-After` is still sent. The client may still retry on purpose. Same rule as
+        `503` and `504`.
       headers:
         Retry-After:
           $ref: '#/components/headers/RetryAfter'

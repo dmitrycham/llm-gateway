@@ -985,7 +985,7 @@ func TestInternalChatProviderFailures(t *testing.T) {
 	}{
 		"rate limited with Retry-After": {
 			fn: fails(&provider.Error{
-				Class: provider.ClassRateLimited, Retryable: true, RetryAfter: 1500 * time.Millisecond,
+				Class: provider.ClassRateLimited, Retryable: true, NotSent: true, RetryAfter: 1500 * time.Millisecond,
 				Provider: "ollama", Status: 429, Err: errors.New(detail),
 			}),
 			status: http.StatusTooManyRequests, typ: apierror.TypeRateLimit, code: apierror.CodeRateLimited,

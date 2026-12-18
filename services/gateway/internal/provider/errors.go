@@ -40,8 +40,9 @@ type Error struct {
 	Status int
 	// NotSent is true when the request certainly never reached the provider (the
 	// connection could not be opened), or the provider refused it before doing any work
-	// (Claude's 529 overloaded_error), so repeating it cannot cause a second paid call
-	// (gateway.yaml ServiceUnavailable). False means the outcome may be unknown.
+	// (a 429 rate limit, Claude's 529 overloaded_error), so repeating it cannot cause a
+	// second paid call (gateway.yaml ServiceUnavailable, RateLimited). False means the
+	// outcome may be unknown.
 	NotSent bool
 	Err     error
 }
@@ -91,7 +92,10 @@ func FromStatus(provider string, status int, retryAfter, msg string) *Error {
 	e := &Error{Class: ClassProviderError, Provider: provider, Status: status, Err: errors.New(msg)}
 	switch {
 	case status == http.StatusTooManyRequests:
-		e.Class, e.Retryable = ClassRateLimited, true
+		// A rate-limited request is refused before any work and is not billed, so a repeat
+		// cannot cause a second paid call; NotSent lets the retry runner tell it from a
+		// possibly billed attempt.
+		e.Class, e.Retryable, e.NotSent = ClassRateLimited, true, true
 		e.RetryAfter = parseRetryAfter(retryAfter)
 	case status >= http.StatusInternalServerError:
 		e.Retryable = true
