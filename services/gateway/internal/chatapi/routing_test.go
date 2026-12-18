@@ -37,13 +37,17 @@ const (
 	email          = "jane.doe@example.com"
 )
 
+// cloudOllamaMax is the catalog default output limit of the "cloud-ollama" entry.
+var cloudOllamaMax = 100
+
 type routeSetup struct {
 	local, cloud             func(context.Context, provider.ChatRequest) (provider.ChatResult, error)
 	localStream, cloudStream *streamScript
 	policy                   catalog.Policy
 	mode                     pii.Mode // empty means redact
 	logs                     io.Writer
-	breakers                 *retry.Breakers // nil means no breaker
+	breakers                 *retry.Breakers  // nil means no breaker
+	budget                   chatapi.Budgeter // nil means nothing reserves
 }
 
 type routeEnv struct {
@@ -71,6 +75,12 @@ func newRouteEnv(t *testing.T, s routeSetup) *routeEnv {
 				Fallback: "primary",
 			},
 			{Alias: "solo", Provider: catalog.ProviderOllama, ProviderModel: "solo-model", Capabilities: []string{}},
+			// A cloud entry of a provider that has no required output limit of its own: its
+			// catalog default must still be sent, because the reservation counts on it.
+			{
+				Alias: "cloud-ollama", Provider: catalog.ProviderOllama, ProviderModel: "cloud-ollama-model",
+				Capabilities: []string{}, Locality: catalog.LocalityCloud, DefaultMaxOutputTokens: &cloudOllamaMax,
+			},
 		},
 		Rules: []catalog.Rule{{Alias: "auto", Local: "primary", Cloud: "secondary"}},
 	}
@@ -95,9 +105,12 @@ func newRouteEnv(t *testing.T, s routeSetup) *routeEnv {
 		logger = slog.New(slog.NewJSONHandler(s.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 	usage, obs := &usageRecorder{t: t}, &attemptObserver{}
-	h := requestid.Middleware(auth.Middleware(keys{p: p}, logger)(
-		chatapi.New(routing.New(cat, reg, routeThreshold), usage, obs, 10*time.Second, logger).
-			WithRetry(retrier(s.breakers))))
+	ch := chatapi.New(routing.New(cat, reg, routeThreshold), usage, obs, 10*time.Second, logger).
+		WithRetry(retrier(s.breakers))
+	if s.budget != nil {
+		ch = ch.WithBudget(s.budget, budgetDefaults, budgetTTL)
+	}
+	h := requestid.Middleware(auth.Middleware(keys{p: p}, logger)(ch))
 	return &routeEnv{env: &env{h: h, usage: usage, obs: obs, fake: local, principal: p}, local: local, cloud: cloud}
 }
 

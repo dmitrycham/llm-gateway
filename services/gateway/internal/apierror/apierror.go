@@ -17,6 +17,8 @@ const (
 	TypeRateLimit      = "rate_limit_error"
 	TypeAPI            = "api_error"
 	TypeTimeout        = "timeout_error"
+	// TypeInsufficientQuota is the type of a budget refusal (402, gateway.yaml BudgetExceeded).
+	TypeInsufficientQuota = "insufficient_quota"
 )
 
 // Error codes of gateway.yaml.
@@ -34,6 +36,9 @@ const (
 	CodeProviderUnavailable   = "provider_unavailable"
 	CodeDependencyUnavailable = "dependency_unavailable"
 	CodeTimeout               = "timeout"
+	// CodeBudgetExceeded refuses a request whose budget period cannot reserve the attempt
+	// (spec §6.4); details.scope names the period.
+	CodeBudgetExceeded = "budget_exceeded"
 )
 
 // ShouldRetryHeader is read by the OpenAI SDKs instead of their status-code retry rules.

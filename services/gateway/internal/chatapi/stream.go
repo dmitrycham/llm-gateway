@@ -136,8 +136,12 @@ func (s *sseWriter) sendChunk(c chunk) error {
 // before its first delta is retried, or falls back to the next candidate, like a plain
 // call, and is recorded by the runner's report. After the first delta neither can happen.
 // base is the request every attempt sends, with its candidate's model settings.
+//
+// The budget gate runs before each attempt's Stream call, so a budget refusal is a normal
+// JSON error before any byte.
 func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r *http.Request,
 	a attempt, in chatInput, cands []provider.Route, base provider.ChatRequest, arrived time.Time,
+	rb *requestBudget, gate retry.Gate,
 ) {
 	// Set by the attempt that got its first delta (or io.EOF); relay goes on from there.
 	var (
@@ -145,7 +149,7 @@ func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r 
 		text   string
 		err    error
 	)
-	run, callErr := h.retry.RunRoute(callCtx, breakerKeys(cands), func(at retry.Attempt) error {
+	run, callErr := h.retry.RunRouteGated(callCtx, breakerKeys(cands), gate, func(at retry.Attempt) error {
 		if stream != nil {
 			// Defensive: a stream from an earlier attempt is never left open. RunRoute ends at
 			// the first success, so this should not happen.
@@ -184,18 +188,19 @@ func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r 
 		// fault after the first delta is never retried, never falls back and does not count
 		// for the breaker (retry.Health); relay records it as this attempt's outcome.
 		return nil
-	}, h.report(r.Context(), a, cands))
+	}, h.report(r.Context(), a, cands, rb))
 	a.route = cands[run.Candidate]
 	a.n = run.Attempt
+	a.reservation = rb.gate.Reservation()
 	if callErr != nil {
 		if stream != nil {
 			// Defensive: RunRoute ends at the first success, so a failed run holds no stream.
 			_ = stream.Close()
 		}
-		a.latency = run.Latency
+		a.latency, a.err = run.Latency, run.Err
 		deadlineHit := errors.Is(callCtx.Err(), context.DeadlineExceeded)
 		if run.Attempt == 0 {
-			h.notCalled(w, r, a, callErr, deadlineHit)
+			h.notCalled(w, r, a, callErr, deadlineHit, rb.attempted)
 			return
 		}
 		h.fail(w, r, a, callErr, deadlineHit)
@@ -220,6 +225,9 @@ func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r 
 	// still be connected, so nothing else cancels the call yet.
 	_ = closeStream()
 	a.latency = time.Since(start)
+	// A stream that broke or was cut off after its first byte may have been billed for more
+	// than it reported: it is charged its reserved amount (budget.ChargeReserved).
+	a.err = cause
 	if outcome == store.OutcomeSuccess {
 		// Result is valid: relay reports success only after Recv returned io.EOF.
 		res := stream.Result()

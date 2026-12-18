@@ -148,6 +148,11 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// model's vectors do not match the index. The embedding adapter is local (Ollama or the
 	// mock), so GATEWAY_INTERNAL_LOCAL_ONLY needs no check here yet; the gateway does not
 	// start when GATEWAY_INTERNAL_ALLOWED_PROVIDERS leaves out its provider (main.go).
+	//
+	// No budget reservation either: only cloud models reserve (LGW-59), so RecordAttempt
+	// just prices the row (cost 0 at the local '*' price). A cloud embedder would reserve
+	// budget.ScopeFor(operation) (indexing for embed_document) with budget.EstimateTexts(texts)
+	// input tokens and no output tokens, through RunRouteGated.
 	run, callErr := h.retry.Run(callCtx, key, func(at retry.Attempt) error {
 		var err error
 		if res, err = h.embedder.Embed(at.Ctx, req); err != nil {
@@ -158,7 +163,9 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}, h.report(ctx, a))
 	a.n, a.latency = run.Attempt, run.Latency
 	if callErr != nil && run.Attempt == 0 {
-		notCalled(w, r, h.logger, callErr, key, errors.Is(callCtx.Err(), context.DeadlineExceeded))
+		// Run has no gate, so attempted only matters for a budget refusal, which never happens
+		// here.
+		notCalled(w, r, h.logger, callErr, key, errors.Is(callCtx.Err(), context.DeadlineExceeded), false)
 		return
 	}
 	if callErr == nil {

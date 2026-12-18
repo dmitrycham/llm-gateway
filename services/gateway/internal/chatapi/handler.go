@@ -7,10 +7,12 @@
 // cloud model), and the request parameters remove the candidates that do not support them
 // (ADR-003, ADR-013, spec §6.1, §6.5). A retryable provider failure is retried by the retry
 // runner, and when the retries of a model end, or its breaker is open, the next candidate
-// takes over; neither ever happens once the first chunk of a stream was sent. Every
-// attempt is recorded in gateway.llm_usage_events, in the append-only gateway.audit_events
-// (LGW-31) and in the metrics (ADR-011). A request that a policy blocks gets an audit
-// event only.
+// takes over; neither ever happens once the first chunk of a stream was sent. An attempt
+// on a cloud model first reserves its worst-case cost in the workspace budget (spec §6.4);
+// a refusal moves on to the next candidate like an open breaker, and ends the request with
+// 402 when none is left. Every attempt is recorded in gateway.llm_usage_events, in the
+// append-only gateway.audit_events (LGW-31) and in the metrics (ADR-011). A request that a
+// policy or the budget blocks gets an audit event only.
 package chatapi
 
 import (
@@ -29,6 +31,7 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/budget"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
@@ -100,6 +103,14 @@ type AttemptObserver interface {
 	ObserveTTFC(model, adapter string, d time.Duration)
 }
 
+// Budgeter reserves the budget of a cloud attempt before the provider call (*store.Store,
+// spec §6.4). RecordAttempt settles the reservation; ReleaseReservation gives back the one
+// of an attempt that never started.
+type Budgeter interface {
+	Reserve(ctx context.Context, r store.ReserveRequest, defaults store.Limits) (uuid.UUID, error)
+	ReleaseReservation(ctx context.Context, id uuid.UUID) error
+}
+
 // Handler serves POST /v1/chat/completions. auth.Middleware and requestid.Middleware
 // must run first.
 type Handler struct {
@@ -109,6 +120,10 @@ type Handler struct {
 	maxDeadline time.Duration
 	retry       *retry.Runner
 	logger      *slog.Logger
+	// budgeter is nil when nothing reserves (WithBudget).
+	budgeter       Budgeter
+	budgetDefaults store.Limits
+	reservationTTL time.Duration
 }
 
 // New returns the handler. maxDeadline bounds every request (GATEWAY_MAX_DEADLINE).
@@ -129,6 +144,61 @@ func (h *Handler) WithRetry(r *retry.Runner) *Handler {
 	}
 	h.retry = r
 	return h
+}
+
+// WithBudget makes every attempt on a cloud model reserve its worst-case cost in the
+// workspace budget first (spec §6.4): defaults are the limits of a new period whose
+// workspace has no limits of its own, and ttl how long a reservation lives before the
+// reaper settles it. A nil budgeter, the default, reserves nothing.
+func (h *Handler) WithBudget(b Budgeter, defaults store.Limits, ttl time.Duration) *Handler {
+	h.budgeter, h.budgetDefaults, h.reservationTTL = b, defaults, ttl
+	return h
+}
+
+// requestBudget is the budget state of one request.
+type requestBudget struct {
+	// gate reserves before each cloud attempt; its Reservation belongs to the attempt that
+	// runs, or that was reported last (report runs before the next gate).
+	gate *budget.Gate
+	// attempted reports that an earlier attempt of the request was made and reported. It may
+	// have reached the provider, so a later failure of the store is not safe to repeat.
+	attempted bool
+}
+
+// newRequestBudget returns the budget state of one request and its retry.Gate: a cloud
+// candidate reserves before each of its attempts, and a refusal moves on to the next
+// candidate like an open breaker.
+func (h *Handler) newRequestBudget(principal store.Principal, reqID string, cands []provider.Route,
+	base provider.ChatRequest,
+) (*requestBudget, retry.Gate) {
+	b := &requestBudget{gate: budget.NewGate(budget.Request{
+		Reserver: h.budgeter, Defaults: h.budgetDefaults, TTL: h.reservationTTL, Logger: h.logger,
+		WorkspaceID:   principal.WorkspaceID,
+		ApplicationID: uuid.NullUUID{UUID: principal.ApplicationID, Valid: true},
+		RequestID:     reqID,
+		Operation:     Operation,
+		InputTokens:   budget.EstimateChatInput(base.Messages),
+	})}
+	return b, func(ctx context.Context, n, candidate int) (func(), error) {
+		e := cands[candidate].Entry
+		// The limit candidateRequest sends. Nil only for a local model, which never reserves.
+		var out int64
+		if limit := maxOutputTokens(base, e); limit != nil {
+			out = int64(*limit)
+		}
+		return func() { b.gate.Release(ctx) }, b.gate.Admit(ctx, n, e, out)
+	}
+}
+
+// maxOutputTokens is the output limit sent to the model e: the client's max_tokens, else
+// the catalog default of a cloud model (every cloud entry has one), whose reservation is an
+// upper bound only when the provider enforces the same limit. A local model gets no limit
+// that the client did not set.
+func maxOutputTokens(base provider.ChatRequest, e catalog.Entry) *int {
+	if base.MaxOutputTokens == nil && e.Cloud() {
+		return e.DefaultMaxOutputTokens
+	}
+	return base.MaxOutputTokens
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -216,20 +286,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		principal: principal, requestID: reqID, alias: in.alias, route: cands[0], redactions: redactions,
 		promptHash: provider.PromptHash(base.Messages),
 	}
+	rb, gate := h.newRequestBudget(principal, reqID, cands, base)
 	if in.stream {
-		h.serveStream(callCtx, w, r, a, in, cands, base, arrived)
+		h.serveStream(callCtx, w, r, a, in, cands, base, arrived, rb, gate)
 		return
 	}
 
 	var res provider.ChatResult
-	run, callErr := h.retry.RunRoute(callCtx, breakerKeys(cands), func(at retry.Attempt) error {
+	run, callErr := h.retry.RunRouteGated(callCtx, breakerKeys(cands), gate, func(at retry.Attempt) error {
 		c := cands[at.Candidate]
 		var err error
 		res, err = c.Adapter.Generate(at.Ctx, candidateRequest(base, c.Entry))
 		return err
-	}, h.report(ctx, a, cands))
+	}, h.report(ctx, a, cands, rb))
 	a.route = cands[run.Candidate]
 	a.n, a.latency = run.Attempt, run.Latency
+	a.reservation, a.err = rb.gate.Reservation(), run.Err
 	deadlineHit := errors.Is(callCtx.Err(), context.DeadlineExceeded)
 	switch {
 	case callErr == nil:
@@ -241,7 +313,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		flush(w)
 		h.record(ctx, a, store.OutcomeSuccess, "")
 	case run.Attempt == 0:
-		h.notCalled(w, r, a, callErr, deadlineHit)
+		h.notCalled(w, r, a, callErr, deadlineHit, rb.attempted)
 	default:
 		h.fail(w, r, a, callErr, deadlineHit)
 	}
@@ -296,18 +368,23 @@ func candidateRequest(base provider.ChatRequest, e catalog.Entry) provider.ChatR
 	req.Model = e.ProviderModel
 	// From the catalog only; the closed schema keeps clients from setting it (ADR-013).
 	req.ReasoningEffort = e.ReasoningEffort
-	// The output limit when the client sets none; the Claude API requires one (ADR-013).
+	req.MaxOutputTokens = maxOutputTokens(base, e)
+	// For the adapter whose API requires a limit (ADR-013), also for a local entry.
 	req.DefaultMaxOutputTokens = e.MaxOutputTokensDefault()
 	return req
 }
 
 // report records a failed attempt after which the runner retries the same model or falls
 // back to the next candidate, and logs which. The provider's error text is not logged:
-// the final failure logs it once.
-func (h *Handler) report(ctx context.Context, a attempt, cands []provider.Route) retry.RouteReport {
+// the final failure logs it once. The attempt's reservation is the gate's current one: the
+// gate of the next attempt runs only after report.
+func (h *Handler) report(ctx context.Context, a attempt, cands []provider.Route, rb *requestBudget,
+) retry.RouteReport {
 	return func(f retry.FailedAttempt) {
+		rb.attempted = true
 		a.route = cands[f.Candidate]
 		a.n, a.latency = f.N, f.Latency
+		a.reservation, a.err = rb.gate.Reservation(), f.Err
 		pe := asProviderError(f.Err, a.route.Entry.Provider)
 		if f.Next == f.Candidate {
 			h.logger.InfoContext(ctx, "retrying provider attempt", withStatus([]any{
@@ -348,9 +425,17 @@ func asProviderError(err error, providerName string) *provider.Error {
 }
 
 // notCalled answers a request that ended without an attempt to record: the circuit
-// breaker refused the call, the request ended during a backoff wait, or too little time
-// was left after it (the attempt before it is already recorded). Nothing is recorded here.
-func (h *Handler) notCalled(w http.ResponseWriter, r *http.Request, a attempt, callErr error, deadlineHit bool) {
+// breaker or the budget refused the call, the request ended during a backoff wait, or too
+// little time was left after it (the attempt before it is already recorded). No usage row
+// is written here; a budget refusal writes a blocked audit event (budgetRefused).
+// attempted reports that an earlier attempt of the request was made.
+func (h *Handler) notCalled(w http.ResponseWriter, r *http.Request, a attempt, callErr error, deadlineHit,
+	attempted bool,
+) {
+	if be, ok := errors.AsType[*store.BudgetExceededError](callErr); ok {
+		h.budgetRefused(w, r, a, be)
+		return
+	}
 	if errors.Is(callErr, retry.ErrCircuitOpen) {
 		h.logger.WarnContext(r.Context(), "circuit breaker open",
 			"request_id", a.requestID, "provider", a.route.Entry.Provider, "model", a.route.Entry.ProviderModel)
@@ -359,7 +444,36 @@ func (h *Handler) notCalled(w http.ResponseWriter, r *http.Request, a attempt, c
 		h.logger.DebugContext(r.Context(), "client gone before the next provider attempt", "request_id", a.requestID)
 		return
 	}
+	if _, ok := errors.AsType[*budget.UnavailableError](callErr); ok {
+		// The store could not reserve; budget.Gate logged why. Safe to repeat only when no
+		// attempt of the request was made: an earlier one may have been billed.
+		writeFailure(w, r, mapped{
+			status: http.StatusServiceUnavailable,
+			body: apierror.Error{
+				Message: "A required dependency is unavailable", Type: apierror.TypeAPI,
+				Code: apierror.CodeDependencyUnavailable, Retryable: !attempted,
+				Details: map[string]any{"dependency": "postgres"},
+			},
+		})
+		return
+	}
 	writeFailure(w, r, mapError(asProviderError(callErr, a.route.Entry.Provider), deadlineHit))
+}
+
+// budgetRefused answers a request whose last candidate the budget refused (402, spec
+// §6.4): nothing was attempted, so no usage row; a blocked audit event records the refusal,
+// with the refused candidate as its route. Reply first, as for a PII block.
+func (h *Handler) budgetRefused(w http.ResponseWriter, r *http.Request, a attempt, be *store.BudgetExceededError) {
+	if r.Context().Err() == nil {
+		limitWrite(w)
+		apierror.Write(w, r, http.StatusPaymentRequired, apierror.Error{
+			Message: "The budget for this workspace is exhausted",
+			Type:    apierror.TypeInsufficientQuota, Code: apierror.CodeBudgetExceeded,
+			Details: map[string]any{"scope": be.Scope},
+		})
+		flush(w)
+	}
+	h.recordBlocked(r.Context(), a.principal, a.alias, a.route, apierror.CodeBudgetExceeded)
 }
 
 // attempt is what the usage row, the audit event and the log line need about one
@@ -381,10 +495,18 @@ type attempt struct {
 	// promptHash is the SHA-256 of the messages as sent, after redaction (audit only).
 	promptHash []byte
 	// usage and usageSource are the counts of a successful attempt. A failed, cancelled or
-	// broken one keeps zeros and an empty source (stored as unknown): partial usage of
-	// broken streams comes with budgets (LGW-59).
+	// broken one keeps zeros and an empty source (stored as unknown); when it may have been
+	// billed (a timeout, a reset, a broken stream), it is charged its reserved amount
+	// instead (budget.ChargeReserved).
 	usage       provider.Usage
 	usageSource string
+	// reservation is the attempt's budget reservation, which record settles; invalid for a
+	// local model.
+	reservation uuid.NullUUID
+	// err is the attempt's own error (retry.Result.Err, not the request's error): nil for a
+	// success; for a stream that broke after its first byte, the cause that ended it. It
+	// decides what the attempt is charged.
+	err error
 }
 
 // applyPIIPolicy applies the application's pii_mode to a request that may reach a cloud
@@ -612,6 +734,9 @@ func (h *Handler) record(ctx context.Context, a attempt, outcome, errorCode stri
 		CacheWriteTokens: store.ClampTokens(a.usage.CacheWriteTokens),
 		CacheReadTokens:  store.ClampTokens(a.usage.CacheReadTokens),
 		UsageSource:      a.usageSource,
+		ReservationID:    a.reservation,
+		// Only a reserved attempt has an amount to charge.
+		ChargeReserved: a.reservation.Valid && budget.ChargeReserved(a.err, a.usageSource),
 	}, auditEvent(a, outcome, errorCode))
 	if err != nil {
 		h.logger.ErrorContext(ctx, "usage and audit not recorded", "request_id", a.requestID, "error", err)

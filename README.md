@@ -240,6 +240,50 @@ make smoke                    # scripts/smoke-test.sh
     must also contain the embedder's `LLM_PROVIDER`, or the gateway does not start: Claude
     for internal chat with Ollama embeddings needs
     `GATEWAY_INTERNAL_ALLOWED_PROVIDERS=anthropic,ollama`.
+- Budgets and prices (spec §6.3, §6.4, ADR-003): every usage row has a cost
+  (`estimated_cost_usd`) and the price it used (`price_id`) from `gateway.model_prices`. A
+  price belongs to a provider and its own model name; the provider's `*` row prices every
+  other model of the provider (`ollama` and `mock` cost `0`). Input, output, cache write and
+  cache read tokens each have their own price. A model without a price row gets NULL for
+  both. A price change is a new row with a later `valid_from` in a new migration, never an
+  update, so old rows keep the price they were charged (see
+  `services/gateway/migrations/000008_create_model_prices.up.sql`).
+  - Scopes: `workspace` (monthly, UTC; public chat and internal `condense`/`generate`) and
+    `indexing` (monthly, for `embed_document`). Site budgets come later.
+  - Only cloud models reserve. Before each attempt on a cloud model, the gateway reserves its
+    worst case in the workspace's current period, atomically: input estimate (UTF-8 bytes of
+    the messages plus a small overhead, which over-reserves about 3-4 times) at the highest
+    of the input and cache prices, plus the max output tokens (the request's, else the
+    catalog's `default_max_output_tokens`, which every cloud entry must set and the gateway
+    then sends to the model as its limit). A reservation that does not fit the USD or the
+    token limit refuses the attempt: like an open breaker, the next model of the alias takes
+    over (the local model of `auto`, or a catalog `fallback`), and with none left the reply
+    is `402 budget_exceeded` (`details.scope`), before any byte of a stream. No provider is
+    called and no usage row is written; the public route writes a blocked audit event. Local
+    models and embeddings (the embedder is local) never reserve and never count.
+  - Settlement, in the transaction of the attempt's usage row: the reservation is released,
+    and its cost goes to `spent`: the reported usage; the reserved amount when the outcome is
+    unknown (a timeout, a reset, a cancel, a broken stream, also one that only produced
+    thinking, or a success without reported usage); nothing when the provider answered with
+    an HTTP error, refused the call before any work, or never got it. A model without a
+    price is limited by tokens only; a period without a token limit refuses it.
+  - A reservation lives for `GATEWAY_MAX_DEADLINE` + 60s. The reaper settles one that a
+    killed request left: it charges the reserved amount and writes a usage row with
+    `outcome` `unknown` and `error_code` `reservation_expired`.
+  - Limits: `make budget-set SCOPE=workspace SCOPE_ID=<workspace uuid> USD=25 TOKENS=off`
+    applies to the current period at once. A limit left out keeps the value in force (the
+    stored one, else the current period's, else the default below), so `TOKENS=5000000`
+    alone adds a token limit and keeps the USD limit; `USD=off` removes one. At least one
+    limit stays set. `make budget-show SCOPE=workspace SCOPE_ID=<uuid>` prints the
+    limits, the current period, and what is reserved and spent. A workspace without limits
+    of its own gets the defaults when its period starts:
+    - `GATEWAY_BUDGET_WORKSPACE_USD` (default `10`), `GATEWAY_BUDGET_WORKSPACE_TOKENS`
+      (default `off`): a decimal (up to 11 integer and 9 fraction digits) or a token count,
+      or `off`. Both `off` with a cloud model in the catalog stops the gateway at startup.
+    - `GATEWAY_BUDGET_INDEXING_USD` (default `5`), `GATEWAY_BUDGET_INDEXING_TOKENS`
+      (default `off`).
+    - `GATEWAY_BUDGET_REAPER_INTERVAL`: how often expired reservations are settled (a Go
+      duration, default `30s`).
 - Internal listener (`:8081`, private network only — never published in Compose or the
   Ingress; the public `:8080` answers `404` for `/internal/*`):
   - `/internal/health/live`, `/internal/health/ready`, and `/metrics` require no token.

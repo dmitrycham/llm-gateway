@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/budget"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/pii"
@@ -82,6 +83,10 @@ type ChatHandler struct {
 	observer AttemptObserver
 	retry    *retry.Runner
 	logger   *slog.Logger
+	// budgeter is nil when nothing reserves (WithBudget).
+	budgeter       Budgeter
+	budgetDefaults store.Limits
+	reservationTTL time.Duration
 }
 
 // NewChat returns the handler for POST /internal/v1/chat/completions.
@@ -97,6 +102,24 @@ func (h *ChatHandler) WithRetry(r *retry.Runner) *ChatHandler {
 	}
 	h.retry = r
 	return h
+}
+
+// WithBudget makes every attempt on a cloud model reserve its worst-case cost in the
+// budget of the X-Workspace-ID workspace first (spec §6.4): defaults are the limits of a
+// new period whose workspace has no limits of its own, and ttl how long a reservation
+// lives before the reaper settles it. A nil budgeter, the default, reserves nothing.
+func (h *ChatHandler) WithBudget(b Budgeter, defaults store.Limits, ttl time.Duration) *ChatHandler {
+	h.budgeter, h.budgetDefaults, h.reservationTTL = b, defaults, ttl
+	return h
+}
+
+// chatBudget is the budget state of one request.
+type chatBudget struct {
+	// gate reserves before each cloud attempt; its Reservation belongs to the attempt that
+	// runs, or that was reported last (report runs before the next gate).
+	gate *budget.Gate
+	// attempted reports that an earlier attempt of the request was made and reported.
+	attempted bool
 }
 
 // chatInput is a decoded and checked request body.
@@ -224,8 +247,23 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for i, c := range cands {
 		keys[i] = retry.Key{Provider: c.Entry.Provider, Model: c.Entry.ProviderModel}
 	}
+	cb := &chatBudget{gate: budget.NewGate(budget.Request{
+		Reserver: h.budgeter, Defaults: h.budgetDefaults, TTL: h.reservationTTL, Logger: h.logger,
+		WorkspaceID: hdr.workspaceID,
+		// ApplicationID stays invalid: internal calls have no application.
+		RequestID:   reqID,
+		Operation:   in.operation,
+		InputTokens: budget.EstimateChatInput(in.messages),
+	})}
+	// A cloud candidate reserves before each of its attempts, with max_output_tokens (always
+	// set: the contract requires it) as the output bound; a refusal moves on to the next
+	// candidate like an open breaker.
+	gate := func(ctx context.Context, n, candidate int) (func(), error) {
+		return func() { cb.gate.Release(ctx) },
+			cb.gate.Admit(ctx, n, cands[candidate].Entry, int64(in.maxOutputTokens))
+	}
 	var res provider.ChatResult
-	run, callErr := h.retry.RunRoute(callCtx, keys, func(at retry.Attempt) error {
+	run, callErr := h.retry.RunRouteGated(callCtx, keys, gate, func(at retry.Attempt) error {
 		c := cands[at.Candidate]
 		var err error
 		res, err = c.Adapter.Generate(at.Ctx, provider.ChatRequest{
@@ -239,13 +277,14 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Operation:              in.operation,
 		})
 		return err
-	}, h.report(ctx, a, cands))
+	}, h.report(ctx, a, cands, cb))
 	a.route = cands[run.Candidate]
 	a.n, a.latency = run.Attempt, run.Latency
+	a.reservation, a.err = cb.gate.Reservation(), run.Err
 	if callErr != nil {
 		deadlineHit := errors.Is(callCtx.Err(), context.DeadlineExceeded)
 		if run.Attempt == 0 {
-			notCalled(w, r, h.logger, callErr, keys[run.Candidate], deadlineHit)
+			notCalled(w, r, h.logger, callErr, keys[run.Candidate], deadlineHit, cb.attempted)
 			return
 		}
 		h.fail(w, r, a, callErr, deadlineHit)
@@ -496,9 +535,16 @@ type chatAttempt struct {
 	// promptHash covers the messages as sent, after redaction.
 	promptHash []byte
 	// usage and usageSource are the counts of a successful attempt; a failed one keeps
-	// zeros and an empty source (stored as unknown).
+	// zeros and an empty source (stored as unknown), and is charged its reserved amount
+	// when it may have been billed (budget.ChargeReserved).
 	usage       provider.Usage
 	usageSource string
+	// reservation is the attempt's budget reservation, which record settles; invalid for a
+	// local model.
+	reservation uuid.NullUUID
+	// err is the attempt's own error (retry.Result.Err, not the request's error), nil for a
+	// success. It decides what the attempt is charged.
+	err error
 }
 
 // fail answers a failed attempt, then records it. deadlineHit reports that the request's
@@ -537,11 +583,15 @@ func (h *ChatHandler) fail(w http.ResponseWriter, r *http.Request, a chatAttempt
 
 // report records a failed attempt after which the runner retries the same model or falls
 // back to the next candidate, and logs which, with the provider's status only: the text
-// of its error reply can quote the prompt.
-func (h *ChatHandler) report(ctx context.Context, a chatAttempt, cands []provider.Route) retry.RouteReport {
+// of its error reply can quote the prompt. The attempt's reservation is the gate's current
+// one: the gate of the next attempt runs only after report.
+func (h *ChatHandler) report(ctx context.Context, a chatAttempt, cands []provider.Route, cb *chatBudget,
+) retry.RouteReport {
 	return func(f retry.FailedAttempt) {
+		cb.attempted = true
 		a.route = cands[f.Candidate]
 		a.n, a.latency = f.N, f.Latency
+		a.reservation, a.err = cb.gate.Reservation(), f.Err
 		from := retry.Key{Provider: a.route.Entry.Provider, Model: a.route.Entry.ProviderModel}
 		var outcome, code string
 		if f.Next == f.Candidate {
@@ -595,6 +645,9 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 		CacheWriteTokens: store.ClampTokens(a.usage.CacheWriteTokens),
 		CacheReadTokens:  store.ClampTokens(a.usage.CacheReadTokens),
 		UsageSource:      a.usageSource,
+		ReservationID:    a.reservation,
+		// Only a reserved attempt has an amount to charge.
+		ChargeReserved: a.reservation.Valid && budget.ChargeReserved(a.err, a.usageSource),
 	}, store.AuditEvent{
 		WorkspaceID: a.workspaceID,
 		RequestID:   a.requestID,
