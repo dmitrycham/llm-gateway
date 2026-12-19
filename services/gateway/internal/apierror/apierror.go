@@ -39,6 +39,13 @@ const (
 	// CodeBudgetExceeded refuses a request whose budget period cannot reserve the attempt
 	// (spec §6.4); details.scope names the period.
 	CodeBudgetExceeded = "budget_exceeded"
+	// CodeRequestInProgress refuses a request whose idempotency key another request holds
+	// with a live lease (ADR-009).
+	CodeRequestInProgress = "request_in_progress"
+	// CodeIdempotencyKeyReuse refuses an idempotency key that was used with another request.
+	CodeIdempotencyKeyReuse = "idempotency_key_reuse"
+	// CodeNotFound is the reply of the generation lookup without a usable record.
+	CodeNotFound = "not_found"
 )
 
 // ShouldRetryHeader is read by the OpenAI SDKs instead of their status-code retry rules.

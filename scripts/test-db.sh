@@ -20,7 +20,8 @@
 # A running ai-worker is stopped first and started again at the end: its reaper would take the
 # expired jobs the queue tests set up, and its queries would fail while the tables are gone.
 # A running gateway is stopped and started again in the same way: its budget reaper would
-# settle the expired reservations the gateway reaper tests set up.
+# settle the expired reservations the gateway reaper tests set up, and its generation cleanup
+# would delete the expired generation records of the cleanup tests.
 #
 # The address, database name and password come from the running stack, not from .env:
 # Compose parses .env with its own rules (not shell), and shell variables override it.

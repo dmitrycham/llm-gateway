@@ -302,6 +302,8 @@ paths:
         rejections, `503` and `504` leave the record as a retryable failure, so they are
         never replayed. The idempotency check runs before quota and budget checks. On a replay `usage` holds
         the stored values of the original generation; this request made no model call.
+        A call with the hash headers continues after its client disconnects, until its
+        deadline, and its result is stored for the retry.
 
         **`client_metadata`** is an opaque object (the RAG source map). It is accepted only
         with `generate`, at most 16 KiB as canonical JSON (`422 validation_failed`

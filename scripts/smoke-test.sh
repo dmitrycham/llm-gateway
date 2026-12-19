@@ -255,8 +255,10 @@ SQL
   ok "gateway recorded the embed_document calls"
 }
 
-# 6. The internal chat route answers condense and generate, and records each call. Only with
-#    the mock provider, as above. The gateway.* rows stay: audit events are append-only.
+# 6. The internal chat route answers condense and generate, and records each call. generate
+#    sends the idempotency hash headers, so a retry and the lookup replay its stored answer.
+#    Only with the mock provider, as above. The gateway.* rows stay: audit events are
+#    append-only, and the generation record expires after 24 hours.
 internal_chat() {
   local operation recorded step_deadline
 
@@ -270,44 +272,60 @@ internal_chat() {
 import json, os, sys, urllib.error, urllib.request, uuid
 
 workspace_id, operation = sys.argv[1:]
+base = "http://%s:%s/internal/v1" % (
+    os.environ["AI_SERVICE_GATEWAY_HOST"],
+    os.environ["AI_SERVICE_GATEWAY_PORT"],
+)
 body = {
     "operation": operation,
     "messages": [{"role": "user", "content": "smoke test " + operation}],
     "max_output_tokens": 64,
     "temperature": 0,
 }
+headers = {
+    "Authorization": "Bearer " + os.environ["AI_SERVICE_GATEWAY_SERVICE_TOKEN"],
+    "Content-Type": "application/json",
+    "X-Workspace-ID": workspace_id,
+    "X-Request-Deadline-Ms": "10000",
+}
 if operation == "generate":
     body["client_metadata"] = {"sources": {"S1": {"title": "a < b & c", "size": 2**53 + 1}}}
-request = urllib.request.Request(
-    "http://%s:%s/internal/v1/chat/completions"
-    % (os.environ["AI_SERVICE_GATEWAY_HOST"], os.environ["AI_SERVICE_GATEWAY_PORT"]),
-    data=json.dumps(body).encode(),
-    headers={
-        "Authorization": "Bearer " + os.environ["AI_SERVICE_GATEWAY_SERVICE_TOKEN"],
-        "Content-Type": "application/json",
-        "X-Workspace-ID": workspace_id,
-        "X-Request-ID": str(uuid.uuid4()),
-        "X-Request-Deadline-Ms": "10000",
-    },
-)
-try:
-    with urllib.request.urlopen(request, timeout=15) as response:
-        status, answer = response.status, json.load(response)
-except urllib.error.HTTPError as error:
-    sys.exit("status %d: %s" % (error.code, error.read().decode()))
-want = {
-    "content": "Mock answer: smoke test " + operation,
-    "replayed": False,
-    "client_metadata": body.get("client_metadata"),
-}
-got = {name: answer.get(name) for name in want}
-if status != 200 or got != want:
-    sys.exit("status %d: want %s, got %s" % (status, want, answer))
+    headers["X-Idempotency-Key-Hash"] = os.urandom(32).hex()
+    headers["X-Idempotency-Request-Hash"] = os.urandom(32).hex()
+
+
+# A POST with data, a GET without.
+def check(name, path, data, replayed):
+    request = urllib.request.Request(
+        base + path, data=data, headers={**headers, "X-Request-ID": str(uuid.uuid4())}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            status, answer = response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        sys.exit("%s: status %d: %s" % (name, error.code, error.read().decode()))
+    want = {
+        "content": "Mock answer: smoke test " + operation,
+        "replayed": replayed,
+        "client_metadata": body.get("client_metadata"),
+    }
+    got = {field: answer.get(field) for field in want}
+    if status != 200 or got != want:
+        sys.exit("%s: status %d: want %s, got %s" % (name, status, want, answer))
+
+
+data = json.dumps(body).encode()
+check("call", "/chat/completions", data, False)
+if operation == "generate":
+    check("retry", "/chat/completions", data, True)
+    check("lookup", "/generations/lookup", None, True)
 ' "$chat_workspace" "$operation" ||
       fail "internal chat: $operation failed (docker compose logs gateway)"
     ok "gateway internal chat: $operation"
+    [[ "$operation" != generate ]] || ok "gateway replayed the stored generation on a retry and a lookup"
 
-    # The gateway writes the rows after its answer.
+    # The gateway writes the rows of a call without a key after its answer. Exactly one row for
+    # generate also proves that its retry made no model call.
     step_deadline=$((SECONDS + 15))
     while :; do
       recorded="$(
