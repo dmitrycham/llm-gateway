@@ -106,13 +106,27 @@ type chatEnv struct {
 	rec  *fakeRecorder
 	obs  *fakeObserver
 	logs *bytes.Buffer
+	// gens is the generation store of the keyed requests.
+	gens *fakeGenerations
 }
 
 func newChatEnv(entry catalog.Entry, stub *stubChat) *chatEnv {
-	e := &chatEnv{stub: stub, rec: &fakeRecorder{}, obs: &fakeObserver{}, logs: &bytes.Buffer{}}
+	return newChatEnvWith(entry, stub, nil)
+}
+
+// newChatEnvWith is newChatEnv with configure applied to the handler after the fake
+// generation store is wired.
+func newChatEnvWith(entry catalog.Entry, stub *stubChat, configure func(h *internalapi.ChatHandler)) *chatEnv {
+	e := &chatEnv{
+		stub: stub, rec: &fakeRecorder{}, obs: &fakeObserver{}, logs: &bytes.Buffer{}, gens: &fakeGenerations{},
+	}
 	logger := slog.New(slog.NewJSONHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	route := provider.Route{Entry: entry, Adapter: stub}
-	e.h = chatChain(internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second), e.rec, e.obs, logger))
+	h := internalapi.NewChat(fixedChatConfig(route, route, 10*time.Second), e.rec, e.obs, logger).WithGenerations(e.gens)
+	if configure != nil {
+		configure(h)
+	}
+	e.h = chatChain(h)
 	return e
 }
 
@@ -478,30 +492,6 @@ func TestInternalChatIdempotencyHeaders(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// Until LGW-60 nothing is stored: the same pair sent again makes a second call and is not
-// reported as a replay.
-func TestInternalChatIdempotencyNotStored(t *testing.T) {
-	e := newChatEnv(localEntry(), &stubChat{})
-	for i := range 2 {
-		req := newChatRequest(t.Context(), internalChatBody("generate", ""))
-		req.Header.Set(keyHashHeader, testKeyHash)
-		req.Header.Set(requestHashHeader, testRequestHash)
-		rr := serve(e.h, req)
-		var resp struct {
-			Replayed *bool `json:"replayed"`
-		}
-		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("request %d: decode %q: %v", i, rr.Body, err)
-		}
-		if rr.Code != http.StatusOK || resp.Replayed == nil || *resp.Replayed {
-			t.Errorf("request %d: status %d, body %s; want 200 with replayed false", i, rr.Code, rr.Body)
-		}
-	}
-	if calls, records := len(e.stub.calls()), len(e.rec.all()); calls != 2 || records != 2 {
-		t.Errorf("provider calls = %d, records = %d; want 2 and 2", calls, records)
 	}
 }
 

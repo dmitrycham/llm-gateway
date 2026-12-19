@@ -297,9 +297,32 @@ make smoke                    # scripts/smoke-test.sh
     (ADR-003), without streaming. It needs the same three headers. The gateway picks the model
     by operation; the caller cannot.
   - Idempotency on that route: `X-Idempotency-Key-Hash` and `X-Idempotency-Request-Hash` are
-    accepted only with `generate` and only together (`400 invalid_request` otherwise). Until
-    LGW-60 they are checked but **nothing is stored or replayed**, so a retry with the same key
-    makes a second model call.
+    accepted only with `generate` and only together (`400 invalid_request` otherwise). With
+    them the gateway stores the outcome in `gateway.generation_requests` (ADR-009), and a retry
+    with the same key and request hash gets:
+
+    | Record | `generate` | `GET /internal/v1/generations/lookup` |
+    | --- | --- | --- |
+    | completed | `200`, stored result, `replayed: true` | the same |
+    | final failure (`provider_error`) | the stored `502` | the same |
+    | still running | `409 request_in_progress` + `Retry-After` (1-5 s) | the same |
+    | none, retryable failure, ended lease | runs the call | `404 not_found` |
+    | another request hash | `422 idempotency_key_reuse` | the same |
+
+    - The lookup needs the same three headers and both hash headers. A replay and a lookup call
+      no provider, reserve no budget and write no usage or audit row, so they also work with an
+      exhausted budget or an open circuit breaker.
+    - A running call holds a lease: the time left until its deadline plus 30 s. After that a
+      retry takes the record over, and the late result of the old call is dropped. Records live
+      24 hours; an expired one counts as absent, and a cleanup deletes it (every 10 minutes).
+    - A keyed call goes on when its client disconnects, until the request deadline, and its
+      result is stored for the retry. Without the headers the provider call is cancelled.
+    - A keyed call stores the result first (one transaction with the usage row, the audit event
+      and the budget settlement) and replies second. If that write fails, the paid answer is
+      still returned, with an error in the log, and a retry after the lease pays again.
+    - This is not "paid at most once": a crash between the provider's answer and the commit
+      loses the answer, and two calls can run at once after a lease has ended. `condense` and
+      embeddings are never stored.
   - Gateway env vars for the internal listener:
     - `GATEWAY_SERVICE_TOKEN`: static bearer token for `/internal/v1/*` (required in Compose;
       in k3s, mounted from Secret `llm-gateway-service-token`, key `token`).

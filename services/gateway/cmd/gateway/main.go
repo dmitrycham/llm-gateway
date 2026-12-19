@@ -1,12 +1,13 @@
 // Command gateway is the AI Gateway service.
 //
 // It serves the health probes, the Prometheus /metrics and the service-token API
-// (POST /internal/v1/embeddings and /internal/v1/chat/completions) on the internal listener
-// (:8081), and the OpenAI-compatible public listener (:8080, gateway.yaml). The public
-// listener authenticates application API keys and serves POST /v1/chat/completions, as
-// JSON or as an SSE stream. At startup it also loads the model catalog, builds the
-// provider adapters and resolves the models of the internal operations, so a bad config
-// fails at once.
+// (POST /internal/v1/embeddings and /internal/v1/chat/completions, and GET
+// /internal/v1/generations/lookup) on the internal listener (:8081), and the
+// OpenAI-compatible public listener (:8080, gateway.yaml). The public listener authenticates
+// application API keys and serves POST /v1/chat/completions, as JSON or as an SSE stream. At
+// startup it also loads the model catalog, builds the provider adapters and resolves the
+// models of the internal operations, so a bad config fails at once. Two background loops
+// settle expired budget reservations and delete expired generation records.
 //
 // `gateway issue-key` creates a dev API key instead (issuekey.go), and `gateway budget
 // set|show` sets and shows budget limits (budget.go).
@@ -26,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -49,6 +51,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/routing"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/sweep"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/telemetry"
 )
 
@@ -62,10 +65,15 @@ const (
 	// reservation: every attempt ends by its request's deadline, and its usage row follows
 	// within seconds, so the reaper never settles the reservation of a live attempt.
 	reservationMargin = 60 * time.Second
+	// Expired generation records are deleted this often (spec §10), in batches of
+	// generationCleanupBatch. They already count as absent, so the cleanup only frees space.
+	generationCleanupInterval = 10 * time.Minute
+	generationCleanupBatch    = 100
 	// Route patterns; also used as the bounded route labels in metrics.
 	chatRoute         = "POST /v1/chat/completions"
 	embeddingsRoute   = "POST /internal/v1/embeddings"
 	internalChatRoute = "POST /internal/v1/chat/completions"
+	lookupRoute       = "GET /internal/v1/generations/lookup"
 	// claudeAlias is the alias of the embedded Claude entry (catalog/anthropic.json), whose
 	// model GATEWAY_ANTHROPIC_MODEL replaces.
 	claudeAlias = "claude"
@@ -373,20 +381,27 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 		"workspace_tokens", tokensName(cfg.BudgetWorkspace.Tokens),
 		"indexing_usd", limitName(cfg.BudgetIndexing.USD), "indexing_tokens", tokensName(cfg.BudgetIndexing.Tokens),
 		"reservation_ttl", reservationTTL.String(), "reaper_interval", cfg.BudgetReaperInterval.String())
-	// Settles the reservations of killed requests; it only logs while PostgreSQL is down. It
-	// stops with ctx, the signal context, so the drain does not wait for it: a reap
-	// transaction is short, and one cut off rolls back and runs again later. The deferred
-	// stop runs before db.Close (deferred earlier), which would otherwise wait for the
-	// reaper's connection.
-	reaperCtx, stopReaper := context.WithCancel(ctx)
-	reaperDone := make(chan struct{})
-	go func() {
-		defer close(reaperDone)
-		budget.RunReaper(reaperCtx, db, cfg.BudgetReaperInterval, logger)
-	}()
+	// The reaper settles the reservations of killed requests, and the cleanup deletes expired
+	// generation records; they only log while PostgreSQL is down. They stop with ctx, the
+	// signal context, so the drain does not wait for them: their transactions are short, and
+	// one cut off rolls back and runs again later. The deferred stop runs before db.Close
+	// (deferred earlier), which would otherwise wait for their connections.
+	sweepCtx, stopSweeps := context.WithCancel(ctx)
+	var sweeps sync.WaitGroup
+	sweeps.Go(func() { budget.RunReaper(sweepCtx, db, cfg.BudgetReaperInterval, logger) })
+	sweeps.Go(func() {
+		sweep.Run(sweepCtx, sweep.Job{
+			Interval: generationCleanupInterval,
+			Batch:    generationCleanupBatch,
+			Do:       db.DeleteExpiredGenerations,
+			DoneMsg:  "expired generation records deleted",
+			ErrorMsg: "expired generation records not deleted",
+			Logger:   logger,
+		})
+	})
 	defer func() {
-		stopReaper()
-		<-reaperDone
+		stopSweeps()
+		sweeps.Wait()
 	}()
 	internalRoutes := map[string]http.Handler{
 		embeddingsRoute: internalapi.NewEmbeddings(embedder, internalapi.EmbeddingConfig{
@@ -397,7 +412,8 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 			MaxDeadline:  cfg.MaxDeadline,
 		}, db, m, logger).WithRetry(retrier),
 		internalChatRoute: internalapi.NewChat(chatCfg, db, m, logger).WithRetry(retrier).
-			WithBudget(db, cfg.BudgetWorkspace, reservationTTL),
+			WithBudget(db, cfg.BudgetWorkspace, reservationTTL).WithGenerations(db),
+		lookupRoute: internalapi.NewLookup(db, cfg.MaxDeadline, logger),
 	}
 	internalSrv := newServer(internalHandlerWithDrain(
 		health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), internalRoutes, cfg.ServiceToken, m,
@@ -424,8 +440,10 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	logger.Info("shutting down", "delay", cfg.ShutdownDelay.String())
 
 	// A chat request may run up to MaxDeadline, then writes its reply or the rest of its
-	// stream (at most 2s past its deadline) and its usage row (at most 2s). Cutting it off
-	// would drop the row of a call the provider may bill, so drain for that long.
+	// stream (at most 2s past its deadline) and its usage row (at most 2s); a keyed generate
+	// stores its result with the row first and replies second, also after its client has
+	// left. Cutting it off would drop the row of a call the provider may bill, so drain for
+	// that long.
 	// The grace period (Compose stop_grace_period, Kubernetes
 	// terminationGracePeriodSeconds) must stay above the sum of the pause (ShutdownDelay),
 	// the drain, internalShutdownTimeout and the trace flush.

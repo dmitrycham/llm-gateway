@@ -35,7 +35,8 @@ const (
 	// maxEcho bounds the client strings that error messages repeat.
 	maxEcho = 64
 	// Together these stay within the 5s that shutdown drains beyond GATEWAY_MAX_DEADLINE
-	// (cmd/gateway).
+	// (cmd/gateway). A keyed generate writes first (generationTimeout) and replies second, so
+	// a slow database can cost it the reply at shutdown, never the stored result.
 	usageWriteTimeout = 2 * time.Second
 	replyWriteTimeout = 2 * time.Second
 )
@@ -313,11 +314,15 @@ func notCalled(w http.ResponseWriter, r *http.Request, logger *slog.Logger, call
 		logger.DebugContext(r.Context(), "client gone before the next provider attempt", "request_id", reqID)
 		return
 	}
+	writeFailure(w, r, mapNotCalled(callErr, key.Provider, deadlineHit, attempted))
+}
+
+// mapNotCalled maps the error of a request that ended without an attempt to record.
+func mapNotCalled(callErr error, providerName string, deadlineHit, attempted bool) mapped {
 	if m, ok := mapBudgetError(callErr, attempted); ok {
-		writeFailure(w, r, m)
-		return
+		return m
 	}
-	writeFailure(w, r, mapError(asProviderError(callErr, key.Provider), deadlineHit))
+	return mapError(asProviderError(callErr, providerName), deadlineHit)
 }
 
 // mapBudgetError maps a refusal of the budget gate (budget.Gate.Admit) to its gateway.yaml
@@ -337,16 +342,21 @@ func mapBudgetError(err error, attempted bool) (mapped, bool) {
 		}, true
 	}
 	if _, ok := errors.AsType[*budget.UnavailableError](err); ok {
-		return mapped{
-			status: http.StatusServiceUnavailable,
-			body: apierror.Error{
-				Message: "A required dependency is unavailable", Type: apierror.TypeAPI,
-				Code: apierror.CodeDependencyUnavailable, Retryable: !attempted,
-				Details: map[string]any{"dependency": "postgres"},
-			},
-		}, true
+		return postgresUnavailable(!attempted), true
 	}
 	return mapped{}, false
+}
+
+// postgresUnavailable is the 503 dependency_unavailable reply.
+func postgresUnavailable(retryable bool) mapped {
+	return mapped{
+		status: http.StatusServiceUnavailable,
+		body: apierror.Error{
+			Message: "A required dependency is unavailable", Type: apierror.TypeAPI,
+			Code: apierror.CodeDependencyUnavailable, Retryable: retryable,
+			Details: map[string]any{"dependency": "postgres"},
+		},
+	}
 }
 
 // attemptNumber is the attempt column value; an unset number counts as the first.

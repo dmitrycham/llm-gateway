@@ -17,6 +17,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/sweep"
 )
 
 // Overheads of the input estimate, in tokens: role and framing tokens that the provider
@@ -223,33 +224,12 @@ const reapBatch = 100
 // not 0, and every error; an error ends the pass, and the next interval tries again, so a
 // database that is down only fills the log.
 func RunReaper(ctx context.Context, r Reaper, interval time.Duration, logger *slog.Logger) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		reapOnce(ctx, r, logger)
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
-// reapOnce reaps batches until one comes back short, ctx ends or a batch fails.
-func reapOnce(ctx context.Context, r Reaper, logger *slog.Logger) {
-	for ctx.Err() == nil {
-		n, err := r.ReapExpiredReservations(ctx, reapBatch)
-		if err != nil {
-			if ctx.Err() == nil {
-				logger.ErrorContext(ctx, "budget reservations not reaped", "error", err)
-			}
-			return
-		}
-		if n > 0 {
-			logger.InfoContext(ctx, "expired budget reservations settled", "count", n)
-		}
-		if n < reapBatch {
-			return
-		}
-	}
+	sweep.Run(ctx, sweep.Job{
+		Interval: interval,
+		Batch:    reapBatch,
+		Do:       r.ReapExpiredReservations,
+		DoneMsg:  "expired budget reservations settled",
+		ErrorMsg: "budget reservations not reaped",
+		Logger:   logger,
+	})
 }

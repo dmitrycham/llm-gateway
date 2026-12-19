@@ -262,16 +262,21 @@ func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) (uuid.UUID, 
 // in the same transaction (settleAndInsertUsage).
 func (s *Store) RecordAttempt(ctx context.Context, u UsageEvent, a AuditEvent) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		usageID, err := settleAndInsertUsage(ctx, tx, u)
-		if err != nil {
-			return err
-		}
-		return insertAuditEvent(ctx, tx, a, uuid.NullUUID{UUID: usageID, Valid: true})
+		return recordAttempt(ctx, tx, u, a)
 	})
 	if err != nil {
 		return fmt.Errorf("store: record attempt: %w", err)
 	}
 	return nil
+}
+
+// recordAttempt is the body of RecordAttempt inside tx; FinishGeneration shares it.
+func recordAttempt(ctx context.Context, tx pgx.Tx, u UsageEvent, a AuditEvent) error {
+	usageID, err := settleAndInsertUsage(ctx, tx, u)
+	if err != nil {
+		return err
+	}
+	return insertAuditEvent(ctx, tx, a, uuid.NullUUID{UUID: usageID, Valid: true})
 }
 
 // InsertAuditEvent stores an audit event without a usage row: a request that a policy

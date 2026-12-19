@@ -33,20 +33,11 @@ const (
 	OperationGenerate = "generate"
 )
 
-// Idempotency headers (ADR-009). They are checked, but nothing is stored or replayed until
-// LGW-60.
-const (
-	IdempotencyKeyHashHeader     = "X-Idempotency-Key-Hash"
-	IdempotencyRequestHashHeader = "X-Idempotency-Request-Hash"
-)
-
 const (
 	// maxChatBodyBytes caps a chat request body, as on the public route.
 	maxChatBodyBytes = 1 << 20
 	// maxMetadataBytes caps client_metadata as canonical JSON (ADR-009).
 	maxMetadataBytes = 16 << 10
-	// sha256HexLen is the length of a SHA-256 in hex (gateway.yaml Sha256Hex).
-	sha256HexLen = 64
 )
 
 // The request schemas are closed: any other field is an error.
@@ -76,7 +67,9 @@ type ChatConfig struct {
 }
 
 // ChatHandler serves POST /internal/v1/chat/completions: provider attempts through the
-// retry runner, with the fallback to the next candidate before any reply.
+// retry runner, with the fallback to the next candidate before any reply. A generate with
+// the idempotency headers claims its generation record first, and replays the stored outcome
+// of an earlier request (ADR-009).
 type ChatHandler struct {
 	cfg      ChatConfig
 	recorder AttemptRecorder
@@ -87,6 +80,8 @@ type ChatHandler struct {
 	budgeter       Budgeter
 	budgetDefaults store.Limits
 	reservationTTL time.Duration
+	// generations is nil when no store is wired (WithGenerations).
+	generations GenerationStore
 }
 
 // NewChat returns the handler for POST /internal/v1/chat/completions.
@@ -113,6 +108,13 @@ func (h *ChatHandler) WithBudget(b Budgeter, defaults store.Limits, ttl time.Dur
 	return h
 }
 
+// WithGenerations sets the store of the keyed generate requests. Without one, a request
+// with the idempotency headers is a wiring bug and gets a 503: the key is never ignored.
+func (h *ChatHandler) WithGenerations(g GenerationStore) *ChatHandler {
+	h.generations = g
+	return h
+}
+
 // chatBudget is the budget state of one request.
 type chatBudget struct {
 	// gate reserves before each cloud attempt; its Reservation belongs to the attempt that
@@ -128,19 +130,16 @@ type chatInput struct {
 	messages        []provider.Message
 	maxOutputTokens int
 	temperature     *float64
-	// metadata is the caller's client_metadata, byte for byte; nil when absent.
+	// metadata is the caller's client_metadata in canonical form: the same values, without
+	// the whitespace, escapes, key order and duplicate keys of the body; nil when absent.
 	metadata json.RawMessage
 }
 
 type chatResponse struct {
-	Content      string            `json:"content"`
-	FinishReason string            `json:"finish_reason"`
-	Provider     string            `json:"provider"`
-	Model        string            `json:"model"`
-	Usage        chatUsageResponse `json:"usage"`
-	UsageSource  string            `json:"usage_source"`
-	LatencyMs    int64             `json:"latency_ms"`
-	Replayed     bool              `json:"replayed"`
+	generationResult
+
+	LatencyMs int64 `json:"latency_ms"`
+	Replayed  bool  `json:"replayed"`
 	// ClientMetadata is raw, so large numbers keep their value.
 	ClientMetadata json.RawMessage `json:"client_metadata,omitempty"`
 	RequestID      string          `json:"request_id"`
@@ -164,7 +163,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		apierror.Write(w, r, http.StatusBadRequest, *e)
 		return
 	}
-	idempotent, e := checkIdempotencyHeaders(r.Header)
+	hashes, e := checkIdempotencyHeaders(r.Header)
 	if e != nil {
 		apierror.Write(w, r, http.StatusBadRequest, *e)
 		return
@@ -212,10 +211,40 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if idempotent && in.operation == OperationCondense {
+	if hashes != nil && in.operation == OperationCondense {
 		apierror.Write(w, r, http.StatusBadRequest, *invalid(IdempotencyKeyHashHeader,
 			"Idempotency headers are only allowed with operation generate"))
 		return
+	}
+
+	deadline := arrived.at.Add(hdr.budget)
+	callParent := ctx
+	if hashes != nil {
+		// A keyed call survives a client that leaves: it runs until the request deadline and
+		// its result is stored, so a retry replays it. http.Server.Shutdown waits for this
+		// handler also when its client has left, and the call still ends by the deadline, so
+		// the shutdown's drain budget (cmd/gateway) is unchanged.
+		callParent = context.WithoutCancel(ctx)
+	}
+	callCtx, cancel := context.WithDeadline(callParent, deadline)
+	defer cancel()
+
+	// The claim comes before the redaction, the budget gate and the breaker, so a stored
+	// answer is replayed whatever their state.
+	var claim *generationClaim
+	if hashes != nil {
+		if ctx.Err() != nil || callCtx.Err() != nil {
+			beforeCall(w, r, h.logger, "client gone before the generation claim")
+			return
+		}
+		claim = h.claim(callCtx, w, r, hashes.generationKey(hdr.workspaceID), generationCaller{
+			workspaceID: hdr.workspaceID, arrived: arrived.at, deadline: deadline, logger: h.logger,
+		})
+		if claim == nil {
+			return
+		}
+		// Also on a panic: the record must not stay processing until its lease ends.
+		defer h.release(ctx, claim)
 	}
 
 	// An internal call has no application and so no pii_mode: a request that may reach a
@@ -226,9 +255,10 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		in.messages, redactions = pii.Redact(in.messages)
 	}
 
-	callCtx, cancel := context.WithDeadline(ctx, arrived.at.Add(hdr.budget))
-	defer cancel()
-	if callCtx.Err() != nil {
+	if ctx.Err() != nil || callCtx.Err() != nil {
+		// Nothing was paid yet. Released before the reply, so a retry right after it can claim
+		// the key.
+		h.release(ctx, claim)
 		beforeCall(w, r, h.logger, "client gone before the internal chat call")
 		return
 	}
@@ -284,17 +314,21 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if callErr != nil {
 		deadlineHit := errors.Is(callCtx.Err(), context.DeadlineExceeded)
 		if run.Attempt == 0 {
+			if claim != nil {
+				m := mapNotCalled(callErr, keys[run.Candidate].Provider, deadlineHit, cb.attempted)
+				if !h.finish(w, r, claim, failureOutcome(m), nil) {
+					return
+				}
+			}
 			notCalled(w, r, h.logger, callErr, keys[run.Candidate], deadlineHit, cb.attempted)
 			return
 		}
-		h.fail(w, r, a, callErr, deadlineHit)
+		h.fail(w, r, a, callErr, deadlineHit, claim)
 		return
 	}
 	a.usage, a.usageSource = res.Usage, res.UsageSource
 
-	// Reply first: the usage and audit write must not delay an answer that is already paid for.
-	limitWrite(w)
-	writeJSON(w, http.StatusOK, chatResponse{
+	result := generationResult{
 		Content:      res.Content,
 		FinishReason: res.FinishReason,
 		Provider:     res.Provider,
@@ -307,47 +341,133 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			CacheWriteTokens: res.Usage.CacheWriteTokens,
 			CacheReadTokens:  res.Usage.CacheReadTokens,
 		},
-		UsageSource:    res.UsageSource,
-		LatencyMs:      time.Since(arrived.at).Milliseconds(),
-		ClientMetadata: in.metadata,
-		RequestID:      reqID,
+		UsageSource: res.UsageSource,
+	}
+	if claim != nil {
+		// Store first, reply second: the caller must never hold an answer that a retry cannot
+		// replay, and a retry right after the reply must not get a 409.
+		rec := h.observe(ctx, a, store.OutcomeSuccess, "")
+		if !h.finish(w, r, claim, successOutcome(result, in.metadata), &rec) {
+			return
+		}
+		if ctx.Err() != nil {
+			h.logger.DebugContext(ctx, "client gone during the internal chat call", "request_id", reqID)
+			return
+		}
+	}
+
+	// Without a key the reply comes first: the usage and audit write must not delay an answer
+	// that is already paid for.
+	limitWrite(w)
+	writeJSON(w, http.StatusOK, chatResponse{
+		generationResult: result,
+		LatencyMs:        time.Since(arrived.at).Milliseconds(),
+		ClientMetadata:   in.metadata,
+		RequestID:        reqID,
 	})
 	flush(w)
-	h.record(ctx, a, store.OutcomeSuccess, "")
+	if claim == nil {
+		h.record(ctx, a, store.OutcomeSuccess, "")
+	}
 }
 
-// checkIdempotencyHeaders applies the rules that do not depend on the body, and reports
-// whether the pair was sent. It reads Values, not Get, so an empty or repeated header does
-// not pass as absent. Errors never repeat a value.
-func checkIdempotencyHeaders(header http.Header) (bool, *apierror.Error) {
-	key, request := header.Values(IdempotencyKeyHashHeader), header.Values(IdempotencyRequestHashHeader)
-	if len(key) == 0 && len(request) == 0 {
-		return false, nil
-	}
-	const pairMsg = IdempotencyKeyHashHeader + " and " + IdempotencyRequestHashHeader + " must be sent together"
-	if len(request) == 0 {
-		return false, invalid(IdempotencyRequestHashHeader, pairMsg)
-	}
-	if len(key) == 0 {
-		return false, invalid(IdempotencyKeyHashHeader, pairMsg)
-	}
-	if e := checkHashHeader(IdempotencyKeyHashHeader, key); e != nil {
-		return false, e
-	}
-	if e := checkHashHeader(IdempotencyRequestHashHeader, request); e != nil {
-		return false, e
-	}
-	return true, nil
+// generationClaim is the claimed record of one keyed request.
+type generationClaim struct {
+	lease  store.GenerationLease
+	caller generationCaller
+	// finished reports that a finish was attempted, so release does nothing. A finish that
+	// failed is not repeated: its COMMIT may have succeeded with only the reply lost, and the
+	// attempt would be recorded twice.
+	finished bool
 }
 
-func checkHashHeader(name string, values []string) *apierror.Error {
-	if len(values) > 1 {
-		return invalid(name, "Header "+name+" must be sent once")
+// claim claims the generation record of a keyed request. It returns nil when it has
+// answered the request itself: with the existing record, or because the claim failed.
+// callCtx has the request deadline but outlives the client, so a disconnect does not cut
+// off a claim that may already be committed.
+func (h *ChatHandler) claim(callCtx context.Context, w http.ResponseWriter, r *http.Request,
+	key store.GenerationKey, caller generationCaller,
+) *generationClaim {
+	if h.generations == nil {
+		h.logger.ErrorContext(callCtx, "idempotency headers without a generation store",
+			"request_id", requestid.FromContext(callCtx))
+		writeStoreUnavailable(w, r)
+		return nil
 	}
-	if len(values[0]) != sha256HexLen || strings.Trim(values[0], "0123456789abcdef") != "" {
-		return invalid(name, "Header "+name+" must be a SHA-256 as 64 lowercase hex characters")
+	ctx, cancel := context.WithTimeout(callCtx, generationTimeout)
+	defer cancel()
+	lease, existing, err := h.generations.ClaimGeneration(ctx, key, time.Until(caller.deadline)+leaseGrace)
+	switch {
+	case err != nil:
+		caller.storeFailed(w, r, "generation claim failed", err)
+		return nil
+	case existing != nil:
+		caller.replay(w, r, *existing)
+		return nil
 	}
-	return nil
+	return &generationClaim{lease: *lease, caller: caller}
+}
+
+// finish stores the outcome of a claimed request with its last attempt, nil when there is
+// none to record, and reports whether the caller may send its own reply. It returns false
+// when the lease was lost: the own outcome is dropped, and finish has answered with the
+// record of the new holder. The write outlives the client and the request deadline.
+//
+// A failed write is only logged: the answer is already paid for, so it is still returned.
+// The record stays processing until its lease ends, and a retry after that pays again. The
+// reaper settles the reservation of an attempt that was not recorded.
+func (h *ChatHandler) finish(w http.ResponseWriter, r *http.Request, c *generationClaim,
+	o store.GenerationOutcome, attempt *store.AttemptRecord,
+) bool {
+	ctx := r.Context()
+	reqID := requestid.FromContext(ctx)
+	c.finished = true
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationTimeout)
+	defer cancel()
+	committed, err := h.generations.FinishGeneration(fctx, c.lease, o, attempt)
+	if err != nil {
+		h.logger.ErrorContext(ctx, "generation outcome and attempt not stored", "request_id", reqID, "error", err)
+		return true
+	}
+	if committed {
+		return true
+	}
+
+	h.logger.WarnContext(ctx, "generation lease lost, outcome dropped", "request_id", reqID)
+	if ctx.Err() != nil {
+		return false
+	}
+	lctx, cancelLookup := context.WithTimeout(ctx, generationTimeout)
+	defer cancelLookup()
+	g, err := h.generations.LookupGeneration(lctx, c.lease.Key)
+	switch {
+	case err == nil:
+		c.caller.replay(w, r, g)
+	case errors.Is(err, store.ErrGenerationNotFound):
+		// The new holder has failed, or the record is gone: the key is free for a retry.
+		writeInProgress(w, r, 0)
+	default:
+		c.caller.storeFailed(w, r, "generation lookup failed", err)
+	}
+	return false
+}
+
+// release gives up a claim without a finish, as a retryable failure, so a retry can claim
+// the key at once. It does nothing without a claim or after a finish. A failure is only
+// logged: the lease then ends by itself.
+func (h *ChatHandler) release(ctx context.Context, c *generationClaim) {
+	if c == nil || c.finished {
+		return
+	}
+	c.finished = true
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationTimeout)
+	defer cancel()
+	if _, err := h.generations.FinishGeneration(fctx, c.lease, store.GenerationOutcome{
+		ErrorCode: apierror.CodeProviderUnavailable, Retryable: true,
+	}, nil); err != nil {
+		h.logger.ErrorContext(ctx, "generation claim not released",
+			"request_id", requestid.FromContext(ctx), "error", err)
+	}
 }
 
 // decodeChatRequest checks the field rules of InternalChatRequest. Every error is a 422. An
@@ -384,10 +504,9 @@ func decodeChatRequest(raw map[string]json.RawMessage) (chatInput, *apierror.Err
 			return chatInput{}, validationFailed("client_metadata",
 				"client_metadata is only allowed with operation generate", nil)
 		}
-		if e := checkClientMetadata(v); e != nil {
+		if in.metadata, e = checkClientMetadata(v); e != nil {
 			return chatInput{}, e
 		}
-		in.metadata = v
 	}
 	return in, nil
 }
@@ -492,27 +611,30 @@ func isInteger(s string) bool {
 	return shift+trailingZeros >= len(fraction)
 }
 
-// checkClientMetadata checks the type and the canonical size of client_metadata. The
-// caller's whitespace and escapes do not count: the value is decoded and encoded again.
-func checkClientMetadata(v json.RawMessage) *apierror.Error {
+// checkClientMetadata checks the type and the canonical size of client_metadata, and
+// returns the canonical bytes it measured: the value decoded and encoded again, so the
+// caller's whitespace, escapes and duplicate keys do not count. Only these bytes are
+// returned and stored, so nothing beyond the limit gets past it.
+func checkClientMetadata(v json.RawMessage) (json.RawMessage, *apierror.Error) {
 	const name = "client_metadata"
 	dec := json.NewDecoder(bytes.NewReader(v))
 	dec.UseNumber()
 	var obj map[string]any
 	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return validationFailed(name, name+" must be an object", nil)
+		return nil, validationFailed(name, name+" must be an object", nil)
 	}
-	var canonical bytes.Buffer
-	enc := json.NewEncoder(&canonical)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(obj); err != nil {
-		return validationFailed(name, name+" must be an object", nil)
+		return nil, validationFailed(name, name+" must be an object", nil)
 	}
 	// Encode adds a newline that is not part of the value.
-	if canonical.Len()-1 > maxMetadataBytes {
-		return validationFailed(name, name+" exceeds 16 KiB", map[string]any{"max_bytes": maxMetadataBytes})
+	canonical := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if len(canonical) > maxMetadataBytes {
+		return nil, validationFailed(name, name+" exceeds 16 KiB", map[string]any{"max_bytes": maxMetadataBytes})
 	}
-	return nil
+	return canonical, nil
 }
 
 // chatAttempt is what the usage row, the audit event and the log line need about one
@@ -547,9 +669,12 @@ type chatAttempt struct {
 	err error
 }
 
-// fail answers a failed attempt, then records it. deadlineHit reports that the request's
-// own time budget ran out during the call.
-func (h *ChatHandler) fail(w http.ResponseWriter, r *http.Request, a chatAttempt, callErr error, deadlineHit bool) {
+// fail answers a failed attempt, then records it; with a claim (a keyed request) it stores
+// the attempt and the failure first. deadlineHit reports that the request's own time budget
+// ran out during the call.
+func (h *ChatHandler) fail(w http.ResponseWriter, r *http.Request, a chatAttempt, callErr error,
+	deadlineHit bool, claim *generationClaim,
+) {
 	ctx := r.Context()
 	pe := asProviderError(callErr, a.route.Entry.Provider)
 	m := mapError(pe, deadlineHit)
@@ -564,21 +689,30 @@ func (h *ChatHandler) fail(w http.ResponseWriter, r *http.Request, a chatAttempt
 		attrs = append(attrs, "error", callErr)
 	}
 
-	if ctx.Err() != nil {
+	gone := ctx.Err() != nil
+	outcome, code := store.OutcomeError, string(m.code)
+	if gone {
 		// Nobody reads a reply, but the attempt may still be billed. A real provider failure
 		// that raced the disconnect keeps its own code.
 		h.logger.DebugContext(ctx, "client gone during the internal chat call", attrs...)
 		if pe.Class == provider.ClassCancelled || errors.Is(callErr, context.Canceled) {
-			h.record(ctx, a, store.OutcomeCancelled, string(provider.ClassCancelled))
-		} else {
-			h.record(ctx, a, store.OutcomeError, string(m.code))
+			outcome, code = store.OutcomeCancelled, string(provider.ClassCancelled)
+		}
+	} else {
+		h.logger.WarnContext(ctx, "internal chat attempt failed", attrs...)
+	}
+
+	if claim != nil {
+		rec := h.observe(ctx, a, outcome, code)
+		if h.finish(w, r, claim, failureOutcome(m), &rec) && ctx.Err() == nil {
+			writeFailure(w, r, m)
 		}
 		return
 	}
-
-	h.logger.WarnContext(ctx, "internal chat attempt failed", attrs...)
-	writeFailure(w, r, m)
-	h.record(ctx, a, store.OutcomeError, string(m.code))
+	if !gone {
+		writeFailure(w, r, m)
+	}
+	h.record(ctx, a, outcome, code)
 }
 
 // report records a failed attempt after which the runner retries the same model or falls
@@ -608,6 +742,13 @@ func (h *ChatHandler) report(ctx context.Context, a chatAttempt, cands []provide
 // record logs the attempt, counts it in the metrics and stores its usage row and audit
 // event.
 func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorCode string) {
+	rec := h.observe(ctx, a, outcome, errorCode)
+	storeAttempt(ctx, h.recorder, h.logger, rec.Usage, rec.Audit)
+}
+
+// observe logs the attempt, counts it in the metrics and builds its usage row and audit
+// event, which record or finish stores. It is called exactly once per attempt.
+func (h *ChatHandler) observe(ctx context.Context, a chatAttempt, outcome, errorCode string) store.AttemptRecord {
 	entry := a.route.Entry
 	ms := min(a.latency.Milliseconds(), math.MaxInt32)
 	attrs := []any{
@@ -628,7 +769,7 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 		h.observer.ObserveAttempt(entry.Alias, entry.Provider, result, a.latency)
 	}
 
-	storeAttempt(ctx, h.recorder, h.logger, store.UsageEvent{
+	usage := store.UsageEvent{
 		WorkspaceID: a.workspaceID,
 		// ApplicationID is NULL for internal calls (gateway.llm_usage_events).
 		RequestID:        a.requestID,
@@ -648,7 +789,8 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 		ReservationID:    a.reservation,
 		// Only a reserved attempt has an amount to charge.
 		ChargeReserved: a.reservation.Valid && budget.ChargeReserved(a.err, a.usageSource),
-	}, store.AuditEvent{
+	}
+	audit := store.AuditEvent{
 		WorkspaceID: a.workspaceID,
 		RequestID:   a.requestID,
 		Operation:   a.operation,
@@ -664,5 +806,6 @@ func (h *ChatHandler) record(ctx context.Context, a chatAttempt, outcome, errorC
 		Outcome:      outcome,
 		ErrorCode:    errorCode,
 		PromptSHA256: a.promptHash,
-	})
+	}
+	return store.AttemptRecord{Usage: usage, Audit: audit}
 }

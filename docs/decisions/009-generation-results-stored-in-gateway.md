@@ -35,7 +35,8 @@ The Go Gateway stores generation results in PostgreSQL, in its own schema, in
   same question.
 - External clients may send `Idempotency-Key` on `POST /v1/chat/completions`. The
   gateway scopes it by the application of the API key and hashes the canonical JSON
-  body as the request hash.
+  body as the request hash. The public route follows in its own ticket: LGW-60 built the
+  store and the internal routes, and until then the public header is rejected with `400`.
 - The record is found by `(workspace_id, idem_hash)`. `workspace_id` comes from the
   verified caller (API key or service token), never from the request body alone.
 
@@ -106,17 +107,34 @@ INSERT INTO gateway.generation_requests AS g
 VALUES ($1, $2, $3, 'processing', gen_random_uuid(), now() + $4::interval,
         1, now() + interval '24 hours')
 ON CONFLICT (workspace_id, idem_hash) DO UPDATE
-SET state       = 'processing',
-    lease_token = gen_random_uuid(),
-    lease_until = now() + $4::interval,
-    attempts    = g.attempts + 1
-WHERE g.request_hash = EXCLUDED.request_hash
-  AND ((g.state = 'failed' AND g.retryable)
-    OR (g.state = 'processing' AND g.lease_until < now()))
+SET request_hash    = EXCLUDED.request_hash,
+    state           = 'processing',
+    retryable       = false,
+    lease_token     = EXCLUDED.lease_token,
+    lease_until     = EXCLUDED.lease_until,
+    result          = NULL,
+    client_metadata = NULL,
+    error_code      = NULL,
+    attempts        = CASE WHEN g.expires_at <= now() THEN 1 ELSE g.attempts + 1 END,
+    created_at      = CASE WHEN g.expires_at <= now() THEN now() ELSE g.created_at END,
+    expires_at      = CASE WHEN g.expires_at <= now() THEN EXCLUDED.expires_at
+                           ELSE g.expires_at END
+WHERE (g.state <> 'processing' OR g.lease_until <= now())
+  AND (g.expires_at <= now()
+    OR (g.request_hash = EXCLUDED.request_hash
+      AND (g.state = 'processing' OR (g.state = 'failed' AND g.retryable))))
 RETURNING lease_token;
--- 0 rows → read the record: other request_hash → 422;
---          completed → stored result; processing → 409; final failure → stored error
+-- 0 rows → read the record in the same transaction (the conflict has locked it):
+--          other request_hash → 422; completed → stored result; processing → 409;
+--          final failure → stored error
 ```
+
+An expired record counts as absent in the claim and in the lookup, whatever its request
+hash, unless it has a live lease. Expiry then does not depend on when the cleanup runs.
+
+`result` and `client_metadata` are `json` columns, not `jsonb`: `jsonb` rejects the escape
+`\u0000`, which is valid in both values, so an already paid answer could fail to store. The
+gateway never queries inside them.
 
 **Rules.**
 
@@ -125,10 +143,16 @@ RETURNING lease_token;
   lease does not save its result.
 - The result, the budget settlement and the usage records of the attempt are written
   in **one transaction**. They are all in the gateway database.
-- The lease covers the request deadline plus a short grace period. The exact default
-  goes to spec §10.
-- TTL is 24 hours, the same as the idempotency key in the Go API. A periodic job
-  deletes expired records, but never a record with a live lease:
+- The result is stored before the reply is sent, so a caller never holds an answer that a
+  retry cannot replay. If that transaction fails, the paid answer is still returned and
+  the record stays `processing` until its lease ends.
+- The lease is the time left until the request deadline plus 30 seconds (spec §10).
+  `Retry-After` on a `409` is the lease time left in whole seconds, rounded up, between 1
+  and 5: a running call usually ends long before its lease does.
+- A keyed call survives a client disconnect: it runs until the request deadline, and its
+  result is stored, so the retry replays it. A call without the hash headers is cancelled.
+- TTL is 24 hours, the same as the idempotency key in the Go API. A periodic job (every
+  10 minutes) deletes expired records, but never a record with a live lease:
   `expires_at <= now() AND (state <> 'processing' OR lease_until <= now())`.
   A takeover keeps the original `expires_at`, so without the lease condition the
   cleanup could delete a record during a provider call, and the next retry would
