@@ -220,18 +220,20 @@ func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r 
 		trace.SpanFromContext(r.Context()).SetAttributes(attribute.Int64(TTFCSpanAttribute, a.ttfc.Milliseconds()))
 	}
 	sw.start()
-	outcome, code, cause := relay(callCtx, sw, newChunker(in.alias, time.Now()), stream, text, err, in.includeUsage)
+	outcome, code, finished, cause := relay(callCtx, sw, newChunker(in.alias, time.Now()), stream, text, err, in.includeUsage)
 	// Stop the provider before the usage insert: after a write error the client may
 	// still be connected, so nothing else cancels the call yet.
 	_ = closeStream()
 	a.latency = time.Since(start)
-	// A stream that broke or was cut off after its first byte may have been billed for more
-	// than it reported: it is charged its reserved amount (budget.ChargeReserved).
-	a.err = cause
-	if outcome == store.OutcomeSuccess {
-		// Result is valid: relay reports success only after Recv returned io.EOF.
+	if finished {
+		// The provider did its part, even when the client left before the last events: Result
+		// is valid after io.EOF, and the attempt is charged its usage.
 		res := stream.Result()
 		a.usage, a.usageSource = res.Usage, res.UsageSource
+	} else {
+		// A stream that broke or was cut off after its first byte may have been billed for more
+		// than it reported: it is charged its reserved amount (budget.ChargeReserved).
+		a.err = cause
 	}
 
 	switch outcome {
@@ -245,16 +247,18 @@ func (h *Handler) serveStream(callCtx context.Context, w http.ResponseWriter, r 
 }
 
 // relay sends the stream to the client, starting from the first Recv result, and
-// returns the usage outcome and error code. The first cause that ends the stream wins:
+// returns the usage outcome and error code, and whether the provider finished the stream
+// (Recv returned io.EOF, so Result is valid), also when a write to the client failed after
+// that. The first cause that ends the stream wins:
 // a failed write means the client is gone; a failed Recv keeps the class the provider
 // error got when it happened (provider.Broken), not what the context says afterwards.
 // Once ctx has ended, no more content is sent: the deadline covers the whole stream,
 // even text the provider had already buffered.
 func relay(ctx context.Context, sw *sseWriter, ch chunker, stream provider.ChatStream, text string, err error,
 	includeUsage bool,
-) (outcome, code string, cause error) {
-	gone := func(werr error) (string, string, error) {
-		return store.OutcomeCancelled, string(provider.ClassCancelled), werr
+) (outcome, code string, finished bool, cause error) {
+	gone := func(werr error) (string, string, bool, error) {
+		return store.OutcomeCancelled, string(provider.ClassCancelled), errors.Is(err, io.EOF), werr
 	}
 
 	empty := ""
@@ -264,7 +268,7 @@ func relay(ctx context.Context, sw *sseWriter, ch chunker, stream provider.ChatS
 	for err == nil {
 		if cerr := ctx.Err(); cerr != nil {
 			outcome, code = streamFailure(cerr)
-			return outcome, code, fmt.Errorf("stream budget ended: %w", cerr)
+			return outcome, code, false, fmt.Errorf("stream budget ended: %w", cerr)
 		}
 		if text != "" {
 			if werr := sw.sendChunk(ch.choice(delta{Content: &text}, nil)); werr != nil {
@@ -275,7 +279,7 @@ func relay(ctx context.Context, sw *sseWriter, ch chunker, stream provider.ChatS
 	}
 	if !errors.Is(err, io.EOF) {
 		outcome, code = streamFailure(err)
-		return outcome, code, err
+		return outcome, code, false, err
 	}
 
 	res := stream.Result()
@@ -291,7 +295,7 @@ func relay(ctx context.Context, sw *sseWriter, ch chunker, stream provider.ChatS
 	if werr := sw.send([]byte("[DONE]")); werr != nil {
 		return gone(werr)
 	}
-	return store.OutcomeSuccess, "", nil
+	return store.OutcomeSuccess, "", true, nil
 }
 
 // streamFailure maps a Recv error after the first byte to the usage outcome and code.

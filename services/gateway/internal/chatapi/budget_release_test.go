@@ -3,6 +3,7 @@ package chatapi_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"testing"
@@ -180,4 +181,64 @@ func TestBudgetStartedAttemptsAreNotReleased(t *testing.T) {
 		}
 		e.noEvents(t)
 	})
+}
+
+// When the provider finished the stream (io.EOF) and only a later write to the client fails,
+// the attempt is settled on the usage that the provider reported, not charged its reservation;
+// the outcome stays cancelled. A finished stream without reported usage is still charged the
+// reservation, and so is a stream that was cut before io.EOF.
+func TestBudgetStreamFinishedThenClientWriteFails(t *testing.T) {
+	// Events with include_usage: 1 role, 2 "ok", 3 finish, 4 usage, 5 [DONE].
+	reported := provider.ChatResult{
+		FinishReason: provider.FinishStop, Usage: provider.Usage{InputTokens: 3, OutputTokens: 2},
+		UsageSource: provider.UsageFromProvider,
+	}
+	src := provider.UsageFromProvider
+	unreported := provider.ChatResult{FinishReason: provider.FinishStop, UsageSource: provider.UsageUnknown}
+	cases := map[string]struct {
+		res        provider.ChatResult
+		failWrite  int
+		failFlush  int
+		wantCharge bool
+		wantUsage  [2]int32 // input, output tokens of the usage row
+		wantSource string
+	}{
+		"finish chunk write": {res: reported, failWrite: 3, wantUsage: [2]int32{3, 2}, wantSource: src},
+		"usage chunk write":  {res: reported, failWrite: 4, wantUsage: [2]int32{3, 2}, wantSource: src},
+		"[DONE] write":       {res: reported, failWrite: 5, wantUsage: [2]int32{3, 2}, wantSource: src},
+		"[DONE] flush":       {res: reported, failFlush: 5, wantUsage: [2]int32{3, 2}, wantSource: src},
+		"finished without usage": {
+			res: unreported, failWrite: 3, wantCharge: true, wantSource: provider.UsageUnknown,
+		},
+		// The stream broke the contract of "finished": Result is not read, so no usage is known.
+		"cut before io.EOF (content write)": {res: reported, failWrite: 2, wantCharge: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			spy := &budgetSpy{}
+			e := newRouteEnv(t, routeSetup{
+				cloudStream: &streamScript{recv: words("ok"), res: tc.res},
+				budget:      spy,
+			})
+			w := newOpWriter()
+			w.failWrite, w.failFlush, w.err = tc.failWrite, tc.failFlush, io.ErrClosedPipe
+			e.h.ServeHTTP(w, chatRequest(t.Context(), body("secondary", "hi", streamWithUsage), nil))
+
+			u := e.oneEvent(t)
+			wantOutcome(t, u, store.OutcomeCancelled, "cancelled")
+			ids := spy.issued()
+			if len(ids) != 1 || u.ReservationID != (uuid.NullUUID{UUID: ids[0], Valid: true}) {
+				t.Fatalf("ReservationID = %+v, issued %v; want the one reservation", u.ReservationID, ids)
+			}
+			if u.ChargeReserved != tc.wantCharge {
+				t.Errorf("ChargeReserved = %v, want %v", u.ChargeReserved, tc.wantCharge)
+			}
+			if u.UsageSource != tc.wantSource {
+				t.Errorf("UsageSource = %q, want %q", u.UsageSource, tc.wantSource)
+			}
+			if got := [2]int32{u.InputTokens, u.OutputTokens}; got != tc.wantUsage {
+				t.Errorf("tokens (in, out) = %v, want %v", got, tc.wantUsage)
+			}
+		})
+	}
 }

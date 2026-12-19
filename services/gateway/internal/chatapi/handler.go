@@ -494,18 +494,20 @@ type attempt struct {
 	redactions pii.Counts
 	// promptHash is the SHA-256 of the messages as sent, after redaction (audit only).
 	promptHash []byte
-	// usage and usageSource are the counts of a successful attempt. A failed, cancelled or
-	// broken one keeps zeros and an empty source (stored as unknown); when it may have been
-	// billed (a timeout, a reset, a broken stream), it is charged its reserved amount
-	// instead (budget.ChargeReserved).
+	// usage and usageSource are the counts of a successful attempt, or of a stream that the
+	// provider finished but the client left before its last events. Any other failed,
+	// cancelled or broken one keeps zeros and an empty source (stored as unknown); when it
+	// may have been billed (a timeout, a reset, a broken stream), it is charged its reserved
+	// amount instead (budget.ChargeReserved).
 	usage       provider.Usage
 	usageSource string
 	// reservation is the attempt's budget reservation, which record settles; invalid for a
 	// local model.
 	reservation uuid.NullUUID
 	// err is the attempt's own error (retry.Result.Err, not the request's error): nil for a
-	// success; for a stream that broke after its first byte, the cause that ended it. It
-	// decides what the attempt is charged.
+	// success and for a stream that the provider finished; for a stream that broke or was cut
+	// off after its first byte, the cause that ended it. It decides what the attempt is
+	// charged.
 	err error
 }
 
