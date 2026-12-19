@@ -217,6 +217,108 @@ func TestGateAdmitCloud(t *testing.T) {
 	}
 }
 
+// LGW-67: a call with a site also reserves in the site's daily budget, but only in the
+// workspace scope and only for a cloud model.
+func TestGateAdmitSite(t *testing.T) {
+	site := uuid.MustParse("55555555-5555-7555-8555-555555555555")
+	siteTokens := int64(9)
+	siteDefaults := store.Limits{USD: "1", Tokens: &siteTokens}
+	withSite := uuid.NullUUID{UUID: site, Valid: true}
+	gate := func(f budget.Reserver, op string, siteID uuid.NullUUID, logs *lockedBuffer) *budget.Gate {
+		return budget.NewGate(budget.Request{
+			Reserver: f, Defaults: store.Limits{USD: "10"}, TTL: time.Minute, Logger: slog.New(slog.NewTextHandler(logs, nil)),
+			WorkspaceID: uuid.MustParse("11111111-1111-7111-8111-111111111111"),
+			SiteID:      siteID, SiteDefaults: siteDefaults, RequestID: "req-1", Operation: op, InputTokens: 100,
+		})
+	}
+	ok := func(store.ReserveRequest) (uuid.UUID, error) { return uuid.New(), nil }
+
+	t.Run("a site is passed with its defaults", func(t *testing.T) {
+		f := &fakeReserver{reply: ok}
+		if err := gate(f, "chat.completions", withSite, &lockedBuffer{}).Admit(t.Context(), 1, cloudEntry, 10); err != nil {
+			t.Fatal(err)
+		}
+		r := f.requests[0]
+		if r.Scope != store.ScopeWorkspace || r.Site == nil || r.Site.ID != site ||
+			r.Site.Defaults.USD != "1" || r.Site.Defaults.Tokens == nil || *r.Site.Defaults.Tokens != 9 {
+			t.Errorf("ReserveRequest = %+v, site %+v; want the workspace scope with the site and its defaults", r, r.Site)
+		}
+		if f.defaults[0].USD != "10" {
+			t.Errorf("workspace defaults = %+v, want the workspace's", f.defaults[0])
+		}
+	})
+	t.Run("no site, no Site", func(t *testing.T) {
+		f := &fakeReserver{reply: ok}
+		if err := gate(f, "chat.completions", uuid.NullUUID{}, &lockedBuffer{}).Admit(t.Context(), 1, cloudEntry, 10); err != nil {
+			t.Fatal(err)
+		}
+		if f.requests[0].Site != nil {
+			t.Errorf("Site = %+v, want nil", f.requests[0].Site)
+		}
+	})
+	t.Run("an invalid SiteID with a set UUID is no site", func(t *testing.T) {
+		f := &fakeReserver{reply: ok}
+		if err := gate(f, "chat.completions", uuid.NullUUID{UUID: site}, &lockedBuffer{}).Admit(t.Context(), 1, cloudEntry, 10); err != nil {
+			t.Fatal(err)
+		}
+		if f.requests[0].Site != nil {
+			t.Errorf("Site = %+v, want nil", f.requests[0].Site)
+		}
+	})
+	t.Run("embed_document reserves in indexing only", func(t *testing.T) {
+		f := &fakeReserver{reply: ok}
+		if err := gate(f, "embed_document", withSite, &lockedBuffer{}).Admit(t.Context(), 1, cloudEntry, 0); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.requests[0]; r.Scope != store.ScopeIndexing || r.Site != nil {
+			t.Errorf("scope %q, Site %+v; want indexing and nil", r.Scope, r.Site)
+		}
+	})
+	t.Run("a local model never reserves", func(t *testing.T) {
+		f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) {
+			t.Error("Reserve called for a local model")
+			return uuid.Nil, nil
+		}}
+		g := gate(f, "chat.completions", withSite, &lockedBuffer{})
+		if err := g.Admit(t.Context(), 1, localEntry, 10); err != nil || g.Reservation().Valid {
+			t.Errorf("Admit = %v, reservation %+v", err, g.Reservation())
+		}
+	})
+	t.Run("a site refusal is returned and logged with the site", func(t *testing.T) {
+		want := &store.BudgetExceededError{Scope: store.ScopeSite}
+		f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) { return uuid.Nil, want }}
+		logs := &lockedBuffer{}
+		err := gate(f, "chat.completions", withSite, logs).Admit(t.Context(), 1, cloudEntry, 10)
+		if be, isBE := errors.AsType[*store.BudgetExceededError](err); !isBE || be.Scope != store.ScopeSite {
+			t.Fatalf("Admit = %v, want a site refusal", err)
+		}
+		if !strings.Contains(logs.String(), "site_id="+site.String()) || !strings.Contains(logs.String(), "scope=site") {
+			t.Errorf("log %q lacks the site ID and scope", logs.String())
+		}
+	})
+	t.Run("a failed reservation is logged with the site", func(t *testing.T) {
+		f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) { return uuid.Nil, errors.New("boom") }}
+		logs := &lockedBuffer{}
+		err := gate(f, "chat.completions", withSite, logs).Admit(t.Context(), 1, cloudEntry, 10)
+		if _, isUE := errors.AsType[*budget.UnavailableError](err); !isUE {
+			t.Fatalf("Admit = %v, want *UnavailableError", err)
+		}
+		if !strings.Contains(logs.String(), "site_id="+site.String()) {
+			t.Errorf("log %q lacks the site ID", logs.String())
+		}
+	})
+	t.Run("no site ID in the log without a site", func(t *testing.T) {
+		f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) {
+			return uuid.Nil, &store.BudgetExceededError{Scope: store.ScopeWorkspace}
+		}}
+		logs := &lockedBuffer{}
+		_ = gate(f, "chat.completions", uuid.NullUUID{}, logs).Admit(t.Context(), 1, cloudEntry, 10)
+		if strings.Contains(logs.String(), "site_id") {
+			t.Errorf("log %q has a site_id without a site", logs.String())
+		}
+	})
+}
+
 func TestGateAdmitIndexingScope(t *testing.T) {
 	f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) { return uuid.New(), nil }}
 	g := newGate(f, "embed_document")

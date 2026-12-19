@@ -255,15 +255,17 @@ SQL
   ok "gateway recorded the embed_document calls"
 }
 
-# 6. The internal chat route answers condense and generate, and records each call. generate
-#    sends the idempotency hash headers, so a retry and the lookup replay its stored answer.
-#    Only with the mock provider, as above. The gateway.* rows stay: audit events are
-#    append-only, and the generation record expires after 24 hours.
+# 6. The internal chat route answers condense and generate for a site, and records each call
+#    with its site_id. generate sends the idempotency hash headers, so a retry and the lookup
+#    replay its stored answer. Only with the mock provider, as above. The gateway.* rows stay:
+#    audit events are append-only, and the generation record expires after 24 hours.
 internal_chat() {
-  local operation recorded step_deadline
+  local operation recorded site step_deadline
 
   chat_workspace="$(docker compose exec -T ai-worker python -c 'import uuid; print(uuid.uuid4())')" ||
     fail "internal chat: could not create a workspace id"
+  site="$(docker compose exec -T ai-worker python -c 'import uuid; print(uuid.uuid4())')" ||
+    fail "internal chat: could not create a site id"
 
   for operation in condense generate; do
     # From ai-worker, which has the gateway's address and the token in its environment, so the
@@ -271,7 +273,7 @@ internal_chat() {
     docker compose exec -T ai-worker python -c '
 import json, os, sys, urllib.error, urllib.request, uuid
 
-workspace_id, operation = sys.argv[1:]
+workspace_id, site_id, operation = sys.argv[1:]
 base = "http://%s:%s/internal/v1" % (
     os.environ["AI_SERVICE_GATEWAY_HOST"],
     os.environ["AI_SERVICE_GATEWAY_PORT"],
@@ -286,6 +288,7 @@ headers = {
     "Authorization": "Bearer " + os.environ["AI_SERVICE_GATEWAY_SERVICE_TOKEN"],
     "Content-Type": "application/json",
     "X-Workspace-ID": workspace_id,
+    "X-Site-ID": site_id,
     "X-Request-Deadline-Ms": "10000",
 }
 if operation == "generate":
@@ -319,7 +322,7 @@ check("call", "/chat/completions", data, False)
 if operation == "generate":
     check("retry", "/chat/completions", data, True)
     check("lookup", "/generations/lookup", None, True)
-' "$chat_workspace" "$operation" ||
+' "$chat_workspace" "$site" "$operation" ||
       fail "internal chat: $operation failed (docker compose logs gateway)"
     ok "gateway internal chat: $operation"
     [[ "$operation" != generate ]] || ok "gateway replayed the stored generation on a retry and a lookup"
@@ -329,10 +332,10 @@ if operation == "generate":
     step_deadline=$((SECONDS + 15))
     while :; do
       recorded="$(
-        psql_admin -v workspace="$chat_workspace" -v operation="$operation" <<'SQL'
+        psql_admin -v workspace="$chat_workspace" -v site="$site" -v operation="$operation" <<'SQL'
 SELECT count(*) FROM gateway.llm_usage_events u
 JOIN gateway.audit_events a ON a.usage_event_id = u.id
-WHERE u.workspace_id = :'workspace' AND u.operation = :'operation'
+WHERE u.workspace_id = :'workspace' AND u.site_id = :'site' AND u.operation = :'operation'
   AND u.outcome = 'success' AND u.application_id IS NULL
   AND a.workspace_id = u.workspace_id AND a.operation = u.operation
   AND a.outcome = 'success' AND a.application_id IS NULL AND a.pii_mode = 'redact';

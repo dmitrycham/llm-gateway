@@ -79,6 +79,7 @@ type ChatHandler struct {
 	// budgeter is nil when nothing reserves (WithBudget).
 	budgeter       Budgeter
 	budgetDefaults store.Limits
+	siteDefaults   store.Limits // WithSiteBudget
 	reservationTTL time.Duration
 	// generations is nil when no store is wired (WithGenerations).
 	generations GenerationStore
@@ -105,6 +106,15 @@ func (h *ChatHandler) WithRetry(r *retry.Runner) *ChatHandler {
 // lives before the reaper settles it. A nil budgeter, the default, reserves nothing.
 func (h *ChatHandler) WithBudget(b Budgeter, defaults store.Limits, ttl time.Duration) *ChatHandler {
 	h.budgeter, h.budgetDefaults, h.reservationTTL = b, defaults, ttl
+	return h
+}
+
+// WithSiteBudget sets the limits of a new daily period of a site (X-Site-ID) that has no
+// limits of its own; the budgeter of WithBudget reserves in it too. Without WithSiteBudget,
+// such a site cannot get a period, because a period needs a limit, so its reservation fails
+// with a 503: a missed wiring is loud.
+func (h *ChatHandler) WithSiteBudget(defaults store.Limits) *ChatHandler {
+	h.siteDefaults = defaults
 	return h
 }
 
@@ -159,6 +169,11 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqID := requestid.FromContext(ctx)
 
 	hdr, e := checkHeaders(r, arrived, h.cfg.MaxDeadline)
+	if e != nil {
+		apierror.Write(w, r, http.StatusBadRequest, *e)
+		return
+	}
+	siteID, e := parseSiteID(r.Header)
 	if e != nil {
 		apierror.Write(w, r, http.StatusBadRequest, *e)
 		return
@@ -265,6 +280,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	a := chatAttempt{
 		workspaceID: hdr.workspaceID,
+		siteID:      siteID,
 		requestID:   reqID,
 		operation:   in.operation,
 		alias:       alias,
@@ -279,7 +295,7 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	cb := &chatBudget{gate: budget.NewGate(budget.Request{
 		Reserver: h.budgeter, Defaults: h.budgetDefaults, TTL: h.reservationTTL, Logger: h.logger,
-		WorkspaceID: hdr.workspaceID,
+		WorkspaceID: hdr.workspaceID, SiteID: siteID, SiteDefaults: h.siteDefaults,
 		// ApplicationID stays invalid: internal calls have no application.
 		RequestID:   reqID,
 		Operation:   in.operation,
@@ -641,8 +657,10 @@ func checkClientMetadata(v json.RawMessage) (json.RawMessage, *apierror.Error) {
 // provider call.
 type chatAttempt struct {
 	workspaceID uuid.UUID
-	requestID   string
-	operation   string
+	// siteID is invalid for a call without X-Site-ID.
+	siteID    uuid.NullUUID
+	requestID string
+	operation string
 	// alias is the configured alias of the operation; route is the candidate of this
 	// attempt, which may be a fallback or a rule's model.
 	alias string
@@ -772,6 +790,7 @@ func (h *ChatHandler) observe(ctx context.Context, a chatAttempt, outcome, error
 	usage := store.UsageEvent{
 		WorkspaceID: a.workspaceID,
 		// ApplicationID is NULL for internal calls (gateway.llm_usage_events).
+		SiteID:           a.siteID,
 		RequestID:        a.requestID,
 		Operation:        a.operation,
 		Provider:         entry.Provider,

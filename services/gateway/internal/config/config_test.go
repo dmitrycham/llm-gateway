@@ -47,6 +47,7 @@ func TestDefaults(t *testing.T) {
 		RoutingThresholdChars: 12000,
 		BudgetWorkspace:       store.Limits{USD: "10"},
 		BudgetIndexing:        store.Limits{USD: "5"},
+		BudgetSite:            store.Limits{USD: "1"},
 		BudgetReaperInterval:  30 * time.Second,
 	}
 	// InternalPolicy holds a slice, so Config is not comparable.
@@ -84,12 +85,14 @@ func TestOverrides(t *testing.T) {
 		"GATEWAY_BUDGET_WORKSPACE_TOKENS":  "1000000",
 		"GATEWAY_BUDGET_INDEXING_USD":      "off",
 		"GATEWAY_BUDGET_INDEXING_TOKENS":   "500",
+		"GATEWAY_BUDGET_SITE_USD":          "2.5",
+		"GATEWAY_BUDGET_SITE_TOKENS":       "300",
 		"GATEWAY_BUDGET_REAPER_INTERVAL":   "5s",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspaceTokens, indexingTokens := int64(1_000_000), int64(500)
+	workspaceTokens, indexingTokens, siteTokens := int64(1_000_000), int64(500), int64(300)
 	want := Config{
 		InternalAddr:          ":9999",
 		PublicAddr:            ":7777",
@@ -118,6 +121,7 @@ func TestOverrides(t *testing.T) {
 		RoutingThresholdChars: DefaultRoutingThresholdChars,
 		BudgetWorkspace:       store.Limits{USD: "25.5", Tokens: &workspaceTokens},
 		BudgetIndexing:        store.Limits{Tokens: &indexingTokens},
+		BudgetSite:            store.Limits{USD: "2.5", Tokens: &siteTokens},
 		BudgetReaperInterval:  5 * time.Second,
 	}
 	if !reflect.DeepEqual(cfg, want) {
@@ -725,6 +729,13 @@ func TestBudgetSettings(t *testing.T) {
 		{"GATEWAY_BUDGET_WORKSPACE_TOKENS", "many"},
 		{"GATEWAY_BUDGET_WORKSPACE_TOKENS", "9223372036854775808"}, // above int64
 		{"GATEWAY_BUDGET_INDEXING_TOKENS", "1e6"},
+		{"GATEWAY_BUDGET_SITE_USD", "1e3"},
+		{"GATEWAY_BUDGET_SITE_USD", "-1"},
+		{"GATEWAY_BUDGET_SITE_USD", "OFF"},
+		{"GATEWAY_BUDGET_SITE_USD", "1.0000000001"},
+		{"GATEWAY_BUDGET_SITE_TOKENS", "-1"},
+		{"GATEWAY_BUDGET_SITE_TOKENS", "1.5"},
+		{"GATEWAY_BUDGET_SITE_TOKENS", "9223372036854775808"},
 		{"GATEWAY_BUDGET_REAPER_INTERVAL", "0"},
 		{"GATEWAY_BUDGET_REAPER_INTERVAL", "-5s"},
 		{"GATEWAY_BUDGET_REAPER_INTERVAL", "30"},
@@ -738,6 +749,38 @@ func TestBudgetSettings(t *testing.T) {
 			}
 		})
 	}
+
+	// LGW-67: the daily site defaults are read like the workspace pair and do not touch it.
+	t.Run("site limits", func(t *testing.T) {
+		cases := map[string]struct {
+			env  map[string]string
+			want store.Limits
+		}{
+			"default":             {nil, store.Limits{USD: "1"}},
+			"empty means default": {map[string]string{"GATEWAY_BUDGET_SITE_USD": "", "GATEWAY_BUDGET_SITE_TOKENS": ""}, store.Limits{USD: "1"}},
+			"usd":                 {map[string]string{"GATEWAY_BUDGET_SITE_USD": "0.25"}, store.Limits{USD: "0.25"}},
+			"usd off, tokens":     {map[string]string{"GATEWAY_BUDGET_SITE_USD": "off", "GATEWAY_BUDGET_SITE_TOKENS": "900"}, store.Limits{Tokens: tokens(900)}},
+			"tokens only added":   {map[string]string{"GATEWAY_BUDGET_SITE_TOKENS": "900"}, store.Limits{USD: "1", Tokens: tokens(900)}},
+			"zero tokens":         {map[string]string{"GATEWAY_BUDGET_SITE_TOKENS": "0"}, store.Limits{USD: "1", Tokens: tokens(0)}},
+			"both off is allowed by Load": {
+				map[string]string{"GATEWAY_BUDGET_SITE_USD": "off", "GATEWAY_BUDGET_SITE_TOKENS": "off"}, store.Limits{},
+			},
+		}
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				cfg, err := Load(env(tc.env))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(cfg.BudgetSite, tc.want) {
+					t.Errorf("BudgetSite = %+v, want %+v", cfg.BudgetSite, tc.want)
+				}
+				if !reflect.DeepEqual(cfg.BudgetWorkspace, store.Limits{USD: "10"}) {
+					t.Errorf("BudgetWorkspace = %+v, want the default: a site variable must not change it", cfg.BudgetWorkspace)
+				}
+			})
+		}
+	})
 
 	t.Run("a valid interval", func(t *testing.T) {
 		cfg, err := Load(env(map[string]string{"GATEWAY_BUDGET_REAPER_INTERVAL": "1ms"}))

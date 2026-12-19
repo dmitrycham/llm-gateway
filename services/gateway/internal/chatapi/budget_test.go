@@ -339,6 +339,31 @@ func TestBudgetReserveRequest(t *testing.T) {
 	}
 }
 
+// LGW-67: the public listener ignores X-Site-ID, valid or not: it reserves in the workspace
+// only and records no site.
+func TestBudgetIgnoresSiteIDHeader(t *testing.T) {
+	for name, value := range map[string]string{
+		"valid":     "0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a",
+		"malformed": "not-a-uuid",
+		"empty":     "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			spy := &budgetSpy{}
+			e := newRouteEnv(t, routeSetup{cloud: cloudResult, budget: spy})
+			if rec := e.post(t, body("secondary", "hello", ""), map[string]string{"X-Site-ID": value}); rec.Code != http.StatusOK {
+				t.Fatalf("status %d, body %s", rec.Code, rec.Body)
+			}
+			reqs := spy.requests()
+			if len(reqs) != 1 || reqs[0].Site != nil || reqs[0].Scope != store.ScopeWorkspace {
+				t.Fatalf("reservations = %+v, want one in the workspace scope without a site", reqs)
+			}
+			if u := e.oneEvent(t); u.SiteID.Valid {
+				t.Errorf("usage row SiteID = %+v, want NULL", u.SiteID)
+			}
+		})
+	}
+}
+
 // The estimate counts the text that is sent: after redaction (the cloud model gets the
 // redacted text), not the client's original.
 func TestBudgetEstimateCountsRedactedText(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,29 +30,47 @@ func TestCheckBudgetLimits(t *testing.T) {
 	cloud := catalog.Entry{
 		Alias: "c", Provider: "mock", ProviderModel: "echo", Locality: catalog.LocalityCloud, DefaultMaxOutputTokens: &maxOut,
 	}
+	both := store.Limits{USD: "10"}
 	cases := map[string]struct {
-		cat     catalog.Catalog
-		limits  store.Limits
-		wantErr bool
+		cat       catalog.Catalog
+		workspace store.Limits
+		site      store.Limits
+		wantVars  []string // the variables the error must name; empty: no error
 	}{
-		"cloud, both off":      {catalog.Catalog{Models: []catalog.Entry{local, cloud}}, store.Limits{}, true},
-		"cloud, usd only":      {catalog.Catalog{Models: []catalog.Entry{cloud}}, store.Limits{USD: "10"}, false},
-		"cloud, tokens only":   {catalog.Catalog{Models: []catalog.Entry{cloud}}, store.Limits{Tokens: tokens(5)}, false},
-		"cloud, zero tokens":   {catalog.Catalog{Models: []catalog.Entry{cloud}}, store.Limits{Tokens: tokens(0)}, false},
-		"local only, both off": {catalog.Catalog{Models: []catalog.Entry{local}}, store.Limits{}, false},
-		"empty catalog":        {catalog.Catalog{}, store.Limits{}, false},
+		"cloud, both pairs off": {
+			catalog.Catalog{Models: []catalog.Entry{local, cloud}}, store.Limits{}, store.Limits{},
+			[]string{"GATEWAY_BUDGET_WORKSPACE_USD", "GATEWAY_BUDGET_WORKSPACE_TOKENS", "GATEWAY_BUDGET_SITE_USD", "GATEWAY_BUDGET_SITE_TOKENS"},
+		},
+		"cloud, workspace off only": {
+			catalog.Catalog{Models: []catalog.Entry{cloud}}, store.Limits{}, both,
+			[]string{"GATEWAY_BUDGET_WORKSPACE_USD", "GATEWAY_BUDGET_WORKSPACE_TOKENS"},
+		},
+		"cloud, site off only": {
+			catalog.Catalog{Models: []catalog.Entry{cloud}}, both, store.Limits{},
+			[]string{"GATEWAY_BUDGET_SITE_USD", "GATEWAY_BUDGET_SITE_TOKENS"},
+		},
+		"cloud, usd only":    {catalog.Catalog{Models: []catalog.Entry{cloud}}, both, both, nil},
+		"cloud, tokens only": {catalog.Catalog{Models: []catalog.Entry{cloud}}, store.Limits{Tokens: tokens(5)}, store.Limits{Tokens: tokens(5)}, nil},
+		"cloud, zero tokens": {catalog.Catalog{Models: []catalog.Entry{cloud}}, store.Limits{Tokens: tokens(0)}, store.Limits{Tokens: tokens(0)}, nil},
+		"cloud, site tokens only, workspace usd only": {
+			catalog.Catalog{Models: []catalog.Entry{cloud}}, both, store.Limits{Tokens: tokens(1)}, nil,
+		},
+		"local only, both off": {catalog.Catalog{Models: []catalog.Entry{local}}, store.Limits{}, store.Limits{}, nil},
+		"empty catalog":        {catalog.Catalog{}, store.Limits{}, store.Limits{}, nil},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			err := checkBudgetLimits(tc.cat, config.Config{BudgetWorkspace: tc.limits})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("checkBudgetLimits = %v, wantErr %v", err, tc.wantErr)
+			err := checkBudgetLimits(tc.cat, config.Config{BudgetWorkspace: tc.workspace, BudgetSite: tc.site})
+			if (err != nil) != (len(tc.wantVars) > 0) {
+				t.Fatalf("checkBudgetLimits = %v, wantVars %v", err, tc.wantVars)
 			}
-			if err != nil {
-				for _, v := range []string{"GATEWAY_BUDGET_WORKSPACE_USD", "GATEWAY_BUDGET_WORKSPACE_TOKENS"} {
-					if !strings.Contains(err.Error(), v) {
-						t.Errorf("error %q does not name %s", err, v)
-					}
+			all := []string{"GATEWAY_BUDGET_WORKSPACE_USD", "GATEWAY_BUDGET_WORKSPACE_TOKENS", "GATEWAY_BUDGET_SITE_USD", "GATEWAY_BUDGET_SITE_TOKENS"}
+			for _, v := range all {
+				if err == nil {
+					break
+				}
+				if want := slices.Contains(tc.wantVars, v); strings.Contains(err.Error(), v) != want {
+					t.Errorf("error %q: names %s = %v, want %v", err, v, !want, want)
 				}
 			}
 		})
@@ -62,6 +81,7 @@ func TestCheckBudgetLimits(t *testing.T) {
 // local only. Indexing limits play no part in the check.
 func TestRunBudgetStartupCheck(t *testing.T) {
 	const usd, tok = "GATEWAY_BUDGET_WORKSPACE_USD", "GATEWAY_BUDGET_WORKSPACE_TOKENS"
+	const susd, stok = "GATEWAY_BUDGET_SITE_USD", "GATEWAY_BUDGET_SITE_TOKENS"
 	cases := map[string]struct {
 		env     map[string]string
 		wantErr []string // empty: run gets as far as listening
@@ -70,8 +90,14 @@ func TestRunBudgetStartupCheck(t *testing.T) {
 			env:     map[string]string{"LLM_PROVIDER": "mock", usd: "off", tok: "off"},
 			wantErr: []string{usd, tok},
 		},
-		"cloud catalog, usd off, tokens set": {env: map[string]string{"LLM_PROVIDER": "mock", usd: "off", tok: "1000"}},
-		"cloud catalog, defaults":            {env: map[string]string{"LLM_PROVIDER": "mock"}},
+		"cloud catalog, both site limits off": {
+			env:     map[string]string{"LLM_PROVIDER": "mock", susd: "off", stok: "off"},
+			wantErr: []string{susd, stok},
+		},
+		"cloud catalog, site usd off, site tokens set": {env: map[string]string{"LLM_PROVIDER": "mock", susd: "off", stok: "1000"}},
+		"local catalog, both site limits off":          {env: map[string]string{"LLM_PROVIDER": "ollama", susd: "off"}},
+		"cloud catalog, usd off, tokens set":           {env: map[string]string{"LLM_PROVIDER": "mock", usd: "off", tok: "1000"}},
+		"cloud catalog, defaults":                      {env: map[string]string{"LLM_PROVIDER": "mock"}},
 		"cloud catalog, indexing off only": {
 			env: map[string]string{"LLM_PROVIDER": "mock", "GATEWAY_BUDGET_INDEXING_USD": "off"},
 		},
@@ -114,7 +140,7 @@ func TestBudgetCmdRejectsBadArgs(t *testing.T) {
 		"unknown subcommand": {[]string{"delete"}, "set or show"},
 		"set: no flags":      {[]string{"set", "--scope", "workspace", "--scope-id", testScopeID}, "--usd, --tokens"},
 		"set: no scope":      {[]string{"set", "--scope-id", testScopeID, "--usd", "5"}, "--scope"},
-		"set: bad scope":     {[]string{"set", "--scope", "site", "--scope-id", testScopeID, "--usd", "5"}, "--scope"},
+		"set: bad scope":     {[]string{"set", "--scope", "tenant", "--scope-id", testScopeID, "--usd", "5"}, "--scope"},
 		"set: empty scope":   {[]string{"set", "--scope", "", "--scope-id", testScopeID, "--usd", "5"}, "--scope"},
 		"set: no scope id":   {[]string{"set", "--scope", "workspace", "--usd", "5"}, "--scope-id"},
 		"set: bad scope id":  {[]string{"set", "--scope", "workspace", "--scope-id", "nope", "--usd", "5"}, "--scope-id"},
@@ -136,8 +162,11 @@ func TestBudgetCmdRejectsBadArgs(t *testing.T) {
 		"set: flag without value": {
 			[]string{"set", "--scope", "workspace", "--scope-id", testScopeID, "--usd"}, "needs an argument",
 		},
-		"show: no scope id": {[]string{"show", "--scope", "workspace"}, "--scope-id"},
-		"show: bad scope":   {[]string{"show", "--scope", "x", "--scope-id", testScopeID}, "--scope"},
+		"show: no scope id":          {[]string{"show", "--scope", "workspace"}, "--scope-id"},
+		"set: site without scope id": {[]string{"set", "--scope", "site", "--usd", "5"}, "--scope-id"},
+		"set: site, bad scope id":    {[]string{"set", "--scope", "site", "--scope-id", "nope", "--usd", "5"}, "--scope-id"},
+		"show: site, no scope id":    {[]string{"show", "--scope", "site"}, "--scope-id"},
+		"show: bad scope":            {[]string{"show", "--scope", "x", "--scope-id", testScopeID}, "--scope"},
 		"show: usd is a set flag": {
 			[]string{"show", "--scope", "workspace", "--scope-id", testScopeID, "--usd", "5"}, "not defined",
 		},
@@ -198,6 +227,24 @@ func TestBudgetCmdRejectsBadConfig(t *testing.T) {
 	}
 }
 
+// The defaults a scope starts with come from its own variables (LGW-67).
+func TestScopeDefaults(t *testing.T) {
+	cfg := config.Config{
+		BudgetWorkspace: store.Limits{USD: "10"},
+		BudgetIndexing:  store.Limits{USD: "5"},
+		BudgetSite:      store.Limits{USD: "1", Tokens: tokens(3)},
+	}
+	for scope, want := range map[string]store.Limits{
+		store.ScopeWorkspace: cfg.BudgetWorkspace,
+		store.ScopeIndexing:  cfg.BudgetIndexing,
+		store.ScopeSite:      cfg.BudgetSite,
+	} {
+		if got := scopeDefaults(cfg, scope); got.USD != want.USD || (got.Tokens == nil) != (want.Tokens == nil) {
+			t.Errorf("scopeDefaults(%q) = %+v, want %+v", scope, got, want)
+		}
+	}
+}
+
 func TestParseBudgetArgs(t *testing.T) {
 	cases := map[string]struct {
 		args                  []string
@@ -221,6 +268,10 @@ func TestParseBudgetArgs(t *testing.T) {
 		},
 		"zero usd":    {args: []string{"--usd", "0"}, usdSet: true, wantUSD: "0"},
 		"zero tokens": {args: []string{"--tokens", "0"}, tokensSet: true, wantTokens: tokens(0)},
+		"site scope": {
+			args: []string{"--scope", "site", "--usd", "0.5", "--tokens", "70"}, usdSet: true, tokensSet: true,
+			wantUSD: "0.5", wantTokens: tokens(70), wantScope: "site",
+		},
 		"indexing scope": {
 			args: []string{"--scope", "indexing", "--usd", "3"}, usdSet: true, wantUSD: "3", wantScope: "indexing",
 		},
@@ -438,6 +489,21 @@ func TestBudgetSetRun(t *testing.T) {
 			t.Errorf("output %q does not name the indexing scope", out)
 		}
 	})
+	t.Run("site scope", func(t *testing.T) {
+		fake := &fakeBudgetStore{limits: store.Limits{USD: "2.000000000", Tokens: tokens(9)}}
+		out, err := runBudgetScope(t, fake, "site", "set", "--usd", "2", "--tokens", "9")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(fake.setCalls) != 1 || fake.setCalls[0].scope != "site" || fake.setCalls[0].scopeID != uuid.MustParse(testScopeID) {
+			t.Errorf("calls = %+v, want one for the site scope and its ID", fake.setCalls)
+		}
+		for _, s := range []string{"scope: site", "scope_id: " + testScopeID, "limit_usd: 2.000000000", "limit_tokens: 9"} {
+			if !strings.Contains(out, s+"\n") {
+				t.Errorf("output %q lacks the line %q", out, s)
+			}
+		}
+	})
 	t.Run("store errors", func(t *testing.T) {
 		boom := errors.New("db down")
 		out, err := runBudget(t, &fakeBudgetStore{setErr: boom}, "set", "--usd", "5")
@@ -498,6 +564,20 @@ func TestBudgetShowRun(t *testing.T) {
 		}
 		if strings.Contains(out, "reserved_usd") {
 			t.Errorf("output %q shows amounts without a period", out)
+		}
+	})
+	t.Run("site scope", func(t *testing.T) {
+		fake := &fakeBudgetStore{status: store.BudgetStatus{
+			Period: &store.BudgetPeriod{Start: "2026-12-20", Limits: store.Limits{USD: "1"}, ReservedUSD: "0", SpentUSD: "0.2"},
+		}}
+		out, err := runBudgetScope(t, fake, "site", "show")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{"scope: site", "scope_id: " + testScopeID, "limit_usd: default", "period_start: 2026-12-20", "spent_usd: 0.2"} {
+			if !strings.Contains(out, s+"\n") {
+				t.Errorf("output %q lacks the line %q", out, s)
+			}
 		}
 	})
 	t.Run("store error", func(t *testing.T) {

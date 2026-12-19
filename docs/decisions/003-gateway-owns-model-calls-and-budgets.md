@@ -42,6 +42,8 @@ they call the gateway and send:
 
 - `workspace_id` and the operation type (`condense`, `generate`, `embed_query`,
   `embed_document`);
+- `X-Site-ID` (optional, `condense` and `generate` only): the site of the visitor's
+  session, whose daily budget the call also reserves in;
 - `X-Request-ID` received from the Go API (or created by the worker);
 - `X-Request-Deadline-Ms` with the time that is left (ADR-001).
 

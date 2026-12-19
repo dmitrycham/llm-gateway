@@ -51,9 +51,12 @@ type UsageEvent struct {
 	WorkspaceID uuid.UUID
 	// ApplicationID is invalid (NULL) for internal calls, which have no application.
 	ApplicationID uuid.NullUUID
-	RequestID     string
-	Operation     string
-	Provider      string
+	// SiteID is the site the call was made for, also for a local model; invalid (NULL) for a
+	// call without one.
+	SiteID    uuid.NullUUID
+	RequestID string
+	Operation string
+	Provider  string
 	// Model is the provider's model name, not the catalog alias.
 	Model     string
 	Attempt   int16
@@ -342,13 +345,13 @@ func insertUsageEvent(ctx context.Context, db execer, e UsageEvent, cost *string
 			(id, workspace_id, application_id, request_id, operation, provider, model,
 			 attempt, latency_ms, outcome, error_code, pii_redactions,
 			 input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usage_source,
-			 estimated_cost_usd, price_id)
+			 estimated_cost_usd, price_id, site_id)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17,
-			$18::text::numeric, $19)`,
+			$18::text::numeric, $19, $20)`,
 		id, e.WorkspaceID, e.ApplicationID, e.RequestID, e.Operation, e.Provider, e.Model,
 		e.Attempt, e.LatencyMs, e.Outcome, errorCode, redactions,
 		e.InputTokens, e.OutputTokens, e.CacheWriteTokens, e.CacheReadTokens, source,
-		cost, priceID,
+		cost, priceID, e.SiteID,
 	); err != nil {
 		return uuid.Nil, fmt.Errorf("store: insert usage event: %w", err)
 	}

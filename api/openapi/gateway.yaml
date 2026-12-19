@@ -320,6 +320,7 @@ paths:
         - $ref: '#/components/parameters/XWorkspaceId'
         - $ref: '#/components/parameters/XRequestId'
         - $ref: '#/components/parameters/XRequestDeadlineMs'
+        - $ref: '#/components/parameters/XSiteId'
         - $ref: '#/components/parameters/Traceparent'
         - $ref: '#/components/parameters/XIdempotencyKeyHashOptional'
         - $ref: '#/components/parameters/XIdempotencyRequestHashOptional'
@@ -670,7 +671,8 @@ components:
       scheme: bearer
       description: |
         Static service token inside the Compose network (MVP), or a short-lived signed
-        service JWT outside Compose (spec 4.2). Only service tokens may set `X-Workspace-ID`.
+        service JWT outside Compose (spec 4.2). Only service tokens may set `X-Workspace-ID`
+        and `X-Site-ID`.
 
   parameters:
     XRequestId:
@@ -758,6 +760,20 @@ components:
         type: string
         format: uuid
       example: 0193a0aa-0000-7a10-8d44-0a1b2c3d4e5f
+    XSiteId:
+      name: X-Site-ID
+      in: header
+      required: false
+      description: |
+        Site of the visitor's session. Trusted only with a service token; the gateway does not
+        check that the site belongs to the workspace. The call also reserves in the site's
+        daily budget (UTC), and its usage records carry the site. Without it, only the
+        workspace budget applies. An empty, repeated or malformed value is
+        `400 invalid_request`.
+      schema:
+        type: string
+        format: uuid
+      example: 0193a0bb-0000-7b20-9e55-1b2c3d4e5f60
     XIdempotencyKeyHash:
       name: X-Idempotency-Key-Hash
       in: header
@@ -1560,9 +1576,10 @@ components:
 
     BudgetExceeded:
       description: |
-        The workspace budget is exhausted (`details.scope`: `workspace`; `indexing` for
-        `embed_document` once a paid embedder exists). No provider was called. Checked after
-        the idempotency check, so it never hides a committed result.
+        A budget is exhausted. `details.scope` names it: `workspace` (monthly); `site` (daily,
+        UTC; only internal chat with `X-Site-ID`); `indexing` (monthly) for `embed_document`
+        once a paid embedder exists. The workspace is checked before the site. No provider was
+        called. Checked after the idempotency check, so it never hides a committed result.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/XRequestId'

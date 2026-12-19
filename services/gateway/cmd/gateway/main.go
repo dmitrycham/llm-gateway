@@ -225,16 +225,24 @@ func withAnthropic(cat catalog.Catalog, cfg config.Config) (catalog.Catalog, err
 	return out.WithRules(catalog.Rule{Alias: autoAlias, Local: config.DefaultChatModel, Cloud: claudeAlias})
 }
 
-// checkBudgetLimits fails when the catalog has a cloud model and the default workspace
-// budget has neither a USD nor a token limit: a paid provider with no limit is a
-// configuration error (spec §6.4). A workspace with limits of its own (`gateway budget
-// set`) does not lift it: every new workspace starts with the defaults.
+// checkBudgetLimits fails when the catalog has a cloud model and the default workspace or
+// site budget has neither a USD nor a token limit: a paid provider with no limit is a
+// configuration error (spec §6.4). A workspace or site with limits of its own (`gateway
+// budget set`) does not lift it: every new one starts with the defaults.
 func checkBudgetLimits(cat catalog.Catalog, cfg config.Config) error {
-	if !cat.HasCloud() || !cfg.BudgetWorkspace.Unset() {
+	if !cat.HasCloud() {
 		return nil
 	}
-	return errors.New("GATEWAY_BUDGET_WORKSPACE_USD and GATEWAY_BUDGET_WORKSPACE_TOKENS are both off, " +
-		"but the catalog has cloud models: set at least one workspace budget limit")
+	var errs []error
+	if cfg.BudgetWorkspace.Unset() {
+		errs = append(errs, errors.New("GATEWAY_BUDGET_WORKSPACE_USD and GATEWAY_BUDGET_WORKSPACE_TOKENS are both off, "+
+			"but the catalog has cloud models: set at least one workspace budget limit"))
+	}
+	if cfg.BudgetSite.Unset() {
+		errs = append(errs, errors.New("GATEWAY_BUDGET_SITE_USD and GATEWAY_BUDGET_SITE_TOKENS are both off, "+
+			"but the catalog has cloud models: set at least one site budget limit"))
+	}
+	return errors.Join(errs...)
 }
 
 // internalChatConfig checks the models of condense and generate against the router under
@@ -374,12 +382,14 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	// One runner and one set of breakers for the three provider-calling routes, so a
 	// provider model's breaker counts the failures of all of them.
 	retrier := newRetrier(cfg, m, logger)
-	// Cloud attempts reserve in the workspace budget; the store settles each reservation
-	// with the attempt's usage row (spec §6.4).
+	// Cloud attempts reserve in the workspace budget, and those of an internal chat call with
+	// X-Site-ID also in the site's; the store settles each reservation with the attempt's
+	// usage row (spec §6.4).
 	reservationTTL := cfg.MaxDeadline + reservationMargin
 	logger.Info("budgets", "workspace_usd", limitName(cfg.BudgetWorkspace.USD),
 		"workspace_tokens", tokensName(cfg.BudgetWorkspace.Tokens),
 		"indexing_usd", limitName(cfg.BudgetIndexing.USD), "indexing_tokens", tokensName(cfg.BudgetIndexing.Tokens),
+		"site_usd", limitName(cfg.BudgetSite.USD), "site_tokens", tokensName(cfg.BudgetSite.Tokens),
 		"reservation_ttl", reservationTTL.String(), "reaper_interval", cfg.BudgetReaperInterval.String())
 	// The reaper settles the reservations of killed requests, and the cleanup deletes expired
 	// generation records; they only log while PostgreSQL is down. They stop with ctx, the
@@ -412,7 +422,7 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 			MaxDeadline:  cfg.MaxDeadline,
 		}, db, m, logger).WithRetry(retrier),
 		internalChatRoute: internalapi.NewChat(chatCfg, db, m, logger).WithRetry(retrier).
-			WithBudget(db, cfg.BudgetWorkspace, reservationTTL).WithGenerations(db),
+			WithBudget(db, cfg.BudgetWorkspace, reservationTTL).WithSiteBudget(cfg.BudgetSite).WithGenerations(db),
 		lookupRoute: internalapi.NewLookup(db, cfg.MaxDeadline, logger),
 	}
 	internalSrv := newServer(internalHandlerWithDrain(

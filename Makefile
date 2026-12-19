@@ -90,12 +90,12 @@ dev-key: ## Issue a gateway API key (NAME=dev, optional WORKSPACE_ID=<uuid>, PII
 		$(if $(LOCAL_ONLY),--local-only=$(LOCAL_ONLY)) \
 		$(if $(ALLOWED_PROVIDERS),--allowed-providers "$(ALLOWED_PROVIDERS)")
 
-budget-set: ## Set a monthly budget (SCOPE=workspace|indexing, SCOPE_ID=<workspace uuid>, USD=<decimal>|off, TOKENS=<n>|off); applies to the current period at once
+budget-set: ## Set a budget: monthly, or daily for a site (SCOPE=workspace|site|indexing, SCOPE_ID=<workspace uuid, or site uuid for site>, USD=<decimal>|off, TOKENS=<n>|off); applies to the current period at once
 	docker compose exec -T gateway gateway budget set --scope "$(or $(SCOPE),workspace)" --scope-id "$(SCOPE_ID)" \
 		$(if $(USD),--usd "$(USD)") \
 		$(if $(TOKENS),--tokens "$(TOKENS)")
 
-budget-show: ## Show a budget: limits, current period, reserved and spent (SCOPE=workspace|indexing, SCOPE_ID=<workspace uuid>)
+budget-show: ## Show a budget: limits, current period, reserved and spent (SCOPE=workspace|site|indexing, SCOPE_ID=<workspace uuid, or site uuid for site>)
 	docker compose exec -T gateway gateway budget show --scope "$(or $(SCOPE),workspace)" --scope-id "$(SCOPE_ID)"
 
 e2e: ## Run the Playwright tests against the running Compose stack

@@ -54,7 +54,8 @@ func EstimateTexts(texts []string) int64 {
 const operationEmbedDocument = "embed_document"
 
 // ScopeFor returns the budget scope of an operation: indexing for embed_document,
-// workspace for everything else (chat.completions, condense, generate, embed_query).
+// workspace for everything else (chat.completions, condense, generate, embed_query). The
+// site budget is not the scope of an operation: Admit adds it to the workspace's.
 func ScopeFor(operation string) string {
 	if operation == operationEmbedDocument {
 		return store.ScopeIndexing
@@ -89,8 +90,9 @@ type Reserver interface {
 }
 
 // reserveTimeout bounds one reservation, and one release: a short transaction on one period
-// row. A release may run after the request deadline and before the reply, but then no usage
-// row follows the reply, so it takes no more than the handlers' usageWriteTimeout.
+// row, or two for a call with a site. A release may run after the request deadline and
+// before the reply, but then no usage row follows the reply, so it takes no more than the
+// handlers' usageWriteTimeout.
 const reserveTimeout = 2 * time.Second
 
 // UnavailableError is a reservation that failed for another reason than the budget: the
@@ -117,8 +119,13 @@ type Request struct {
 	WorkspaceID uuid.UUID
 	// ApplicationID is invalid (NULL) for internal calls.
 	ApplicationID uuid.NullUUID
-	RequestID     string
-	Operation     string
+	// SiteID is the site of the call: an attempt in the workspace scope also reserves in its
+	// daily budget. Invalid for a call without a site.
+	SiteID uuid.NullUUID
+	// SiteDefaults are the limits of a new period of a site that has no budget_limits row.
+	SiteDefaults store.Limits
+	RequestID    string
+	Operation    string
 	// InputTokens is the upper bound of the request's input (EstimateChatInput).
 	InputTokens int64
 }
@@ -140,7 +147,8 @@ func NewGate(r Request) *Gate {
 // outputTokens. A local model never reserves (decision of LGW-59: only cloud models count
 // against a budget), and then Admit returns nil and Reservation is invalid. It returns:
 //
-//   - *store.BudgetExceededError when the period refuses the attempt;
+//   - *store.BudgetExceededError when a period, the workspace's or the site's, refuses the
+//     attempt;
 //   - the timeout or cancelled *provider.Error when ctx ended meanwhile;
 //   - *UnavailableError for any other failure.
 //
@@ -150,11 +158,17 @@ func (g *Gate) Admit(ctx context.Context, n int, e catalog.Entry, outputTokens i
 	if g.req.Reserver == nil || !e.Cloud() {
 		return nil
 	}
+	scope := ScopeFor(g.req.Operation)
+	var site *store.SiteBudget
+	if g.req.SiteID.Valid && scope == store.ScopeWorkspace {
+		site = &store.SiteBudget{ID: g.req.SiteID.UUID, Defaults: g.req.SiteDefaults}
+	}
 	rctx, cancel := context.WithTimeout(ctx, reserveTimeout)
 	defer cancel()
 	id, err := g.req.Reserver.Reserve(rctx, store.ReserveRequest{
-		Scope:         ScopeFor(g.req.Operation),
+		Scope:         scope,
 		ScopeID:       g.req.WorkspaceID,
+		Site:          site,
 		WorkspaceID:   g.req.WorkspaceID,
 		ApplicationID: g.req.ApplicationID,
 		RequestID:     g.req.RequestID,
@@ -175,6 +189,9 @@ func (g *Gate) Admit(ctx context.Context, n int, e catalog.Entry, outputTokens i
 	attrs := []any{
 		"request_id", g.req.RequestID, "operation", g.req.Operation, "provider", e.Provider,
 		"model", e.ProviderModel, "attempt", n,
+	}
+	if g.req.SiteID.Valid {
+		attrs = append(attrs, "site_id", g.req.SiteID.UUID.String())
 	}
 	if be, ok := errors.AsType[*store.BudgetExceededError](err); ok {
 		g.req.Logger.InfoContext(ctx, "budget refused attempt", append(attrs, "scope", be.Scope)...)

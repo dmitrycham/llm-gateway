@@ -64,6 +64,9 @@ const (
 	// without limits of its own (`gateway budget set`). No token limit by default.
 	DefaultBudgetWorkspaceUSD = "10"
 	DefaultBudgetIndexingUSD  = "5"
+	// DefaultBudgetSiteUSD is the default daily limit in USD of a site: one abused site can
+	// spend at most 10% of the default monthly workspace budget in a day. No token limit.
+	DefaultBudgetSiteUSD = "1"
 	// DefaultBudgetReaperInterval is how often expired budget reservations are settled.
 	DefaultBudgetReaperInterval = 30 * time.Second
 	// BudgetOff is the value of a budget limit variable that sets no limit.
@@ -170,6 +173,10 @@ type Config struct {
 	// BudgetIndexing are the same for the indexing scope (GATEWAY_BUDGET_INDEXING_USD,
 	// default 5; GATEWAY_BUDGET_INDEXING_TOKENS, default off).
 	BudgetIndexing store.Limits
+	// BudgetSite are the daily limits (UTC) of a site that has none of its own
+	// (GATEWAY_BUDGET_SITE_USD, default 1; GATEWAY_BUDGET_SITE_TOKENS, default off). The
+	// gateway does not start with both off when the catalog has a cloud model.
+	BudgetSite store.Limits
 	// BudgetReaperInterval is how often expired budget reservations are settled
 	// (GATEWAY_BUDGET_REAPER_INTERVAL, a Go duration above 0).
 	BudgetReaperInterval time.Duration
@@ -214,6 +221,7 @@ func Load(getenv func(string) string) (Config, error) {
 		RoutingThresholdChars: DefaultRoutingThresholdChars,
 		BudgetWorkspace:       store.Limits{USD: DefaultBudgetWorkspaceUSD},
 		BudgetIndexing:        store.Limits{USD: DefaultBudgetIndexingUSD},
+		BudgetSite:            store.Limits{USD: DefaultBudgetSiteUSD},
 		BudgetReaperInterval:  DefaultBudgetReaperInterval,
 	}
 	var errs []error
@@ -390,7 +398,7 @@ func loadRouting(getenv func(string) string, cfg *Config) []error {
 
 // loadBudget reads the default budget limits and the reaper interval into cfg, which holds
 // their defaults, and returns their errors. Both limits of a scope off is allowed here;
-// startup checks the workspace scope against the catalog (cmd/gateway).
+// startup checks the workspace and site scopes against the catalog (cmd/gateway).
 func loadBudget(getenv func(string) string, cfg *Config) []error {
 	var errs []error
 	usdVar := func(name string, dst *string) {
@@ -421,6 +429,8 @@ func loadBudget(getenv func(string) string, cfg *Config) []error {
 	tokensVar("GATEWAY_BUDGET_WORKSPACE_TOKENS", &cfg.BudgetWorkspace.Tokens)
 	usdVar("GATEWAY_BUDGET_INDEXING_USD", &cfg.BudgetIndexing.USD)
 	tokensVar("GATEWAY_BUDGET_INDEXING_TOKENS", &cfg.BudgetIndexing.Tokens)
+	usdVar("GATEWAY_BUDGET_SITE_USD", &cfg.BudgetSite.USD)
+	tokensVar("GATEWAY_BUDGET_SITE_TOKENS", &cfg.BudgetSite.Tokens)
 	if v := getenv("GATEWAY_BUDGET_REAPER_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
 		switch {
