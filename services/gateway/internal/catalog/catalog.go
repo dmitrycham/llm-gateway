@@ -85,9 +85,11 @@ type Entry struct {
 	// model in tests (mock-cloud).
 	Locality string `json:"locality,omitempty"`
 	// DefaultMaxOutputTokens is the output limit sent when the client sets none. The
-	// Claude API requires max_tokens, so anthropic entries must set it (ADR-013); the
-	// other adapters ignore it for now. Nil means unset; a pointer, so that an explicit 0
-	// is an error rather than "unset".
+	// Claude API requires max_tokens, so anthropic entries must set it (ADR-013), and so
+	// must every cloud entry: its budget reservation needs an output bound, so the public
+	// handler sends this limit to every cloud model (LGW-59). A local ollama or mock model
+	// does not get it. Nil means unset; a pointer, so that an explicit 0 is an error rather
+	// than "unset".
 	DefaultMaxOutputTokens *int `json:"default_max_output_tokens,omitempty"`
 	// Fallback is the alias of the model that serves a request when this one fails before
 	// its first chunk, or when the data policy or the request's parameters exclude this one
@@ -211,6 +213,13 @@ func (c Catalog) validate() error {
 			errs = append(errs, fmt.Errorf("models[%d] %q: default_max_output_tokens must be at least 1, got %d",
 				i, m.Alias, *m.DefaultMaxOutputTokens))
 		}
+		if m.Cloud() && m.DefaultMaxOutputTokens == nil && m.Provider != ProviderAnthropic {
+			// A cloud attempt reserves its worst-case cost before the call (spec §6.4), which
+			// needs an output bound when the client sets none. validateAnthropic says the same
+			// for its provider.
+			errs = append(errs, fmt.Errorf("models[%d] %q: default_max_output_tokens is required for a %s model",
+				i, m.Alias, LocalityCloud))
+		}
 		if m.Provider == ProviderAnthropic {
 			errs = append(errs, validateAnthropic(i, m)...)
 		} else if m.ReasoningEffort != "" && !slices.Contains(ReasoningEfforts, m.ReasoningEffort) {
@@ -332,6 +341,12 @@ func AnthropicEntries() ([]Entry, error) {
 // HasProvider reports whether any entry uses the provider.
 func (c Catalog) HasProvider(provider string) bool {
 	return slices.ContainsFunc(c.Models, func(e Entry) bool { return e.Provider == provider })
+}
+
+// HasCloud reports whether any model entry is a cloud model: one whose attempts reserve a
+// budget, so the gateway needs a workspace budget limit (cmd/gateway).
+func (c Catalog) HasCloud() bool {
+	return slices.ContainsFunc(c.Models, Entry.Cloud)
 }
 
 // With returns a copy of the catalog with entries added at the end, validated again, so

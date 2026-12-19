@@ -58,7 +58,8 @@ type ChatRequest struct {
 	ReasoningEffort string
 	// DefaultMaxOutputTokens comes from the catalog entry (Route.Entry.DefaultMaxOutputTokens):
 	// the output limit to send when MaxOutputTokens is nil. Zero means none. Only adapters
-	// whose provider requires a limit (anthropic) use it.
+	// whose provider requires a limit (anthropic) use it. For a cloud model the handlers
+	// always set MaxOutputTokens, because its budget reservation counts on the limit.
 	DefaultMaxOutputTokens int
 	// Operation is the usage label (condense, generate, or empty for external clients).
 	Operation string

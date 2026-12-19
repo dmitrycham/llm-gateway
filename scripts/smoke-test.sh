@@ -370,6 +370,24 @@ SQL
   done
   ok "gateway recorded the claude call with its token counts"
 
+  # The row is priced at the seeded claude-opus-5-5 price (migration 000008), and the call
+  # settled its reservation in the workspace budget: nothing left reserved, its cost spent.
+  # issue-key made a new workspace, so its period holds this call alone.
+  row="$(
+    psql_admin -v request="$request_id" <<'SQL'
+SELECT (u.price_id IS NOT NULL AND u.estimated_cost_usd > 0)::text,
+       coalesce((b.reserved_usd = 0 AND b.reserved_tokens = 0 AND b.spent_usd > 0)::text, 'no period')
+FROM gateway.llm_usage_events u
+LEFT JOIN gateway.budget_periods b
+  ON b.scope_type = 'workspace' AND b.scope_id = u.workspace_id
+  AND b.period_start = date_trunc('month', now() AT TIME ZONE 'UTC')::date
+WHERE u.request_id = :'request' AND u.provider = 'anthropic' AND u.outcome = 'success';
+SQL
+  )" || fail "claude: could not read the cost and the budget period"
+  [[ "$row" == 'true|true' ]] ||
+    fail "claude: want a priced usage row and a settled budget period (priced|settled), got '$row'"
+  ok "gateway priced the claude call and settled its budget reservation"
+
   [[ -n "$chat_workspace" ]] || return 0
   row="$(
     psql_admin -v workspace="$chat_workspace" <<'SQL'

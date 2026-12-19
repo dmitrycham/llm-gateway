@@ -73,8 +73,9 @@ func (a Attempt) Settle() bool {
 type Result struct {
 	// Attempt is the number of the last attempt that called the provider and that the
 	// handler must record, or 0 when there is none to record: ctx had ended before the
-	// first attempt, the breaker refused the call, ctx ended before the next attempt, or too
-	// little time was left for it. Any earlier attempt was already recorded through Report.
+	// first attempt, the breaker or the gate (RunRouteGated) refused the call, ctx ended
+	// before the attempt started, or too little time was left for it. Any earlier attempt was
+	// already recorded through Report.
 	Attempt int
 	// Candidate is the index into RunRoute's keys of the candidate of Attempt; when Attempt
 	// is 0, the candidate whose error is returned. Always 0 in Run.
@@ -83,6 +84,10 @@ type Result struct {
 	Start time.Time
 	// Latency is its duration, until fn returned.
 	Latency time.Duration
+	// Err is that attempt's own error, nil for a success. The returned error speaks for the
+	// whole request and loses NotSent once an earlier attempt may have been sent (sentAware);
+	// Err keeps it, so the handler does not charge an attempt that never reached the provider.
+	Err error
 }
 
 // FailedAttempt is a failed attempt after which RunRoute plans another one.
@@ -176,9 +181,9 @@ func (r *Runner) Run(ctx context.Context, key Key, fn func(Attempt) error, repor
 
 // RunRoute runs the candidates (keys) of one request in order: the primary first, then each
 // fallback (ADR-003, spec §6.1, §6.2). It returns the error of the last attempt, or of the
-// last breaker refusal, when none succeeds. A nil runner behaves as Single. report may be
-// nil. fn calls the model of Attempt.Candidate; what Run says about fn, Attempt.Ctx, Settle,
-// attempt timeouts and an ended ctx holds here too.
+// last breaker or gate refusal, when none succeeds. A nil runner behaves as Single. report
+// may be nil. fn calls the model of Attempt.Candidate; what Run says about fn, Attempt.Ctx,
+// Settle, attempt timeouts and an ended ctx holds here too.
 //
 //  1. Attempt numbers run on across candidates (1, 2, 3, then 4 on the next candidate), and
 //     provider.WithAttempt gets that request-wide number. MaxAttempts, the backoff exponent
@@ -191,15 +196,15 @@ func (r *Runner) Run(ctx context.Context, key Key, fn func(Attempt) error, repor
 //     attempt ended by its own attempt timeout and a next candidate exists, the candidate
 //     gets no more attempts.
 //  4. Candidate i hands over to candidate i+1, with no backoff wait, when it ends without
-//     success and either its breaker refused the call (nothing was attempted, nothing is
-//     reported), or its last attempt failed with a retryable *provider.Error and no further
-//     attempt of candidate i will run (attempts used up, the retry wait does not fit the
-//     time left, or rule 3); and in both cases ctx has not ended and rule 2 allows the next
-//     attempt. In every other case (a non-retryable error, a cancel, ctx ended, too little
+//     success and either its breaker or the gate (RunRouteGated) refused the call (nothing
+//     was attempted, nothing is reported), or its last attempt failed with a retryable
+//     *provider.Error and no further attempt of candidate i will run (attempts used up, the
+//     retry wait does not fit the time left, or rule 3); and in both cases ctx has not ended
+//     and rule 2 allows the next attempt. In every other case (a non-retryable error, a cancel, ctx ended, too little
 //     time, no next candidate) RunRoute returns as Run would.
 //  5. Before the first attempt of the next candidate, the last failed attempt of the
-//     previous one is reported, with FailedAttempt.Next set to the next index. A breaker
-//     refusal of the next candidate, or of any later one, moves on again when a further
+//     previous one is reported, with FailedAttempt.Next set to the next index. A breaker or
+//     gate refusal of the next candidate, or of any later one, moves on again when a further
 //     candidate exists; when the last candidate refuses, RunRoute returns Result.Attempt
 //     == 0 with Result.Candidate the last index and the refusal error.
 //  6. Once any attempt of any candidate may have reached a provider, the returned error
@@ -209,13 +214,35 @@ func (r *Runner) Run(ctx context.Context, key Key, fn func(Attempt) error, repor
 //  8. An empty keys is a programming error: RunRoute returns an error and never calls fn.
 func (r *Runner) RunRoute(ctx context.Context, keys []Key, fn func(Attempt) error, report RouteReport,
 ) (Result, error) {
+	return r.RunRouteGated(ctx, keys, nil, fn, report)
+}
+
+// Gate is called before each attempt, after the breaker admitted it and the time checks
+// passed: n is the attempt number it would get and candidate the index into keys. A non-nil
+// error refuses the attempt as an open breaker does (RunRoute rule 4): nothing is
+// attempted, counted or reported, and the request moves on to the next candidate, or ends
+// with that error. The error is returned as is, never through sentAware: it is not a
+// provider error. The handlers reserve the attempt's budget here (LGW-59).
+//
+// The gate may take time, so the runner checks the time again after it. When an admitted
+// attempt can no longer start, the runner calls release, which undoes what the gate did,
+// and ends the request. release may be nil (nothing to undo), is called at most once, and
+// is never called after a refusal or for an attempt that started.
+type Gate func(ctx context.Context, n, candidate int) (release func(), err error)
+
+// RunRouteGated is RunRoute with a gate; RunRoute is RunRouteGated with a nil gate, which
+// admits every attempt. The rules of RunRoute hold, with a gate refusal in place of a
+// breaker refusal.
+func (r *Runner) RunRouteGated(ctx context.Context, keys []Key, gate Gate, fn func(Attempt) error,
+	report RouteReport,
+) (Result, error) {
 	if r == nil {
 		r = single
 	}
 	if len(keys) == 0 {
 		return Result{}, errNoCandidates
 	}
-	s := &routeRun{r: r, ctx: ctx, keys: keys, fn: fn, report: report}
+	s := &routeRun{r: r, ctx: ctx, keys: keys, gate: gate, fn: fn, report: report}
 	for c := 0; ; c++ {
 		res, next, err := s.candidate(c)
 		if !next {
@@ -229,6 +256,7 @@ type routeRun struct {
 	r      *Runner
 	ctx    context.Context //nolint:containedctx // lives for one RunRoute call
 	keys   []Key
+	gate   Gate
 	fn     func(Attempt) error
 	report RouteReport
 
@@ -276,6 +304,29 @@ func (s *routeRun) candidate(c int) (res Result, next bool, err error) {
 			// its error with nothing more to record.
 			ticket.Done(Neutral)
 			return Result{Candidate: s.last.Candidate}, false, sentAware(s.last.Err, s.sent)
+		}
+		if s.gate != nil {
+			release, gerr := s.gate(ctx, s.n+1, c)
+			if gerr != nil {
+				// Refused like an open breaker: nothing was attempted, so nothing is reported,
+				// and the admitted ticket frees its half-open probe slot (Neutral).
+				ticket.Done(Neutral)
+				if hasNext && s.mayStartAttempt() {
+					return Result{}, true, nil
+				}
+				return Result{Candidate: c}, false, gerr
+			}
+			if !s.mayStartAttempt() {
+				// The time ran out during the gate: the request ends as in the checks above.
+				ticket.Done(Neutral)
+				if release != nil {
+					release()
+				}
+				if ctx.Err() != nil {
+					return Result{Candidate: c}, false, provider.FromContext(ctx, key.Provider)
+				}
+				return Result{Candidate: s.last.Candidate}, false, sentAware(s.last.Err, s.sent)
+			}
 		}
 
 		s.n++
@@ -361,7 +412,7 @@ func (s *routeRun) attempt(c int, ticket *Ticket) (res Result, timedOut bool, er
 		health = Failure
 	}
 	ticket.Done(health)
-	return Result{Attempt: n, Candidate: c, Start: start, Latency: latency}, timedOut, err
+	return Result{Attempt: n, Candidate: c, Start: start, Latency: latency, Err: err}, timedOut, err
 }
 
 // mayStartAttempt reports whether another attempt of the request may start (rule 2):

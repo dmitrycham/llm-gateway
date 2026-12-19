@@ -23,11 +23,16 @@ import (
 
 // The auto rule comes with the embedded claude entry only.
 func TestWithAnthropicAutoRule(t *testing.T) {
+	maxOut := 100 // a cloud entry needs default_max_output_tokens (LGW-59)
 	local := catalog.Entry{Alias: "default-chat", Provider: "mock", ProviderModel: "echo"}
-	cloud := catalog.Entry{Alias: "default-chat", Provider: "mock", ProviderModel: "echo", Locality: "cloud"}
+	cloud := catalog.Entry{
+		Alias: "default-chat", Provider: "mock", ProviderModel: "echo", Locality: "cloud", DefaultMaxOutputTokens: &maxOut,
+	}
 	other := catalog.Entry{Alias: "other", Provider: "mock", ProviderModel: "echo"}
 	auto := catalog.Entry{Alias: "auto", Provider: "mock", ProviderModel: "echo"}
-	cloudM := catalog.Entry{Alias: "m-cloud", Provider: "mock", ProviderModel: "echo", Locality: "cloud"}
+	cloudM := catalog.Entry{
+		Alias: "m-cloud", Provider: "mock", ProviderModel: "echo", Locality: "cloud", DefaultMaxOutputTokens: &maxOut,
+	}
 	ownRule := catalog.Rule{Alias: "auto", Local: "default-chat", Cloud: "m-cloud"}
 	claudeRule := catalog.Rule{Alias: "auto", Local: "default-chat", Cloud: "claude"}
 	ownClaude, err := catalog.AnthropicEntries()

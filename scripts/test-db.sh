@@ -19,6 +19,8 @@
 #
 # A running ai-worker is stopped first and started again at the end: its reaper would take the
 # expired jobs the queue tests set up, and its queries would fail while the tables are gone.
+# A running gateway is stopped and started again in the same way: its budget reaper would
+# settle the expired reservations the gateway reaper tests set up.
 #
 # The address, database name and password come from the running stack, not from .env:
 # Compose parses .env with its own rules (not shell), and shell variables override it.
@@ -62,12 +64,26 @@ migrate_schema() {
     "$@"
 }
 
-if [[ -n "$(docker compose ps --status running --quiet ai-worker)" ]]; then
-  echo "==> stopping ai-worker for the tests"
-  # Set before the stop, so an interrupted stop is undone too. The exit code stays the tests'.
-  trap 'docker compose start ai-worker || echo "could not start ai-worker again" >&2' EXIT
-  docker compose stop ai-worker
-fi
+# The services to start again at the end; one EXIT trap starts them all.
+stopped=()
+start_again() {
+  local service
+  # The ${…+…} form: bash 3.2 (macOS) treats an empty array as unset under set -u.
+  for service in ${stopped[@]+"${stopped[@]}"}; do
+    docker compose start "$service" || echo "could not start $service again" >&2
+  done
+}
+# Set before any stop, so an interrupted stop is undone too. The exit code stays the tests'.
+trap start_again EXIT
+
+# The gateway's password was read above, while it was still running.
+for service in ai-worker gateway; do
+  if [[ -n "$(docker compose ps --status running --quiet "$service")" ]]; then
+    echo "==> stopping $service for the tests"
+    stopped+=("$service")
+    docker compose stop "$service"
+  fi
+done
 
 for schema in gateway ai; do
   echo "==> $schema migrations: down -all"

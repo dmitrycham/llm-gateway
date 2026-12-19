@@ -541,14 +541,16 @@ func readTokens(t *testing.T, conn *pgx.Conn, id uuid.UUID) tokenRow {
 	return r
 }
 
-// tokenEvent is a valid usage row for the token tests.
+// tokenEvent is a valid usage row for the token tests. Its provider has no price row, so the
+// row's cost is NULL: with a priced model (anthropic/claude-opus-5-5 since LGW-59) a negative
+// token count gives a negative estimated_cost_usd, and that CHECK fires before the token one.
 func tokenEvent() store.UsageEvent {
 	return store.UsageEvent{
 		WorkspaceID: uuid.Must(uuid.NewV7()),
 		RequestID:   "0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2e",
 		Operation:   "chat.completions",
-		Provider:    "anthropic",
-		Model:       "claude-opus-5-5",
+		Provider:    uniq("noprice"),
+		Model:       "m",
 		Attempt:     1,
 		LatencyMs:   1,
 		Outcome:     store.OutcomeSuccess,

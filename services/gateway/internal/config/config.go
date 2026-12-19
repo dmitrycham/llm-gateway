@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,6 +60,14 @@ const (
 	DefaultRoutingThresholdChars = 12000
 	// MaxRoutingThresholdChars bounds GATEWAY_ROUTING_THRESHOLD_CHARS.
 	MaxRoutingThresholdChars = 100_000_000
+	// Default monthly budget limits in USD of a workspace and of its indexing, for a scope
+	// without limits of its own (`gateway budget set`). No token limit by default.
+	DefaultBudgetWorkspaceUSD = "10"
+	DefaultBudgetIndexingUSD  = "5"
+	// DefaultBudgetReaperInterval is how often expired budget reservations are settled.
+	DefaultBudgetReaperInterval = 30 * time.Second
+	// BudgetOff is the value of a budget limit variable that sets no limit.
+	BudgetOff = "off"
 )
 
 // Config holds the gateway settings.
@@ -153,6 +162,17 @@ type Config struct {
 	// GATEWAY_INTERNAL_ALLOWED_PROVIDERS (a comma-separated list; empty allows every
 	// provider). It applies to every workspace.
 	InternalPolicy catalog.Policy
+	// BudgetWorkspace are the monthly limits of a workspace that has none of its own
+	// (GATEWAY_BUDGET_WORKSPACE_USD, a decimal, default 10; GATEWAY_BUDGET_WORKSPACE_TOKENS,
+	// default off). "off" sets no limit. The gateway does not start with both off when the
+	// catalog has a cloud model (spec §6.4).
+	BudgetWorkspace store.Limits
+	// BudgetIndexing are the same for the indexing scope (GATEWAY_BUDGET_INDEXING_USD,
+	// default 5; GATEWAY_BUDGET_INDEXING_TOKENS, default off).
+	BudgetIndexing store.Limits
+	// BudgetReaperInterval is how often expired budget reservations are settled
+	// (GATEWAY_BUDGET_REAPER_INTERVAL, a Go duration above 0).
+	BudgetReaperInterval time.Duration
 }
 
 // Load reads the settings through getenv (os.Getenv in production). An unset or empty
@@ -192,6 +212,9 @@ func Load(getenv func(string) string) (Config, error) {
 		BreakerFailures:       DefaultBreakerFailures,
 		BreakerOpenDuration:   DefaultBreakerOpenDuration,
 		RoutingThresholdChars: DefaultRoutingThresholdChars,
+		BudgetWorkspace:       store.Limits{USD: DefaultBudgetWorkspaceUSD},
+		BudgetIndexing:        store.Limits{USD: DefaultBudgetIndexingUSD},
+		BudgetReaperInterval:  DefaultBudgetReaperInterval,
 	}
 	var errs []error
 
@@ -272,6 +295,7 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	errs = append(errs, loadRetry(getenv, &cfg)...)
 	errs = append(errs, loadRouting(getenv, &cfg)...)
+	errs = append(errs, loadBudget(getenv, &cfg)...)
 
 	if err := errors.Join(errs...); err != nil {
 		return Config{}, err
@@ -362,6 +386,88 @@ func loadRouting(getenv func(string) string, cfg *Config) []error {
 		cfg.InternalPolicy.AllowedProviders = providers
 	}
 	return errs
+}
+
+// loadBudget reads the default budget limits and the reaper interval into cfg, which holds
+// their defaults, and returns their errors. Both limits of a scope off is allowed here;
+// startup checks the workspace scope against the catalog (cmd/gateway).
+func loadBudget(getenv func(string) string, cfg *Config) []error {
+	var errs []error
+	usdVar := func(name string, dst *string) {
+		v := getenv(name)
+		if v == "" {
+			return
+		}
+		usd, err := ParseBudgetUSD(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			return
+		}
+		*dst = usd
+	}
+	tokensVar := func(name string, dst **int64) {
+		v := getenv(name)
+		if v == "" {
+			return
+		}
+		tokens, err := ParseBudgetTokens(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			return
+		}
+		*dst = tokens
+	}
+	usdVar("GATEWAY_BUDGET_WORKSPACE_USD", &cfg.BudgetWorkspace.USD)
+	tokensVar("GATEWAY_BUDGET_WORKSPACE_TOKENS", &cfg.BudgetWorkspace.Tokens)
+	usdVar("GATEWAY_BUDGET_INDEXING_USD", &cfg.BudgetIndexing.USD)
+	tokensVar("GATEWAY_BUDGET_INDEXING_TOKENS", &cfg.BudgetIndexing.Tokens)
+	if v := getenv("GATEWAY_BUDGET_REAPER_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("GATEWAY_BUDGET_REAPER_INTERVAL: %w", err))
+		case d <= 0:
+			errs = append(errs, fmt.Errorf("GATEWAY_BUDGET_REAPER_INTERVAL: must be above 0, got %q", v))
+		default:
+			cfg.BudgetReaperInterval = d
+		}
+	}
+	return errs
+}
+
+// budgetUSD is a USD limit that fits numeric(20, 9): up to 11 integer and 9 fraction
+// digits, no sign or exponent.
+var budgetUSD = regexp.MustCompile(`^[0-9]{1,11}(\.[0-9]{1,9})?$`)
+
+// ParseBudgetUSD parses a USD budget limit: a decimal such as "10" or "0.5", or "off"
+// (returned as "", no limit). The value stays decimal text: money never passes through a
+// float.
+func ParseBudgetUSD(v string) (string, error) {
+	if v == BudgetOff {
+		return "", nil
+	}
+	if !budgetUSD.MatchString(v) {
+		return "", fmt.Errorf("want a decimal of up to 11 integer and 9 fraction digits, or %q, got %q", BudgetOff, v)
+	}
+	return v, nil
+}
+
+// ParseBudgetTokens parses a token budget limit: a non-negative integer, or "off" (nil, no
+// limit).
+func ParseBudgetTokens(v string) (*int64, error) {
+	if v == BudgetOff {
+		return nil, nil //nolint:nilnil // nil is "no limit", not a missing value
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 || !allDigits(v) {
+		return nil, fmt.Errorf("want a non-negative integer, or %q, got %q", BudgetOff, v)
+	}
+	return &n, nil
+}
+
+// allDigits reports whether s is a non-empty run of ASCII digits (no sign).
+func allDigits(s string) bool {
+	return s != "" && strings.TrimLeft(s, "0123456789") == ""
 }
 
 // absoluteHTTPURL reports whether v is an absolute http or https URL with a host.

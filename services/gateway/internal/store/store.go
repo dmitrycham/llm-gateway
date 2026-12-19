@@ -39,7 +39,7 @@ type Principal struct {
 	Policy catalog.Policy
 }
 
-// Outcome values of gateway.llm_usage_events.
+// Outcome values of gateway.llm_usage_events; OutcomeUnknown (budget.go) is the reaper's.
 const (
 	OutcomeSuccess   = "success"
 	OutcomeError     = "error"
@@ -74,6 +74,13 @@ type UsageEvent struct {
 	// UsageSource is provider, estimated or unknown (ADR-013); empty is stored as unknown,
 	// and zeros with unknown mean "not reported", never a count.
 	UsageSource string
+	// ReservationID is the attempt's budget reservation; invalid (NULL) when it had none (a
+	// local model). RecordAttempt settles it in the same transaction as the usage row.
+	ReservationID uuid.NullUUID
+	// ChargeReserved charges the reserved amount instead of the reported usage
+	// (budget.ChargeReserved): the attempt may have been billed, but its usage is unknown.
+	// It applies only with a reservation.
+	ChargeReserved bool
 }
 
 // UsageSourceUnknown is the stored usage_source of an attempt without reported counts.
@@ -233,17 +240,29 @@ func (s *Store) CreateKey(ctx context.Context, applicationID uuid.UUID, displayP
 	return id, nil
 }
 
-// InsertUsageEvent records one provider attempt and returns the row's ID.
+// InsertUsageEvent records one provider attempt without an audit event, priced and
+// settled as RecordAttempt does, and returns the row's ID.
 func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) (uuid.UUID, error) {
-	return insertUsageEvent(ctx, s.pool, e)
+	var id uuid.UUID
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var err error
+		id, err = settleAndInsertUsage(ctx, tx, e)
+		return err
+	})
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("store: insert usage event: %w", err)
+	}
+	return id, nil
 }
 
 // RecordAttempt stores the usage row and the audit event of one provider attempt in one
 // transaction, so each attempt has both rows or neither. The audit event references the
-// usage row by its ID: request_id and attempt alone do not identify it.
+// usage row by its ID: request_id and attempt alone do not identify it. The usage row gets
+// the attempt's price and cost, and the attempt's budget reservation, if any, is settled
+// in the same transaction (settleAndInsertUsage).
 func (s *Store) RecordAttempt(ctx context.Context, u UsageEvent, a AuditEvent) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		usageID, err := insertUsageEvent(ctx, tx, u)
+		usageID, err := settleAndInsertUsage(ctx, tx, u)
 		if err != nil {
 			return err
 		}
@@ -292,7 +311,10 @@ func nullable(s string) *string {
 	return &s
 }
 
-func insertUsageEvent(ctx context.Context, db execer, e UsageEvent) (uuid.UUID, error) {
+// insertUsageEvent stores e with its cost (decimal text; nil is NULL, an unknown price) and
+// the price it was computed with (invalid: NULL).
+func insertUsageEvent(ctx context.Context, db execer, e UsageEvent, cost *string, priceID uuid.NullUUID,
+) (uuid.UUID, error) {
 	id := newID()
 	errorCode := nullable(e.ErrorCode)
 	// Marshalled here, so a nil map is SQL NULL and an empty one is {}, whatever the
@@ -314,11 +336,14 @@ func insertUsageEvent(ctx context.Context, db execer, e UsageEvent) (uuid.UUID, 
 		INSERT INTO gateway.llm_usage_events
 			(id, workspace_id, application_id, request_id, operation, provider, model,
 			 attempt, latency_ms, outcome, error_code, pii_redactions,
-			 input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usage_source)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17)`,
+			 input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usage_source,
+			 estimated_cost_usd, price_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17,
+			$18::text::numeric, $19)`,
 		id, e.WorkspaceID, e.ApplicationID, e.RequestID, e.Operation, e.Provider, e.Model,
 		e.Attempt, e.LatencyMs, e.Outcome, errorCode, redactions,
 		e.InputTokens, e.OutputTokens, e.CacheWriteTokens, e.CacheReadTokens, source,
+		cost, priceID,
 	); err != nil {
 		return uuid.Nil, fmt.Errorf("store: insert usage event: %w", err)
 	}

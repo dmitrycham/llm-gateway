@@ -1,11 +1,14 @@
 package config
 
 import (
+	"math"
 	"net/url"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
 func env(m map[string]string) func(string) string {
@@ -42,6 +45,9 @@ func TestDefaults(t *testing.T) {
 		BreakerFailures:       5,
 		BreakerOpenDuration:   30 * time.Second,
 		RoutingThresholdChars: 12000,
+		BudgetWorkspace:       store.Limits{USD: "10"},
+		BudgetIndexing:        store.Limits{USD: "5"},
+		BudgetReaperInterval:  30 * time.Second,
 	}
 	// InternalPolicy holds a slice, so Config is not comparable.
 	if !reflect.DeepEqual(cfg, want) {
@@ -74,10 +80,16 @@ func TestOverrides(t *testing.T) {
 		"GATEWAY_MIN_ATTEMPT_TIME":         "2s",
 		"GATEWAY_BREAKER_FAILURES":         "7",
 		"GATEWAY_BREAKER_OPEN_DURATION":    "1m",
+		"GATEWAY_BUDGET_WORKSPACE_USD":     "25.5",
+		"GATEWAY_BUDGET_WORKSPACE_TOKENS":  "1000000",
+		"GATEWAY_BUDGET_INDEXING_USD":      "off",
+		"GATEWAY_BUDGET_INDEXING_TOKENS":   "500",
+		"GATEWAY_BUDGET_REAPER_INTERVAL":   "5s",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
+	workspaceTokens, indexingTokens := int64(1_000_000), int64(500)
 	want := Config{
 		InternalAddr:          ":9999",
 		PublicAddr:            ":7777",
@@ -104,6 +116,9 @@ func TestOverrides(t *testing.T) {
 		BreakerFailures:       7,
 		BreakerOpenDuration:   time.Minute,
 		RoutingThresholdChars: DefaultRoutingThresholdChars,
+		BudgetWorkspace:       store.Limits{USD: "25.5", Tokens: &workspaceTokens},
+		BudgetIndexing:        store.Limits{Tokens: &indexingTokens},
+		BudgetReaperInterval:  5 * time.Second,
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -642,4 +657,113 @@ func TestEmbeddingConfigValidation(t *testing.T) {
 			})
 		}
 	})
+}
+
+// LGW-59: the default budget limits and the reaper interval. "off" means no limit and an
+// empty value means the default; every invalid value names its variable.
+func TestBudgetSettings(t *testing.T) {
+	tokens := func(n int64) *int64 { return &n }
+	valid := map[string]struct {
+		env       map[string]string
+		workspace store.Limits
+		indexing  store.Limits
+	}{
+		"defaults": {nil, store.Limits{USD: "10"}, store.Limits{USD: "5"}},
+		"empty means default": {
+			map[string]string{"GATEWAY_BUDGET_WORKSPACE_USD": "", "GATEWAY_BUDGET_WORKSPACE_TOKENS": ""},
+			store.Limits{USD: "10"}, store.Limits{USD: "5"},
+		},
+		"usd off, tokens set": {
+			map[string]string{"GATEWAY_BUDGET_WORKSPACE_USD": "off", "GATEWAY_BUDGET_WORKSPACE_TOKENS": "1000"},
+			store.Limits{Tokens: tokens(1000)}, store.Limits{USD: "5"},
+		},
+		"both off is allowed by Load": {
+			map[string]string{"GATEWAY_BUDGET_WORKSPACE_USD": "off", "GATEWAY_BUDGET_INDEXING_USD": "off"},
+			store.Limits{}, store.Limits{},
+		},
+		"zero usd":    {map[string]string{"GATEWAY_BUDGET_WORKSPACE_USD": "0"}, store.Limits{USD: "0"}, store.Limits{USD: "5"}},
+		"zero tokens": {map[string]string{"GATEWAY_BUDGET_INDEXING_TOKENS": "0"}, store.Limits{USD: "10"}, store.Limits{USD: "5", Tokens: tokens(0)}},
+		"max integer part": {
+			map[string]string{"GATEWAY_BUDGET_WORKSPACE_USD": "99999999999"}, store.Limits{USD: "99999999999"}, store.Limits{USD: "5"},
+		},
+		"nine fraction digits": {
+			map[string]string{"GATEWAY_BUDGET_WORKSPACE_USD": "0.123456789"}, store.Limits{USD: "0.123456789"}, store.Limits{USD: "5"},
+		},
+		"max int64 tokens": {
+			map[string]string{"GATEWAY_BUDGET_WORKSPACE_TOKENS": "9223372036854775807"},
+			store.Limits{USD: "10", Tokens: tokens(math.MaxInt64)}, store.Limits{USD: "5"},
+		},
+	}
+	for name, tc := range valid {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Load(env(tc.env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(cfg.BudgetWorkspace, tc.workspace) || !reflect.DeepEqual(cfg.BudgetIndexing, tc.indexing) {
+				t.Errorf("workspace %+v, indexing %+v; want %+v, %+v",
+					cfg.BudgetWorkspace, cfg.BudgetIndexing, tc.workspace, tc.indexing)
+			}
+		})
+	}
+
+	invalid := []struct{ name, value string }{
+		{"GATEWAY_BUDGET_WORKSPACE_USD", "1e3"},
+		{"GATEWAY_BUDGET_WORKSPACE_USD", "-1"},
+		{"GATEWAY_BUDGET_WORKSPACE_USD", "+1"},
+		{"GATEWAY_BUDGET_WORKSPACE_USD", "1.0000000001"}, // 10 fraction digits
+		{"GATEWAY_BUDGET_WORKSPACE_USD", "123456789012"}, // 12 integer digits
+		{"GATEWAY_BUDGET_WORKSPACE_USD", ".5"},
+		{"GATEWAY_BUDGET_WORKSPACE_USD", "5."},
+		{"GATEWAY_BUDGET_WORKSPACE_USD", "ten"},
+		{"GATEWAY_BUDGET_WORKSPACE_USD", "OFF"},
+		{"GATEWAY_BUDGET_WORKSPACE_USD", " 1"},
+		{"GATEWAY_BUDGET_INDEXING_USD", "$5"},
+		{"GATEWAY_BUDGET_WORKSPACE_TOKENS", "-1"},
+		{"GATEWAY_BUDGET_WORKSPACE_TOKENS", "+5"},
+		{"GATEWAY_BUDGET_WORKSPACE_TOKENS", "1.5"},
+		{"GATEWAY_BUDGET_WORKSPACE_TOKENS", "many"},
+		{"GATEWAY_BUDGET_WORKSPACE_TOKENS", "9223372036854775808"}, // above int64
+		{"GATEWAY_BUDGET_INDEXING_TOKENS", "1e6"},
+		{"GATEWAY_BUDGET_REAPER_INTERVAL", "0"},
+		{"GATEWAY_BUDGET_REAPER_INTERVAL", "-5s"},
+		{"GATEWAY_BUDGET_REAPER_INTERVAL", "30"},
+		{"GATEWAY_BUDGET_REAPER_INTERVAL", "soon"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name+"="+tc.value, func(t *testing.T) {
+			_, err := Load(env(map[string]string{tc.name: tc.value}))
+			if err == nil || !strings.Contains(err.Error(), tc.name) {
+				t.Errorf("Load() = %v, want an error naming %s", err, tc.name)
+			}
+		})
+	}
+
+	t.Run("a valid interval", func(t *testing.T) {
+		cfg, err := Load(env(map[string]string{"GATEWAY_BUDGET_REAPER_INTERVAL": "1ms"}))
+		if err != nil || cfg.BudgetReaperInterval != time.Millisecond {
+			t.Errorf("Load() = %v, %v", cfg.BudgetReaperInterval, err)
+		}
+	})
+}
+
+func TestParseBudgetValues(t *testing.T) {
+	if got, err := ParseBudgetUSD("off"); got != "" || err != nil {
+		t.Errorf("ParseBudgetUSD(off) = %q, %v", got, err)
+	}
+	if got, err := ParseBudgetUSD("0.50"); got != "0.50" || err != nil {
+		t.Errorf("ParseBudgetUSD(0.50) = %q, %v: the text must stay as written", got, err)
+	}
+	if got, err := ParseBudgetTokens("off"); got != nil || err != nil {
+		t.Errorf("ParseBudgetTokens(off) = %v, %v", got, err)
+	}
+	if got, err := ParseBudgetTokens("007"); err != nil || got == nil || *got != 7 {
+		t.Errorf("ParseBudgetTokens(007) = %v, %v", got, err)
+	}
+	if _, err := ParseBudgetTokens(""); err == nil {
+		t.Error("ParseBudgetTokens(empty) accepted")
+	}
+	if _, err := ParseBudgetUSD(""); err == nil {
+		t.Error("ParseBudgetUSD(empty) accepted")
+	}
 }

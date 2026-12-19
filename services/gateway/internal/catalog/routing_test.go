@@ -11,7 +11,7 @@ import (
 func routed(localExtra, cloudExtra, rules string) string {
 	s := `{"models":[` +
 		`{"alias":"l","provider":"ollama","provider_model":"lm","capabilities":[]` + localExtra + `},` +
-		`{"alias":"c","provider":"mock","provider_model":"cm","capabilities":[],"locality":"cloud"` + cloudExtra + `}]`
+		`{"alias":"c","provider":"mock","provider_model":"cm","capabilities":[],"locality":"cloud","default_max_output_tokens":100` + cloudExtra + `}]`
 	if rules != "" {
 		s += `,"rules":` + rules
 	}

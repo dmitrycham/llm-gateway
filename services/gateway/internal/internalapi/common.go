@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/budget"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/provider"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/retry"
@@ -74,6 +75,14 @@ func arrivalFromContext(ctx context.Context, r *http.Request) arrivalInfo {
 // (*store.Store).
 type AttemptRecorder interface {
 	RecordAttempt(ctx context.Context, u store.UsageEvent, a store.AuditEvent) error
+}
+
+// Budgeter reserves the budget of a cloud attempt before the provider call (*store.Store,
+// spec §6.4). RecordAttempt settles the reservation; ReleaseReservation gives back the one
+// of an attempt that never started.
+type Budgeter interface {
+	Reserve(ctx context.Context, r store.ReserveRequest, defaults store.Limits) (uuid.UUID, error)
+	ReleaseReservation(ctx context.Context, id uuid.UUID) error
 }
 
 // AttemptObserver records the metrics of one provider attempt (*metrics.Metrics).
@@ -289,11 +298,11 @@ func attemptOutcome(pe *provider.Error) (outcome, code string) {
 }
 
 // notCalled answers a request that ended without an attempt to record: the circuit
-// breaker refused the call, the request ended during a backoff wait, or too little time
-// was left after it (the attempt before it is already recorded). A client that left gets
-// no reply.
+// breaker or the budget refused the call, the request ended during a backoff wait, or too
+// little time was left after it (the attempt before it is already recorded). A client that
+// left gets no reply. attempted reports that an earlier attempt of the request was made.
 func notCalled(w http.ResponseWriter, r *http.Request, logger *slog.Logger, callErr error, key retry.Key,
-	deadlineHit bool,
+	deadlineHit, attempted bool,
 ) {
 	reqID := requestid.FromContext(r.Context())
 	if errors.Is(callErr, retry.ErrCircuitOpen) {
@@ -304,7 +313,40 @@ func notCalled(w http.ResponseWriter, r *http.Request, logger *slog.Logger, call
 		logger.DebugContext(r.Context(), "client gone before the next provider attempt", "request_id", reqID)
 		return
 	}
+	if m, ok := mapBudgetError(callErr, attempted); ok {
+		writeFailure(w, r, m)
+		return
+	}
 	writeFailure(w, r, mapError(asProviderError(callErr, key.Provider), deadlineHit))
+}
+
+// mapBudgetError maps a refusal of the budget gate (budget.Gate.Admit) to its gateway.yaml
+// response, and reports whether err is one: 402 budget_exceeded when the budget refused,
+// 503 dependency_unavailable when the store could not reserve. The 503 is safe to repeat
+// only when no attempt of the request was made (attempted false): an earlier one may have
+// been billed. Internal calls write no audit event for a refusal.
+func mapBudgetError(err error, attempted bool) (mapped, bool) {
+	if be, ok := errors.AsType[*store.BudgetExceededError](err); ok {
+		return mapped{
+			status: http.StatusPaymentRequired,
+			body: apierror.Error{
+				Message: "The budget for this workspace is exhausted",
+				Type:    apierror.TypeInsufficientQuota, Code: apierror.CodeBudgetExceeded,
+				Details: map[string]any{"scope": be.Scope},
+			},
+		}, true
+	}
+	if _, ok := errors.AsType[*budget.UnavailableError](err); ok {
+		return mapped{
+			status: http.StatusServiceUnavailable,
+			body: apierror.Error{
+				Message: "A required dependency is unavailable", Type: apierror.TypeAPI,
+				Code: apierror.CodeDependencyUnavailable, Retryable: !attempted,
+				Details: map[string]any{"dependency": "postgres"},
+			},
+		}, true
+	}
+	return mapped{}, false
 }
 
 // attemptNumber is the attempt column value; an unset number counts as the first.

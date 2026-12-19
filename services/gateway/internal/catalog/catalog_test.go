@@ -120,7 +120,7 @@ func TestSupports(t *testing.T) {
 func TestParseLocality(t *testing.T) {
 	c, err := Parse([]byte(`{"models":[
 		{"alias":"local","provider":"ollama","provider_model":"m","locality":"local"},
-		{"alias":"cloud","provider":"mock","provider_model":"echo","locality":"cloud"},
+		{"alias":"cloud","provider":"mock","provider_model":"echo","locality":"cloud","default_max_output_tokens":100},
 		{"alias":"unset","provider":"ollama","provider_model":"m"},
 		{"alias":"empty","provider":"ollama","provider_model":"m","locality":""}]}`))
 	if err != nil {

@@ -8,7 +8,8 @@
 // provider adapters and resolves the models of the internal operations, so a bad config
 // fails at once.
 //
-// `gateway issue-key` creates a dev API key instead (issuekey.go).
+// `gateway issue-key` creates a dev API key instead (issuekey.go), and `gateway budget
+// set|show` sets and shows budget limits (budget.go).
 package main
 
 import (
@@ -23,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -32,6 +34,7 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/auth"
+	"github.com/dmitrycham/llm-gateway/services/gateway/internal/budget"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/catalog"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/chatapi"
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/config"
@@ -55,6 +58,10 @@ const (
 	// internalShutdownTimeout is the minimum window given to the internal listener after
 	// the public drain finishes, so an active /metrics scrape or probe can complete.
 	internalShutdownTimeout = 2 * time.Second
+	// reservationMargin is added to GATEWAY_MAX_DEADLINE for the TTL of a budget
+	// reservation: every attempt ends by its request's deadline, and its usage row follows
+	// within seconds, so the reaper never settles the reservation of a live attempt.
+	reservationMargin = 60 * time.Second
 	// Route patterns; also used as the bounded route labels in metrics.
 	chatRoute         = "POST /v1/chat/completions"
 	embeddingsRoute   = "POST /internal/v1/embeddings"
@@ -79,6 +86,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == budgetCommand {
+		if err := budgetCmd(context.Background(), os.Args[2:], os.Getenv, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "budget:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(os.Getenv, logger, listenTCP); err != nil {
 		logger.Error("gateway stopped", "error", err)
 		os.Exit(1)
@@ -99,6 +113,9 @@ func newProviders(cfg config.Config, logger *slog.Logger) (*routing.Router, prov
 	}
 	cat, err = withAnthropic(cat, cfg)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkBudgetLimits(cat, cfg); err != nil {
 		return nil, nil, err
 	}
 	ollamaAdapter := ollama.New(cfg.OllamaBaseURL, nil)
@@ -198,6 +215,18 @@ func withAnthropic(cat catalog.Catalog, cfg config.Config) (catalog.Catalog, err
 	}
 	//nolint:wrapcheck // already prefixed
 	return out.WithRules(catalog.Rule{Alias: autoAlias, Local: config.DefaultChatModel, Cloud: claudeAlias})
+}
+
+// checkBudgetLimits fails when the catalog has a cloud model and the default workspace
+// budget has neither a USD nor a token limit: a paid provider with no limit is a
+// configuration error (spec §6.4). A workspace with limits of its own (`gateway budget
+// set`) does not lift it: every new workspace starts with the defaults.
+func checkBudgetLimits(cat catalog.Catalog, cfg config.Config) error {
+	if !cat.HasCloud() || !cfg.BudgetWorkspace.Unset() {
+		return nil
+	}
+	return errors.New("GATEWAY_BUDGET_WORKSPACE_USD and GATEWAY_BUDGET_WORKSPACE_TOKENS are both off, " +
+		"but the catalog has cloud models: set at least one workspace budget limit")
 }
 
 // internalChatConfig checks the models of condense and generate against the router under
@@ -337,6 +366,28 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	// One runner and one set of breakers for the three provider-calling routes, so a
 	// provider model's breaker counts the failures of all of them.
 	retrier := newRetrier(cfg, m, logger)
+	// Cloud attempts reserve in the workspace budget; the store settles each reservation
+	// with the attempt's usage row (spec §6.4).
+	reservationTTL := cfg.MaxDeadline + reservationMargin
+	logger.Info("budgets", "workspace_usd", limitName(cfg.BudgetWorkspace.USD),
+		"workspace_tokens", tokensName(cfg.BudgetWorkspace.Tokens),
+		"indexing_usd", limitName(cfg.BudgetIndexing.USD), "indexing_tokens", tokensName(cfg.BudgetIndexing.Tokens),
+		"reservation_ttl", reservationTTL.String(), "reaper_interval", cfg.BudgetReaperInterval.String())
+	// Settles the reservations of killed requests; it only logs while PostgreSQL is down. It
+	// stops with ctx, the signal context, so the drain does not wait for it: a reap
+	// transaction is short, and one cut off rolls back and runs again later. The deferred
+	// stop runs before db.Close (deferred earlier), which would otherwise wait for the
+	// reaper's connection.
+	reaperCtx, stopReaper := context.WithCancel(ctx)
+	reaperDone := make(chan struct{})
+	go func() {
+		defer close(reaperDone)
+		budget.RunReaper(reaperCtx, db, cfg.BudgetReaperInterval, logger)
+	}()
+	defer func() {
+		stopReaper()
+		<-reaperDone
+	}()
 	internalRoutes := map[string]http.Handler{
 		embeddingsRoute: internalapi.NewEmbeddings(embedder, internalapi.EmbeddingConfig{
 			ProviderName: cfg.LLMProvider,
@@ -345,14 +396,16 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 			MaxBatchSize: cfg.EmbeddingMaxBatchSize,
 			MaxDeadline:  cfg.MaxDeadline,
 		}, db, m, logger).WithRetry(retrier),
-		internalChatRoute: internalapi.NewChat(chatCfg, db, m, logger).WithRetry(retrier),
+		internalChatRoute: internalapi.NewChat(chatCfg, db, m, logger).WithRetry(retrier).
+			WithBudget(db, cfg.BudgetWorkspace, reservationTTL),
 	}
 	internalSrv := newServer(internalHandlerWithDrain(
 		health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), internalRoutes, cfg.ServiceToken, m,
 		shuttingDown.Load, draining.Load),
 		logger)
 	publicSrv := newServer(closeWhenShuttingDown(shuttingDown.Load,
-		publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger).WithRetry(retrier), m, logger)), logger)
+		publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger).WithRetry(retrier).
+			WithBudget(db, cfg.BudgetWorkspace, reservationTTL), m, logger)), logger)
 	servers := []*http.Server{internalSrv, publicSrv}
 	serveErr := make(chan error, len(servers))
 	for i, ln := range []net.Listener{internalLn, publicLn} {
@@ -390,6 +443,22 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 	}
 	logger.Info("stopped")
 	return nil
+}
+
+// limitName is a USD limit for the log: "off" when unset.
+func limitName(usd string) string {
+	if usd == "" {
+		return config.BudgetOff
+	}
+	return usd
+}
+
+// tokensName is a token limit for the log: "off" when unset.
+func tokensName(tokens *int64) string {
+	if tokens == nil {
+		return config.BudgetOff
+	}
+	return strconv.FormatInt(*tokens, 10)
 }
 
 // gatewayServers names the two servers, so shutdownServers cannot get them swapped: both

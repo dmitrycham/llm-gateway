@@ -1558,8 +1558,9 @@ components:
 
     BudgetExceeded:
       description: |
-        The workspace or application budget is exhausted. Checked after the idempotency
-        check, so it never hides a committed result.
+        The workspace budget is exhausted (`details.scope`: `workspace`; `indexing` for
+        `embed_document` once a paid embedder exists). No provider was called. Checked after
+        the idempotency check, so it never hides a committed result.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/XRequestId'
