@@ -248,8 +248,11 @@ make smoke                    # scripts/smoke-test.sh
   both. A price change is a new row with a later `valid_from` in a new migration, never an
   update, so old rows keep the price they were charged (see
   `services/gateway/migrations/000008_create_model_prices.up.sql`).
-  - Scopes: `workspace` (monthly, UTC; public chat and internal `condense`/`generate`) and
-    `indexing` (monthly, for `embed_document`). Site budgets come later.
+  - Scopes: `workspace` (monthly, UTC; public chat and internal `condense`/`generate`),
+    `indexing` (monthly, for `embed_document`) and `site` (daily, UTC; internal chat calls
+    with `X-Site-ID`). A call with a site must fit both its workspace's and its site's budget:
+    one transaction reserves the same amount in both, or in neither, and both settle together.
+    The workspace is checked first, so `details.scope` is `workspace` when both are exhausted.
   - Only cloud models reserve. Before each attempt on a cloud model, the gateway reserves its
     worst case in the workspace's current period, atomically: input estimate (UTF-8 bytes of
     the messages plus a small overhead, which over-reserves about 3-4 times) at the highest
@@ -275,13 +278,16 @@ make smoke                    # scripts/smoke-test.sh
     stored one, else the current period's, else the default below), so `TOKENS=5000000`
     alone adds a token limit and keeps the USD limit; `USD=off` removes one. At least one
     limit stays set. `make budget-show SCOPE=workspace SCOPE_ID=<uuid>` prints the
-    limits, the current period, and what is reserved and spent. A workspace without limits
+    limits, the current period, and what is reserved and spent. `SCOPE=site` takes the
+    site's UUID as `SCOPE_ID`, and its limits are daily. A workspace or site without limits
     of its own gets the defaults when its period starts:
     - `GATEWAY_BUDGET_WORKSPACE_USD` (default `10`), `GATEWAY_BUDGET_WORKSPACE_TOKENS`
       (default `off`): a decimal (up to 11 integer and 9 fraction digits) or a token count,
       or `off`. Both `off` with a cloud model in the catalog stops the gateway at startup.
     - `GATEWAY_BUDGET_INDEXING_USD` (default `5`), `GATEWAY_BUDGET_INDEXING_TOKENS`
       (default `off`).
+    - `GATEWAY_BUDGET_SITE_USD` (default `1`), `GATEWAY_BUDGET_SITE_TOKENS` (default `off`):
+      per day. Both `off` with a cloud model in the catalog stops the gateway at startup too.
     - `GATEWAY_BUDGET_REAPER_INTERVAL`: how often expired reservations are settled (a Go
       duration, default `30s`).
 - Internal listener (`:8081`, private network only — never published in Compose or the
@@ -295,7 +301,10 @@ make smoke                    # scripts/smoke-test.sh
     No fallback to another embedding model (`503 provider_unavailable` on outage).
   - `POST /internal/v1/chat/completions` serves `condense` and `generate` for `ai-service`
     (ADR-003), without streaming. It needs the same three headers. The gateway picks the model
-    by operation; the caller cannot.
+    by operation; the caller cannot. The optional `X-Site-ID` (a UUID) names the site of the
+    visitor's session: the call also reserves in the site's daily budget, and its usage rows
+    carry the `site_id`. Without it only the workspace budget applies. The gateway trusts the
+    caller and does not check that the site belongs to the workspace.
   - Idempotency on that route: `X-Idempotency-Key-Hash` and `X-Idempotency-Request-Hash` are
     accepted only with `generate` and only together (`400 invalid_request` otherwise). With
     them the gateway stores the outcome in `gateway.generation_requests` (ADR-009), and a retry

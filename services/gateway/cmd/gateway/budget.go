@@ -28,9 +28,10 @@ type budgetStore interface {
 	BudgetStatus(ctx context.Context, scope string, scopeID uuid.UUID) (store.BudgetStatus, error)
 }
 
-const budgetUsage = "usage: gateway budget set --scope workspace|indexing --scope-id <uuid> " +
+const budgetUsage = "usage: gateway budget set --scope workspace|site|indexing --scope-id <uuid> " +
 	"[--usd <decimal>|off] [--tokens <n>|off]\n" +
-	"       gateway budget show --scope workspace|indexing --scope-id <uuid>"
+	"       gateway budget show --scope workspace|site|indexing --scope-id <uuid>\n" +
+	"The limits are monthly for workspace and indexing, daily for site (UTC)."
 
 // budgetCmd runs `gateway budget set|show` against the database of GATEWAY_DATABASE_URL.
 func budgetCmd(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) error {
@@ -53,11 +54,19 @@ func budgetCmd(ctx context.Context, args []string, getenv func(string) string, s
 		return err //nolint:wrapcheck // already prefixed
 	}
 	defer db.Close()
-	defaults := cfg.BudgetWorkspace
-	if cmd.scope == store.ScopeIndexing {
-		defaults = cfg.BudgetIndexing
+	return cmd.run(ctx, db, scopeDefaults(cfg, cmd.scope), stdout)
+}
+
+// scopeDefaults returns the configured default limits of a budget scope.
+func scopeDefaults(cfg config.Config, scope string) store.Limits {
+	switch scope {
+	case store.ScopeSite:
+		return cfg.BudgetSite
+	case store.ScopeIndexing:
+		return cfg.BudgetIndexing
+	default:
+		return cfg.BudgetWorkspace
 	}
-	return cmd.run(ctx, db, defaults, stdout)
 }
 
 // budgetArgs is a parsed `gateway budget` command.
@@ -69,20 +78,20 @@ type budgetArgs struct {
 	change store.LimitsChange
 }
 
-// parseBudgetArgs parses the flags of subcommand sub (set or show). --scope is workspace or
-// indexing; --scope-id is the workspace's UUID for both. set needs --usd, --tokens or
-// both, with a decimal (USD), a non-negative integer (tokens) or off. A flag left out keeps
-// the limit in force, so the store, which knows that limit, checks that at least one
-// remains set.
+// parseBudgetArgs parses the flags of subcommand sub (set or show). --scope is workspace,
+// site or indexing; --scope-id is the site's UUID for site, the workspace's for the others.
+// set needs --usd, --tokens or both, with a decimal (USD), a non-negative integer (tokens)
+// or off. A flag left out keeps the limit in force, so the store, which knows that limit,
+// checks that at least one remains set.
 func parseBudgetArgs(sub string, args []string, stderr io.Writer) (budgetArgs, error) {
 	fs := flag.NewFlagSet(budgetCommand+" "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	scope := fs.String("scope", "", "budget scope: workspace or indexing")
-	scopeID := fs.String("scope-id", "", "workspace UUID (both scopes)")
+	scope := fs.String("scope", "", "budget scope: workspace or indexing (monthly), or site (daily, UTC)")
+	scopeID := fs.String("scope-id", "", "UUID of the site for scope site, of the workspace for the others")
 	var usd, tokens *string
 	if sub == "set" {
-		usd = fs.String("usd", "", "monthly USD limit, a decimal such as 10 or 0.5, or off; left out: unchanged")
-		tokens = fs.String("tokens", "", "monthly token limit, or off; left out: unchanged")
+		usd = fs.String("usd", "", "USD limit, monthly (daily for a site), a decimal such as 10 or 0.5, or off; left out: unchanged")
+		tokens = fs.String("tokens", "", "token limit, monthly (daily for a site), or off; left out: unchanged")
 	}
 	if err := fs.Parse(args); err != nil {
 		return budgetArgs{}, err //nolint:wrapcheck // flag already printed it

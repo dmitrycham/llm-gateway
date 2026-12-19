@@ -25,9 +25,11 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
-// Required internal request headers (gateway.yaml).
+// Internal request headers (gateway.yaml). The workspace and the deadline are required; the
+// site is optional, and only the chat route reads it.
 const (
 	WorkspaceIDHeader = "X-Workspace-ID"
+	SiteIDHeader      = "X-Site-ID"
 	DeadlineHeader    = "X-Request-Deadline-Ms"
 )
 
@@ -127,13 +129,37 @@ func parseWorkspaceID(v string) (uuid.UUID, *apierror.Error) {
 	if v == "" {
 		return uuid.Nil, invalid(WorkspaceIDHeader, "Header "+WorkspaceIDHeader+" is required")
 	}
+	return parseUUIDHeader(WorkspaceIDHeader, v)
+}
+
+// parseSiteID reads the optional X-Site-ID: the result is invalid without the header. It
+// reads Values, not Get, so an empty or repeated header does not pass as absent. The gateway
+// has no table of sites, so it does not check that the site belongs to the workspace: it
+// trusts the caller through the service token, as for X-Workspace-ID.
+func parseSiteID(header http.Header) (uuid.NullUUID, *apierror.Error) {
+	values := header.Values(SiteIDHeader)
+	if len(values) == 0 {
+		return uuid.NullUUID{}, nil
+	}
+	if len(values) > 1 {
+		return uuid.NullUUID{}, invalid(SiteIDHeader, "Header "+SiteIDHeader+" must be sent once")
+	}
+	id, e := parseUUIDHeader(SiteIDHeader, values[0])
+	if e != nil {
+		return uuid.NullUUID{}, e
+	}
+	return uuid.NullUUID{UUID: id, Valid: true}, nil
+}
+
+// parseUUIDHeader parses v, the value of the header name.
+func parseUUIDHeader(name, v string) (uuid.UUID, *apierror.Error) {
 	// OpenAPI format: uuid requires the canonical 36-character hyphenated form.
 	if len(v) != 36 {
-		return uuid.Nil, invalid(WorkspaceIDHeader, "Header "+WorkspaceIDHeader+" must be a valid UUID")
+		return uuid.Nil, invalid(name, "Header "+name+" must be a valid UUID")
 	}
 	id, err := uuid.Parse(v)
 	if err != nil {
-		return uuid.Nil, invalid(WorkspaceIDHeader, "Header "+WorkspaceIDHeader+" must be a valid UUID")
+		return uuid.Nil, invalid(name, "Header "+name+" must be a valid UUID")
 	}
 	return id, nil
 }
@@ -332,11 +358,14 @@ func mapNotCalled(callErr error, providerName string, deadlineHit, attempted boo
 // been billed. Internal calls write no audit event for a refusal.
 func mapBudgetError(err error, attempted bool) (mapped, bool) {
 	if be, ok := errors.AsType[*store.BudgetExceededError](err); ok {
+		msg := "The budget for this workspace is exhausted"
+		if be.Scope == store.ScopeSite {
+			msg = "The budget for this site is exhausted"
+		}
 		return mapped{
 			status: http.StatusPaymentRequired,
 			body: apierror.Error{
-				Message: "The budget for this workspace is exhausted",
-				Type:    apierror.TypeInsufficientQuota, Code: apierror.CodeBudgetExceeded,
+				Message: msg, Type: apierror.TypeInsufficientQuota, Code: apierror.CodeBudgetExceeded,
 				Details: map[string]any{"scope": be.Scope},
 			},
 		}, true
