@@ -83,16 +83,18 @@ func ChargeReserved(err error, usageSource string) bool {
 }
 
 // Reserver reserves the budget of one attempt, and releases the reservation of an attempt
-// that never started (*store.Store).
+// that never started (*store.Store). An ID that Reserve returns together with an error means
+// that the reservation may exist, so the caller must release it; uuid.Nil with an error means
+// that none exists.
 type Reserver interface {
 	Reserve(ctx context.Context, r store.ReserveRequest, defaults store.Limits) (uuid.UUID, error)
 	ReleaseReservation(ctx context.Context, id uuid.UUID) error
 }
 
 // reserveTimeout bounds one reservation, and one release: a short transaction on one period
-// row, or two for a call with a site. A release may run after the request deadline and
-// before the reply, but then no usage row follows the reply, so it takes no more than the
-// handlers' usageWriteTimeout.
+// row, or two for a call with a site. A release, also the one after a failed reservation, may
+// run after the request deadline and before the reply, but then no usage row follows the
+// reply, so it takes no more than the handlers' usageWriteTimeout.
 const reserveTimeout = 2 * time.Second
 
 // UnavailableError is a reservation that failed for another reason than the budget: the
@@ -153,6 +155,10 @@ func NewGate(r Request) *Gate {
 //   - *UnavailableError for any other failure.
 //
 // Each refusal is logged: the handler records nothing for an attempt that never started.
+//
+// When Reserve cannot tell whether its COMMIT took effect (the reply was lost), Admit
+// releases the reservation itself before it returns. A COMMIT that takes effect only after
+// that release stays with the reaper: the release cannot see an uncommitted row.
 func (g *Gate) Admit(ctx context.Context, n int, e catalog.Entry, outputTokens int64) error {
 	g.current = uuid.NullUUID{}
 	if g.req.Reserver == nil || !e.Cloud() {
@@ -197,12 +203,20 @@ func (g *Gate) Admit(ctx context.Context, n int, e catalog.Entry, outputTokens i
 		g.req.Logger.InfoContext(ctx, "budget refused attempt", append(attrs, "scope", be.Scope)...)
 		return be
 	}
+	// The error is chosen before the release: the request may end during it, and that must not
+	// turn a store failure into a timeout.
+	var failure error
 	if perr := provider.FromContext(ctx, e.Provider); perr != nil {
 		// The request ended while the store worked: its own end, not a store failure.
-		return perr
+		failure = perr
+	} else {
+		g.req.Logger.ErrorContext(ctx, "budget reservation failed", append(attrs, "error", err)...)
+		failure = &UnavailableError{Err: err}
 	}
-	g.req.Logger.ErrorContext(ctx, "budget reservation failed", append(attrs, "error", err)...)
-	return &UnavailableError{Err: err}
+	if id != uuid.Nil {
+		g.release(ctx, id)
+	}
+	return failure
 }
 
 // Release gives back the reservation of the attempt Admit admitted last, which never
@@ -214,6 +228,12 @@ func (g *Gate) Release(ctx context.Context) {
 	}
 	id := g.current.UUID
 	g.current = uuid.NullUUID{}
+	g.release(ctx, id)
+}
+
+// release removes reservation id from the store. It outlives ctx, which may have ended, and
+// only logs a failure.
+func (g *Gate) release(ctx context.Context, id uuid.UUID) {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reserveTimeout)
 	defer cancel()
 	if err := g.req.Reserver.ReleaseReservation(rctx, id); err != nil {

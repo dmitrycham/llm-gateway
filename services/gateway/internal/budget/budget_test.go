@@ -151,6 +151,8 @@ type fakeReserver struct {
 	releaseCtxErr   error
 	releaseDeadline time.Time
 	releaseHasDL    bool
+	// onRelease runs inside ReleaseReservation, before it answers.
+	onRelease func()
 }
 
 func (f *fakeReserver) ReleaseReservation(ctx context.Context, id uuid.UUID) error {
@@ -159,6 +161,9 @@ func (f *fakeReserver) ReleaseReservation(ctx context.Context, id uuid.UUID) err
 	f.released = append(f.released, id)
 	f.releaseCtxErr = ctx.Err()
 	f.releaseDeadline, f.releaseHasDL = ctx.Deadline()
+	if f.onRelease != nil {
+		f.onRelease()
+	}
 	return f.releaseErr
 }
 
@@ -538,6 +543,172 @@ func TestGateRelease(t *testing.T) {
 		if g.Reservation().Valid {
 			t.Errorf("Reservation = %+v, want none", g.Reservation())
 		}
+	})
+}
+
+// LGW-68: Reserve returns an ID together with an error when its COMMIT may have taken
+// effect; Admit releases that reservation itself and returns the error it chose before.
+func TestGateAdmitReleasesLostCommit(t *testing.T) {
+	lostID := uuid.MustParse("55555555-5555-7555-8555-555555555555")
+	boom := errors.New("store: reserve: conn closed")
+	lost := func(store.ReserveRequest) (uuid.UUID, error) { return lostID, boom }
+	// gate builds a gate whose logs go to logs.
+	gate := func(f *fakeReserver, logs *lockedBuffer) *budget.Gate {
+		return budget.NewGate(budget.Request{
+			Reserver: f, Defaults: store.Limits{USD: "10"}, TTL: time.Minute,
+			Logger: slog.New(slog.NewTextHandler(logs, nil)), RequestID: "req-1", Operation: "condense",
+		})
+	}
+	wantReleased := func(t *testing.T, f *fakeReserver, want ...uuid.UUID) {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if fmt.Sprint(f.released) != fmt.Sprint(want) {
+			t.Errorf("released = %v, want %v", f.released, want)
+		}
+	}
+
+	t.Run("store failure: released once, unavailable, nothing left for Release", func(t *testing.T) {
+		f := &fakeReserver{reply: lost}
+		g := gate(f, &lockedBuffer{})
+		err := g.Admit(t.Context(), 1, cloudEntry, 10)
+		ue, ok := errors.AsType[*budget.UnavailableError](err)
+		if !ok || !errors.Is(ue, boom) {
+			t.Fatalf("Admit = %v, want *UnavailableError wrapping the store error", err)
+		}
+		wantReleased(t, f, lostID)
+		if g.Reservation().Valid {
+			t.Errorf("Reservation = %+v, want none", g.Reservation())
+		}
+		g.Release(t.Context())
+		wantReleased(t, f, lostID)
+	})
+	t.Run("the release context is live and bounded", func(t *testing.T) {
+		f := &fakeReserver{reply: lost}
+		_ = gate(f, &lockedBuffer{}).Admit(t.Context(), 1, cloudEntry, 10)
+		if f.releaseCtxErr != nil {
+			t.Errorf("release context was done: %v", f.releaseCtxErr)
+		}
+		if !f.releaseHasDL {
+			t.Fatal("the release context has no deadline")
+		}
+		if left := time.Until(f.releaseDeadline); left > 3*time.Second {
+			t.Errorf("release deadline in %v; want a short one", left)
+		}
+	})
+	t.Run("request cancelled during Reserve: cancelled error, released with a live context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) {
+			cancel()
+			return lostID, context.Canceled
+		}}
+		err := gate(f, &lockedBuffer{}).Admit(ctx, 1, cloudEntry, 10)
+		pe, ok := errors.AsType[*provider.Error](err)
+		if !ok || pe.Class != provider.ClassCancelled {
+			t.Errorf("Admit = %v, want a cancelled *provider.Error", err)
+		}
+		wantReleased(t, f, lostID)
+		if f.releaseCtxErr != nil {
+			t.Errorf("release context was done: %v", f.releaseCtxErr)
+		}
+	})
+	t.Run("request deadline passed: timeout error, released with a live context", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) {
+			return lostID, context.DeadlineExceeded
+		}}
+		err := gate(f, &lockedBuffer{}).Admit(ctx, 1, cloudEntry, 10)
+		pe, ok := errors.AsType[*provider.Error](err)
+		if !ok || pe.Class != provider.ClassTimeout {
+			t.Errorf("Admit = %v, want a timeout *provider.Error", err)
+		}
+		wantReleased(t, f, lostID)
+		if f.releaseCtxErr != nil {
+			t.Errorf("release context was done: %v", f.releaseCtxErr)
+		}
+		if left := time.Until(f.releaseDeadline); !f.releaseHasDL || left > 3*time.Second {
+			t.Errorf("release deadline = %v (has=%v); want within about 2s", left, f.releaseHasDL)
+		}
+	})
+	t.Run("no ID, no release", func(t *testing.T) {
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		expired, cancelExp := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancelExp()
+		cases := map[string]struct {
+			ctx context.Context
+			err error
+		}{
+			"store failure": {t.Context(), boom},
+			"cancel":        {cancelled, context.Canceled},
+			"deadline":      {expired, context.DeadlineExceeded},
+		}
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) { return uuid.Nil, tc.err }}
+				if err := gate(f, &lockedBuffer{}).Admit(tc.ctx, 1, cloudEntry, 10); err == nil {
+					t.Fatal("Admit = nil, want an error")
+				}
+				wantReleased(t, f)
+			})
+		}
+	})
+	t.Run("a refusal never releases, also with an ID", func(t *testing.T) {
+		f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) {
+			return lostID, &store.BudgetExceededError{Scope: store.ScopeSite}
+		}}
+		err := gate(f, &lockedBuffer{}).Admit(t.Context(), 1, cloudEntry, 10)
+		if _, ok := errors.AsType[*store.BudgetExceededError](err); !ok {
+			t.Errorf("Admit = %v, want *BudgetExceededError", err)
+		}
+		wantReleased(t, f)
+	})
+	t.Run("a failed release is logged and the error is unchanged", func(t *testing.T) {
+		logs := &lockedBuffer{}
+		f := &fakeReserver{reply: lost, releaseErr: errors.New("release refused")}
+		err := gate(f, logs).Admit(t.Context(), 1, cloudEntry, 10)
+		ue, ok := errors.AsType[*budget.UnavailableError](err)
+		if !ok || !errors.Is(ue, boom) {
+			t.Errorf("Admit = %v, want *UnavailableError wrapping the store error", err)
+		}
+		if !strings.Contains(logs.String(), "budget reservation not released") ||
+			!strings.Contains(logs.String(), "release refused") {
+			t.Errorf("log = %q", logs.String())
+		}
+		wantReleased(t, f, lostID)
+	})
+	t.Run("the request ending during the release does not change the error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		f := &fakeReserver{reply: lost, onRelease: cancel}
+		err := gate(f, &lockedBuffer{}).Admit(ctx, 1, cloudEntry, 10)
+		if _, ok := errors.AsType[*budget.UnavailableError](err); !ok {
+			t.Errorf("Admit = %v, want *UnavailableError", err)
+		}
+		wantReleased(t, f, lostID)
+	})
+	t.Run("the next attempt is admitted and not released", func(t *testing.T) {
+		newID := uuid.MustParse("66666666-6666-7666-8666-666666666666")
+		calls := 0
+		f := &fakeReserver{reply: func(store.ReserveRequest) (uuid.UUID, error) {
+			calls++
+			if calls == 1 {
+				return lostID, boom
+			}
+			return newID, nil
+		}}
+		g := gate(f, &lockedBuffer{})
+		if err := g.Admit(t.Context(), 1, cloudEntry, 10); err == nil {
+			t.Fatal("first Admit = nil, want an error")
+		}
+		if err := g.Admit(t.Context(), 2, cloudEntry, 10); err != nil {
+			t.Fatalf("second Admit = %v", err)
+		}
+		if got := g.Reservation(); got != (uuid.NullUUID{UUID: newID, Valid: true}) {
+			t.Errorf("Reservation = %+v, want %s", got, newID)
+		}
+		wantReleased(t, f, lostID)
 	})
 }
 

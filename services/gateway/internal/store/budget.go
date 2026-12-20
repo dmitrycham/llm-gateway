@@ -140,6 +140,10 @@ func (e *BudgetExceededError) Error() string {
 //     refuses. A refusal is a *BudgetExceededError with the scope of that period, and
 //     nothing is written: a refusal by the site also undoes the workspace's part.
 //  4. One reservation row for both periods, which expires after TTL.
+//
+// An ID returned together with an error means that the outcome of the COMMIT is unknown: the
+// reservation may exist, and the caller must release it (ReleaseReservation). Every other
+// error returns uuid.Nil, and then no reservation exists.
 func (s *Store) Reserve(ctx context.Context, r ReserveRequest, defaults Limits) (uuid.UUID, error) {
 	if r.InputTokens < 0 || r.OutputTokens < 0 {
 		return uuid.Nil, fmt.Errorf("store: reserve: negative token count (%d, %d)", r.InputTokens, r.OutputTokens)
@@ -151,6 +155,8 @@ func (s *Store) Reserve(ctx context.Context, r ReserveRequest, defaults Limits) 
 		return uuid.Nil, fmt.Errorf("store: reserve: a site budget needs scope %s, got %q", ScopeWorkspace, r.Scope)
 	}
 	id := newID()
+	// committing is set when only the COMMIT is left to fail.
+	committing := false
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, limitsLockShared, r.Scope, r.ScopeID); err != nil {
 			return fmt.Errorf("lock limits: %w", err)
@@ -202,13 +208,18 @@ func (s *Store) Reserve(ctx context.Context, r ReserveRequest, defaults Limits) 
 		); err != nil {
 			return fmt.Errorf("reservation: %w", err)
 		}
+		committing = true
 		return nil
 	})
 	if err != nil {
 		if be, ok := errors.AsType[*BudgetExceededError](err); ok {
 			return uuid.Nil, be
 		}
-		return uuid.Nil, fmt.Errorf("store: reserve: %w", err)
+		err = fmt.Errorf("store: reserve: %w", err)
+		if committing {
+			return id, err
+		}
+		return uuid.Nil, err
 	}
 	return id, nil
 }
