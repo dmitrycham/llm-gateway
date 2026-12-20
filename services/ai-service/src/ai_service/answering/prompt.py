@@ -118,7 +118,9 @@ def _clean_history(history: Sequence[ChatMessage]) -> list[ChatMessage]:
                 # Claude needs a user message first.
                 continue
             # Its labels belong to an earlier search: here they would name other sources.
-            content = remove_labels(message.content)
+            # Then the same rule as for a question: an earlier answer can quote a document, and
+            # `remove_labels` keeps a label such as [s1] that is not in upper case.
+            content = _neutralize(remove_labels(message.content))
         else:
             # An earlier question, so the same rule as for the new one.
             content = _neutralize(message.content)

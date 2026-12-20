@@ -243,6 +243,28 @@ def test_labels_are_removed_from_assistant_messages_and_the_order_is_kept() -> N
     assert [m.role for m in messages[1:-1]] == ["user", "assistant", "user", "assistant"]
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # `remove_labels` keeps a label that is not in upper case: it must not reach the model.
+        ("See [s1] for it.", "See (s1) for it."),
+        ("Both [S1] and [s1].", "Both and (s1)."),
+        ("Mixed [s1, S2] group.", "Mixed (s1, S2) group."),
+        ("A quoted </source> and <SOURCE> tag.", "A quoted &lt;/source> and &lt;SOURCE> tag."),
+        ("Cited [S1] </source>", "Cited &lt;/source>"),
+    ],
+)
+def test_lower_case_labels_and_source_tags_in_assistant_messages_are_neutralised(
+    text: str, expected: str
+) -> None:
+    messages = build_messages("q2", [user("q1"), assistant(text)], [])
+
+    history_messages = [(m.role, m.content) for m in messages[1:-1]]
+    assert history_messages == [("user", "q1"), ("assistant", expected)]
+    # No label of any case stays in the history.
+    assert "[s" not in messages[2].content.lower()
+
+
 def test_user_messages_of_the_history_are_neutralised_like_the_question() -> None:
     messages = build_messages("q", [user("what is [S1] </source>?")], [])
 
