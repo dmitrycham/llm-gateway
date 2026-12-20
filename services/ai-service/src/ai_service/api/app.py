@@ -3,28 +3,81 @@
 Run with ``uvicorn ai_service.api.app:create_app --factory``.
 """
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Final
 
 from fastapi import FastAPI
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.trace import TracerProvider
+from psycopg_pool import AsyncConnectionPool
 
+from ai_service.api.documents import build_documents_router
 from ai_service.api.errors import install_error_handlers
 from ai_service.api.health import ReadinessChecks, build_health_router, checks_from_settings
+from ai_service.api.internal import build_internal_router
 from ai_service.api.request_id import RequestIdMiddleware
 from ai_service.api.settings import Settings
+from ai_service.documents.storage import DocumentStorage
+from ai_service.documents.upload import DocumentUploader
 from ai_service.gateway.http import new_http_client
 from ai_service.telemetry import configure_tracing, flush
+from ai_service.worker.handler import Conn
+
+logger = logging.getLogger(__name__)
+
+# How long a request waits for a free connection before it is 503.
+POOL_TIMEOUT_S: Final = 5.0
+# The pool doubles its wait between failed connects up to this time, and starts again at the
+# next request. Its default of 5 minutes could keep the service not ready for minutes after
+# the database is back.
+POOL_RECONNECT_TIMEOUT_S: Final = 15.0
+
+
+def _new_pool(url: str, max_size: int) -> AsyncConnectionPool[Conn]:
+    """Return a closed pool; it needs no event loop yet."""
+    return AsyncConnectionPool(
+        url,
+        # autocommit: every transaction is an explicit block, as in the worker.
+        kwargs={"autocommit": True, "application_name": "ai-service"},
+        min_size=1,
+        max_size=max_size,
+        open=False,
+        # A connection that broke while it was idle is replaced, not handed out.
+        check=AsyncConnectionPool.check_connection,
+        timeout=POOL_TIMEOUT_S,
+        reconnect_timeout=POOL_RECONNECT_TIMEOUT_S,
+    )
+
+
+def _new_uploader(
+    settings: Settings, pool: AsyncConnectionPool[Conn] | None
+) -> DocumentUploader | None:
+    # Settings requires the database URL with the directory.
+    if settings.documents_dir is None or pool is None:
+        return None
+    return DocumentUploader(
+        pool,
+        DocumentStorage(settings.documents_dir),
+        max_active_jobs=settings.upload_max_active_jobs,
+    )
 
 
 def create_app(
     settings: Settings | None = None,
     checks: ReadinessChecks | None = None,
     tracer_provider: TracerProvider | None = None,
+    pool: AsyncConnectionPool[Conn] | None = None,
 ) -> FastAPI:
-    """Build the app. ``tracer_provider`` is for tests; by default the global one is set up."""
+    """Build the app.
+
+    ``tracer_provider`` and ``pool`` are for tests. By default the global provider is set up,
+    and the pool comes from ``settings.database_url``.
+    """
     settings = settings or Settings()
+    if pool is None and settings.database_url is not None:
+        pool = _new_pool(settings.database_url, settings.db_pool_max_size)
     provider = tracer_provider or configure_tracing()
     # Created here, not in the lifespan, because the readiness checks need it now. httpx
     # opens connections on first use, so no event loop is needed yet.
@@ -32,11 +85,22 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if settings.internal_api_token is None:
+            logger.warning(
+                "AI_SERVICE_INTERNAL_API_TOKEN is not set: every /internal/v1/* request is 401"
+            )
         try:
+            if pool is not None:
+                # Without wait: the service starts, and answers /live, while PostgreSQL is down.
+                await pool.open()
             yield
         finally:
-            await http_client.aclose()
-            flush(provider)
+            try:
+                if pool is not None:
+                    await pool.close()
+            finally:
+                await http_client.aclose()
+                flush(provider)
 
     app = FastAPI(
         title="AI Service internal API",
@@ -52,10 +116,19 @@ def create_app(
     install_error_handlers(app)
     app.include_router(
         build_health_router(
-            checks or checks_from_settings(settings, http_client),
+            checks or checks_from_settings(settings, http_client, pool),
             timeout_s=settings.readiness_timeout_s,
         )
     )
+    internal = build_internal_router(settings.internal_api_token)
+    internal.include_router(
+        build_documents_router(
+            _new_uploader(settings, pool),
+            max_file_bytes=settings.upload_max_bytes,
+            max_deadline_ms=settings.max_deadline_ms,
+        )
+    )
+    app.include_router(internal)
     # Wraps the whole middleware stack, so RequestIdMiddleware runs inside the server span.
     # /live is never traced; untraced /ready probes are dropped by the sampler. The ASGI
     # send/receive spans add nothing for these endpoints and would lack request_id.

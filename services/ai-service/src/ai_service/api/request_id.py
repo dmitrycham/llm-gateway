@@ -2,8 +2,10 @@
 
 import re
 import uuid
+from typing import Final
 
 from opentelemetry import trace
+from pydantic import JsonValue
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -17,6 +19,11 @@ _STATE_KEY = "request_id"
 # Same patterns as `RequestId` in internal-ai.yaml: UUID or ULID.
 _UUID = re.compile(r"[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 _ULID = re.compile(r"[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}")
+
+# The same rule for the exported schema, which the drift check compares with the contract.
+REQUEST_ID_JSON_SCHEMA: Final[dict[str, JsonValue]] = {
+    "anyOf": [{"pattern": f"^{_UUID.pattern}$"}, {"pattern": f"^{_ULID.pattern}$"}]
+}
 
 
 def is_valid_request_id(value: str) -> bool:

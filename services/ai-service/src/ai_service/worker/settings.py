@@ -4,13 +4,12 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Self
 
-from psycopg import ProgrammingError
-from psycopg.conninfo import conninfo_to_dict
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ai_service.gateway.models import DEFAULT_DEADLINE_MARGIN_MS
 from ai_service.queue import QueueConfig
+from ai_service.settings_checks import check_database_url, check_header_token
 
 DAY_S = 86_400.0
 
@@ -72,18 +71,7 @@ class WorkerSettings(BaseSettings):
     @field_validator("database_url")
     @classmethod
     def _database_url_parses(cls, value: str) -> str:
-        # Here and not at the first connect: libpq quotes the broken part of the URL in its
-        # message, and the loops would log it on every try.
-        try:
-            fields = conninfo_to_dict(value)
-        except ProgrammingError:
-            raise ValueError("not a valid PostgreSQL connection URL") from None
-        # With an unescaped "@", "/" or ":" in the password, libpq takes part of it for the
-        # host, port or database name, and connection errors quote those. The "@" that was
-        # meant to end the password then always lands in one of the other fields.
-        if any("@" in str(v) for k, v in fields.items() if k not in ("user", "password")):
-            raise ValueError("unexpected '@': percent-encode the user and the password")
-        return value
+        return check_database_url(value)
 
     @property
     def queue_config(self) -> QueueConfig:
@@ -119,8 +107,7 @@ class WorkerSettings(BaseSettings):
         if not value:
             raise ValueError("documents_dir is set, so gateway_service_token is required")
         # Anything else cannot be sent in a header, and every job would fail.
-        if not value.isascii() or not value.isprintable() or " " in value:
-            raise ValueError("gateway_service_token must be printable ASCII without spaces")
+        check_header_token("gateway_service_token", value)
         if not self.embedding_provider:
             raise ValueError("documents_dir is set, so embedding_provider is required")
         return self

@@ -1,18 +1,28 @@
-"""Single error format of internal-ai.yaml (`ErrorResponse`) and the handlers that emit it."""
+"""Single error format of internal-ai.yaml (`ErrorResponse`) and the handlers that emit it.
+
+The document routes have codes of their own in the same format (`DocumentErrorResponse`): a
+new code in the shared list would be a breaking change for every other operation.
+"""
 
 import logging
 from collections.abc import Mapping, Sequence
 from http import HTTPStatus
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
+import psycopg
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 
-from ai_service.api.request_id import HEADER_REQUEST_ID, get_request_id
+from ai_service.api.request_id import (
+    HEADER_REQUEST_ID,
+    REQUEST_ID_JSON_SCHEMA,
+    get_request_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +42,24 @@ ErrorCode = Literal[
     "internal_error",
 ]
 
+DocumentErrorCode = Literal[
+    "not_found",
+    "file_too_large",
+    "unsupported_file_type",
+    "validation_failed",
+    "too_many_jobs",
+]
+
+
+def _drop_default(schema: dict[str, Any]) -> None:
+    del schema["default"]
+
+
+# Optional in the contract, but never null: a body without details has no such key.
+# Plain aliases: with `type`, pydantic applies the Field to the alias and not to the field.
+_Details = Annotated[dict[str, Any] | SkipJsonSchema[None], Field(json_schema_extra=_drop_default)]
+_RequestId = Annotated[str, Field(json_schema_extra=REQUEST_ID_JSON_SCHEMA)]
+
 
 class _Model(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -42,22 +70,65 @@ class Error(_Model):
     # Never holds secrets or user message text (internal-ai.yaml).
     message: str
     retryable: bool
-    details: dict[str, Any] | None = None
+    details: _Details = None
 
 
 class ErrorResponse(_Model):
     error: Error
-    request_id: str
+    request_id: _RequestId
+
+
+class DocumentError(_Model):
+    code: DocumentErrorCode
+    # Never holds a title, a file name or document text.
+    message: str
+    retryable: bool
+    details: _Details = None
+
+
+class DocumentErrorResponse(_Model):
+    error: DocumentError
+    request_id: _RequestId
+
+
+class ApiError(Exception):
+    """Ends the request with this error. For code that has no response to return."""
+
+    def __init__(
+        self,
+        status_code: int,
+        error: Error | DocumentError,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        super().__init__(error.code)
+        self.status_code = status_code
+        self.error = error
+        self.headers = headers
+
+
+def dependency_unavailable(dependency: str, *, retryable: bool = True) -> ApiError:
+    """The 503 for a dependency that is down, or not configured (``retryable=False``)."""
+    error = Error(
+        code="dependency_unavailable",
+        message="A required dependency is unavailable",
+        retryable=retryable,
+        details={"dependency": dependency},
+    )
+    return ApiError(HTTPStatus.SERVICE_UNAVAILABLE, error)
 
 
 def error_response(
     request: Request,
     status_code: int,
-    error: Error,
+    error: Error | DocumentError,
     headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
     request_id = get_request_id(request)
-    body = ErrorResponse(error=error, request_id=request_id)
+    body = (
+        DocumentErrorResponse(error=error, request_id=request_id)
+        if isinstance(error, DocumentError)
+        else ErrorResponse(error=error, request_id=request_id)
+    )
     return JSONResponse(
         body.model_dump(mode="json", exclude_none=True),
         status_code=status_code,
@@ -146,6 +217,21 @@ async def _on_http_error(request: Request, exc: StarletteHTTPException) -> JSONR
     return error_response(request, exc.status_code, error, headers=exc.headers)
 
 
+async def _on_api_error(request: Request, exc: ApiError) -> JSONResponse:
+    return error_response(request, exc.status_code, exc.error, headers=exc.headers)
+
+
+async def _on_database_error(request: Request, exc: psycopg.OperationalError) -> JSONResponse:
+    # The type and the SQLSTATE only: libpq's message names the host, port and user.
+    logger.warning(
+        "postgres unavailable: %s sqlstate=%s request_id=%s",
+        type(exc).__name__,
+        exc.sqlstate,
+        get_request_id(request),
+    )
+    return await _on_api_error(request, dependency_unavailable("postgres"))
+
+
 def _internal_error(request: Request) -> JSONResponse:
     # Not retryable: the failure may have happened after a paid gateway call.
     error = Error(code="internal_error", message="Internal server error", retryable=False)
@@ -171,5 +257,8 @@ def install_error_handlers(app: FastAPI) -> None:
     app.exception_handler(RequestValidationError)(_on_validation_error)
     # Starlette's class, not FastAPI's subclass: router 404/405 raise the Starlette one.
     app.exception_handler(StarletteHTTPException)(_on_http_error)
+    app.exception_handler(ApiError)(_on_api_error)
+    # The pool's PoolTimeout is one too. Other psycopg errors are bugs, so they stay a 500.
+    app.exception_handler(psycopg.OperationalError)(_on_database_error)
     # Runs in ServerErrorMiddleware, outside RequestIdMiddleware.
     app.exception_handler(Exception)(_on_unhandled_error)

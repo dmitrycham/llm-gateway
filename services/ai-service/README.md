@@ -27,10 +27,90 @@ Settings come from environment variables only (no `.env` file is read):
 | `AI_SERVICE_REDIS_HOST`          | unset      | Redis host; unset turns off the Redis check   |
 | `AI_SERVICE_REDIS_PORT`          | `6379`     | Redis port                                    |
 | `AI_SERVICE_READINESS_TIMEOUT_S` | `1.0`      | Timeout of each readiness check, seconds      |
+| `AI_SERVICE_DATABASE_URL`        | unset      | Connection URL as `ai_service`, without a password; libpq reads `PGPASSWORD`. Unset: no connection pool |
+| `AI_SERVICE_DB_POOL_MAX_SIZE`    | `20`       | Largest number of database connections        |
+| `AI_SERVICE_INTERNAL_API_TOKEN`  | unset      | Token that callers send to `/internal/v1/*`. Unset: every call is `401` |
+| `AI_SERVICE_MAX_DEADLINE_MS`     | `60000`    | Largest accepted `X-Request-Deadline-Ms`      |
+| `AI_SERVICE_DOCUMENTS_DIR`       | unset      | Root of the source files, shared with ai-worker. Unset: every upload is `503` |
+| `AI_SERVICE_UPLOAD_MAX_BYTES`    | `10485760` | Largest source file                           |
+| `AI_SERVICE_UPLOAD_MAX_ACTIVE_JOBS` | `3`     | Active indexing jobs per workspace            |
 
-`/internal/health/ready` answers 503 until PostgreSQL and the gateway accept TCP
-connections. For now the checks only open a TCP connection; they become real queries once
-the database pool and the HTTP gateway client exist.
+`AI_SERVICE_DOCUMENTS_DIR` needs the database URL and the token: without them the service does
+not start. The token is a secret of its own, printable ASCII without spaces, and not the
+gateway's `GATEWAY_SERVICE_TOKEN`.
+
+The service starts while PostgreSQL is down. `/internal/health/ready` answers 503 until a
+`SELECT 1` through the connection pool succeeds and the gateway reports ready. Without
+`AI_SERVICE_DATABASE_URL` (the k3s pods) there is no pool, and the PostgreSQL check only opens a
+TCP connection to `AI_SERVICE_POSTGRES_HOST`.
+
+Every `/internal/v1/*` call needs `Authorization: Bearer <AI_SERVICE_INTERNAL_API_TOKEN>`,
+`X-Request-ID` and `X-Request-Deadline-Ms`. The token is checked first, before the headers and
+before any byte of the body is read. The deadline covers the whole request, the reading of the
+body included; when it ends, the answer is `504 timeout`.
+
+## Uploading documents
+
+`POST /internal/v1/workspaces/{workspace_id}/documents` takes `multipart/form-data` with `file`,
+`title` (1 to 200 characters) and optionally `document_id`, which adds a version to that
+document. It answers `202` with `document_id`, `version_id`, `job_id` and `deduplicated` before
+the indexing starts. The code is `ai_service.documents`:
+
+1. **Stage.** The file is copied to `tmp/{upload_id}` under the documents directory, hashed
+   (SHA-256) and checked: it must be UTF-8 text (a byte order mark is allowed) and have some
+   text. The file name and the `Content-Type` of the part are ignored.
+2. **Commit.** One transaction takes the workspace's upload lock, looks for the same content,
+   checks the job limit, writes the document, the version and the job, and as its last step
+   renames the file to `workspaces/{workspace_id}/sha256/{hash}/{upload_id}`. So a committed
+   version always has its file ([ADR-015](../../docs/decisions/015-blobstore-volume-then-s3.md)).
+3. **Clean up.** The temporary file is always deleted, and the final one too when the transaction
+   failed before its `COMMIT`.
+
+**Deduplication.** The same content creates nothing and returns the existing IDs with
+`deduplicated: true`, also for parallel uploads. The title does not matter. What counts as the
+same content:
+
+| Where the version is | States that count |
+| --- | --- |
+| In the target document (`document_id`) | Every state; a `failed` one is retried |
+| In another document of the workspace | `indexed`, `indexing`, `pending` |
+| The same, for an upload without `document_id` | Also `failed`, if it is the document's latest version: it is retried |
+
+Deleted documents and other workspaces never count.
+
+**Retry of a failed version.** The same content again makes the `failed` version `pending` with a
+new file and a new job (`deduplicated: false`). Its chunks and embeddings are kept and reused. If
+the document has a newer version, the retried one gets the next version number; otherwise the
+worker would not activate it.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | Missing or invalid header; not multipart, or malformed; a second file or a third text field |
+| 401 | `unauthenticated` | Missing or wrong token, or none is configured |
+| 404 | `not_found` | `document_id` is unknown, deleted or in another workspace |
+| 413 | `file_too_large` | The file is above `AI_SERVICE_UPLOAD_MAX_BYTES` |
+| 422 | `validation_failed` | A broken field, a file without text, a deadline above the maximum |
+| 422 | `unsupported_file_type` | Not UTF-8, a NUL byte, or a PDF |
+| 429 | `too_many_jobs` | The workspace is at its limit of active jobs (`queued`, `processing`, `retry_wait`). A deduplicated upload is never refused |
+| 503 | `dependency_unavailable` | PostgreSQL or the documents directory is unavailable (`details.dependency`) |
+| 504 | `timeout` | The deadline ended |
+
+After a `503` or a `504` the upload may have been committed. Repeating it is safe: it returns the
+same version.
+
+**What a crash can leave behind.** A temporary file, or a final file that no version uses, also
+after a `COMMIT` without an answer. Nothing deletes them yet (ADR-015's janitor will). Empty
+directories stay as well.
+
+**Known limits.**
+
+- The content of a `superseded` version of the same document returns that version and does not
+  make it active again. The reindex operation will.
+- The limit of 200 MB per workspace is not checked yet.
+- In k3s the route answers `401`: the pods have neither a token nor document storage.
+
+The log gets one line per upload with the IDs, the size and `deduplicated`, never the title, the
+file name, the path or the text.
 
 ## Database
 
