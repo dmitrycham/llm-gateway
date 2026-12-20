@@ -13,6 +13,7 @@ from typing import Any, Final
 
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict
+from python_multipart.multipart import parse_options_header
 from starlette.datastructures import FormData, UploadFile
 from starlette.requests import ClientDisconnect, Request
 from starlette.types import Message
@@ -52,6 +53,8 @@ MAX_PART_BYTES: Final = 64 * 1024
 # On top of the file: the two text fields and the multipart overhead.
 MAX_EXTRA_BYTES: Final = 2 * MAX_PART_BYTES
 
+# Spaces and line ends that may follow the closing delimiter of a form. Clients send one CRLF.
+_MAX_TRAILING_SPACE: Final = 64
 _MULTIPART: Final = "multipart/form-data"
 # Stricter than uuid.UUID(), which also takes braces, "urn:uuid:" and no hyphens.
 _UUID: Final = re.compile(r"[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
@@ -180,6 +183,11 @@ class _BodyReader:
         self._max_bytes = max_bytes
         self._max_file_bytes = max_file_bytes
         self._size = 0
+        # The parser takes the boundary from the header with the same function. Without one,
+        # it refuses the body itself.
+        _, options = parse_options_header(request.headers.get("content-type"))
+        self._closing = b"--" + options.get(b"boundary", b"") + b"--"
+        self._tail_size = len(self._closing) + _MAX_TRAILING_SPACE
         self._tail = b""
 
     async def __call__(self) -> Message:
@@ -188,13 +196,17 @@ class _BodyReader:
         self._size += len(body)
         if self._size > self._max_bytes:
             raise _file_too_large(self._max_file_bytes)
-        self._tail = (self._tail + body[-8:])[-8:]
+        self._tail = (self._tail + body[-self._tail_size :])[-self._tail_size :]
         return message
 
     @property
     def cut_off(self) -> bool:
-        """Whether the closing boundary (``--boundary--``) is missing; the parser allows it."""
-        return not self._tail.rstrip(b"\r\n").endswith(b"--")
+        """Whether the body does not end with ``--boundary--``; the parser allows that.
+
+        The whole delimiter counts: a body cut right after the ``--`` of the next one ends with
+        ``--`` too. Text after it (an epilogue) is refused as well; no known client sends one.
+        """
+        return not self._tail.rstrip(b" \t\r\n").endswith(self._closing)
 
 
 async def _read_form(request: Request, max_file_bytes: int) -> FormData:
@@ -225,8 +237,9 @@ async def _read_form(request: Request, max_file_bytes: int) -> FormData:
         files = [value for value in form.values() if isinstance(value, UploadFile)]
         if any((file.size or 0) > max_file_bytes for file in files):
             raise _file_too_large(max_file_bytes)
-        if not (files and "title" in form) and reader.cut_off:
-            # The parser drops the part that was cut off without an error.
+        if reader.cut_off:
+            # The parser drops the part that was cut off without an error. Without this check, an
+            # upload that lost its `document_id` would create a new document.
             raise _invalid_body("The multipart body is incomplete")
     except ApiError:
         await form.close()

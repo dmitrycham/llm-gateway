@@ -22,6 +22,7 @@ from tools.openapi_projection import (
 REPO = Path(__file__).resolve().parents[4]
 CONTRACT = REPO / "api/openapi/internal-ai.yaml"
 PENDING = REPO / "api/openapi/internal-ai.pending.txt"
+CHAT_PATH = "/internal/v1/chat/generate"
 
 Spec = dict[str, Any]
 
@@ -105,9 +106,18 @@ def test_security_scheme_type_change_is_drift() -> None:
 
 @pytest.mark.usefixtures("needs_oasdiff")
 def test_main_check_exit_codes(tmp_path: Path, export: Spec) -> None:
+    # The pending file lists nothing now, so the test makes its own pending operation: one that
+    # the export does not implement.
     export_path = tmp_path / "export.json"
     export_path.write_text(json.dumps(export), encoding="utf-8")
-    args = ["check", str(CONTRACT), str(export_path), "--pending", str(PENDING)]
+    assert main(["check", str(CONTRACT), str(export_path)]) == 0
+
+    unimplemented = copy.deepcopy(export)
+    del unimplemented["paths"][CHAT_PATH]
+    export_path.write_text(json.dumps(unimplemented), encoding="utf-8")
+    pending_path = tmp_path / "pending.txt"
+    pending_path.write_text(f"POST {CHAT_PATH}\n", encoding="utf-8")
+    args = ["check", str(CONTRACT), str(export_path), "--pending", str(pending_path)]
     assert main(args) == 0
     assert main(["check", str(CONTRACT), str(export_path)]) == 1
 
@@ -118,9 +128,14 @@ def test_main_check_exit_codes(tmp_path: Path, export: Spec) -> None:
 def test_pending_operation_is_removed_and_export_keeps_everything(
     contract: Spec, export: Spec
 ) -> None:
-    projected = project(contract, read_pending(PENDING))
-    assert "/internal/v1/chat/generate" not in projected["paths"]
+    projected = project(contract, frozenset({("POST", CHAT_PATH)}))
+    assert CHAT_PATH not in projected["paths"]
+    assert CHAT_PATH in project(contract)["paths"]
     assert set(project(export)["paths"]) == set(export["paths"])
+
+
+def test_the_chat_operation_is_implemented_and_not_pending() -> None:
+    assert ("POST", CHAT_PATH) not in read_pending(PENDING)
 
 
 def test_stale_pending_entry_fails(contract: Spec) -> None:

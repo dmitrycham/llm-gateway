@@ -2,7 +2,13 @@
 
 from typing import Protocol
 
-from ai_service.gateway.models import ChatRequest, ChatResult, EmbeddingResult, EmbedRequest
+from ai_service.gateway.models import (
+    ChatRequest,
+    ChatResult,
+    EmbeddingResult,
+    EmbedRequest,
+    LookupRequest,
+)
 
 
 class EmbeddingClient(Protocol):
@@ -20,3 +26,7 @@ class GatewayClient(EmbeddingClient, Protocol):
     """All model calls go through the Go Gateway, under the rules of ``EmbeddingClient``."""
 
     async def chat(self, request: ChatRequest) -> ChatResult: ...
+
+    async def lookup(self, request: LookupRequest) -> ChatResult | None:
+        """Return the stored result of the key. None: there is none, so run the pipeline."""
+        ...

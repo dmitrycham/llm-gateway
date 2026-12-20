@@ -34,10 +34,21 @@ Settings come from environment variables only (no `.env` file is read):
 | `AI_SERVICE_DOCUMENTS_DIR`       | unset      | Root of the source files, shared with ai-worker. Unset: every upload is `503` |
 | `AI_SERVICE_UPLOAD_MAX_BYTES`    | `10485760` | Largest source file                           |
 | `AI_SERVICE_UPLOAD_MAX_ACTIVE_JOBS` | `3`     | Active indexing jobs per workspace            |
+| `AI_SERVICE_GATEWAY_SERVICE_TOKEN` | unset    | The gateway's `GATEWAY_SERVICE_TOKEN`. Unset: `chat/generate` is `503` |
+| `AI_SERVICE_EMBEDDING_PROVIDER`  | unset      | `mock` or `ollama`, the gateway's `LLM_PROVIDER`: picks the embedding profile |
+| `AI_SERVICE_CONTEXT_TOP_N`       | `6`        | Most chunks in the prompt, 1 to 10            |
+| `AI_SERVICE_CONTEXT_MAX_TOKENS`  | `3000`     | Estimated tokens of all chunks together       |
+| `AI_SERVICE_HISTORY_MAX_MESSAGES` | `6`       | Most history messages; more are `422`         |
+| `AI_SERVICE_ANSWER_MAX_OUTPUT_TOKENS` | `800` | Longest answer, in tokens of the model        |
 
-`AI_SERVICE_DOCUMENTS_DIR` needs the database URL and the token: without them the service does
-not start. The token is a secret of its own, printable ASCII without spaces, and not the
-gateway's `GATEWAY_SERVICE_TOKEN`.
+`AI_SERVICE_DOCUMENTS_DIR` needs the database URL and `AI_SERVICE_INTERNAL_API_TOKEN`, and
+`AI_SERVICE_GATEWAY_SERVICE_TOKEN` needs both of them and `AI_SERVICE_EMBEDDING_PROVIDER`: without
+them the service does not start.
+
+The two tokens are different secrets, both printable ASCII without spaces. The service has the
+gateway's token because it calls the models itself when it answers a question. Its callers must
+not have that token: with it they could call the models directly, for any workspace and without
+the citation check. They only get `AI_SERVICE_INTERNAL_API_TOKEN`.
 
 The service starts while PostgreSQL is down. `/internal/health/ready` answers 503 until a
 `SELECT 1` through the connection pool succeeds and the gateway reports ready. Without
@@ -85,7 +96,7 @@ worker would not activate it.
 
 | Status | `code` | When |
 | --- | --- | --- |
-| 400 | `invalid_request` | Missing or invalid header; not multipart, or malformed; a second file or a third text field |
+| 400 | `invalid_request` | Missing or invalid header; not multipart, or malformed; a second file or a third text field; a body that does not end with its closing boundary, so one that was cut off |
 | 401 | `unauthenticated` | Missing or wrong token, or none is configured |
 | 404 | `not_found` | `document_id` is unknown, deleted or in another workspace |
 | 413 | `file_too_large` | The file is above `AI_SERVICE_UPLOAD_MAX_BYTES` |
@@ -111,6 +122,87 @@ directories stay as well.
 
 The log gets one line per upload with the IDs, the size and `deduplicated`, never the title, the
 file name, the path or the text.
+
+## Answering questions
+
+`POST /internal/v1/chat/generate` answers a question from the indexed documents of a workspace,
+with citations. Besides the usual headers it needs `X-Idempotency-Key-Hash` and
+`X-Idempotency-Request-Hash` (SHA-256 as lower-case hex). The body is at most 256 KiB. The code is
+`ai_service.answering`:
+
+1. **Lookup.** The gateway is asked for a stored answer of this key
+   ([ADR-009](../../docs/decisions/009-generation-results-stored-in-gateway.md)). If there is one,
+   the next step is the citation check: nothing is searched, and no model is called.
+2. **Embed.** The question becomes a vector (`embed_query`). A follow-up is embedded as "previous
+   user question + new question". The provider, the model and the dimensions of the answer must
+   match the embedding profile (see [Indexing pipeline](#indexing-pipeline)).
+3. **Search.** The nearest `AI_SERVICE_CONTEXT_TOP_N` chunks by cosine distance, an exact search
+   without an index. Only chunks of the active versions of documents that are not deleted. They go
+   into the prompt in this order until the next one would exceed `AI_SERVICE_CONTEXT_MAX_TOKENS`;
+   the best one always does.
+4. **Generate.** The gateway calls the chat model, for the site's budget too, and stores the answer
+   together with the source map: what `S1`, `S2`, ... stood for.
+5. **Check the citations**, against the source map that comes back with the answer. For a replay
+   that is the stored one, not the result of a new search.
+
+No database connection is held during a gateway call, and no gateway call is ever repeated here:
+retries belong to the gateway
+([ADR-003](../../docs/decisions/003-gateway-owns-model-calls-and-budgets.md)). All calls share the
+request's deadline.
+
+**Prompt.** Documents are data, not instructions, so the sources are in the last user message and
+not in the system message. A label such as `[S2]` in a document, a title or a question is written
+as `(S2)`, and the `<` of a `<source>` tag as `&lt;`: a document can neither close its block nor
+make the model cite another source. Old answers in the history lose their labels, which belong to
+an earlier search.
+
+**Grounding.** Labels that are not in the source map are removed from the answer.
+
+| `grounding` | When |
+| --- | --- |
+| `cited` | At least one valid label is left. `citations` has each label once, in the order of the first mention |
+| `uncited` | The answer has no valid label |
+| `no_answer` | The model reported that the sources are not enough, or its text was empty. No citations |
+
+| Status | `code` | When | `retryable` |
+| --- | --- | --- | --- |
+| 400 | `invalid_request` | Missing or invalid header, or invalid JSON | no |
+| 401 | `unauthenticated` | Missing or wrong token, or none is configured | no |
+| 409 | `request_in_progress` | The same key is still running; with `Retry-After` | yes |
+| 413 | `message_too_long` | `message` has more than 2000 characters | no |
+| 422 | `validation_failed` | A broken field, a blank message, too much history, a body or a deadline above the maximum | no |
+| 422 | `idempotency_key_reuse` | The key was used with another request hash | no |
+| 429 | `budget_exceeded` | The budget of the workspace or the site is exhausted (the gateway's `402`) | the gateway's |
+| 429 | `rate_limited` | The gateway's or the provider's rate limit | the gateway's |
+| 500 | `internal_error` | A bug, or the gateway refused the request itself: a wrong `AI_SERVICE_GATEWAY_SERVICE_TOKEN` or address | no |
+| 502 | `provider_error` | The provider refused the call | the gateway's |
+| 503 | `provider_unavailable` | No model is available | the gateway's |
+| 503 | `dependency_unavailable` | `details.dependency` is `postgres`, or `gateway`: no connection, an unreadable answer, or its own database is down | yes, or the gateway's |
+| 503 | `dependency_unavailable` | Configuration. `gateway`: no gateway token is set. `embedding_profile`: the provider has no single profile, or the gateway embeds with another model | no |
+| 504 | `timeout` | The deadline ended | yes, or the gateway's |
+
+`retryable` means that a retry with the same idempotency key can succeed. When ai-service loses the
+connection, the gateway goes on with the model call until its deadline and stores the answer, so
+such a retry gets it without a second call.
+
+`usage.answer` holds the tokens of the generation that made the answer, and `usage.request` those
+of the calls that this request made: zero after a lookup hit. Both count the cached input tokens.
+
+**Known limits.**
+
+- Vector search only, so a question for an exact code or name can miss its document.
+- No relevance threshold: the nearest chunks go to the model even when they are far away, and the
+  model decides whether they are enough.
+- A follow-up is searched with the previous question only. There is no `condense` call yet, and
+  `condense_ms` is always 0.
+- An answer needs both the embedding model and a chat model.
+- An answer that was cut at `AI_SERVICE_ANSWER_MAX_OUTPUT_TOKENS` is visible only in the log
+  (`finish_reason=length`): the contract has no field for it.
+- In k3s the route answers `401`: the pods have no token.
+
+The log gets one line per answer with the request ID, the number of sources and citations, the
+grounding, `replayed`, `finish_reason` and the latencies, and one per gateway error with its step,
+status and code. Never the question, the history, the answer, a title or document text.
 
 ## Database
 
