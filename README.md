@@ -272,8 +272,10 @@ make smoke                    # scripts/smoke-test.sh
     price is limited by tokens only; a period without a token limit refuses it.
   - A reservation lives for `GATEWAY_MAX_DEADLINE` + 60s. The reaper settles one that a
     killed request left: it charges the reserved amount and writes a usage row with
-    `outcome` `unknown` and `error_code` `reservation_expired`. A reservation whose commit
-    reply was lost is released at once, without a charge.
+    `outcome` `unknown` and `error_code` `reservation_expired`. When the commit reply of
+    a reservation is lost, the gateway tries to release it at once, without a charge. If
+    that release fails, or the commit takes effect only after it, the reaper settles the
+    reservation as above.
   - Limits: `make budget-set SCOPE=workspace SCOPE_ID=<workspace uuid> USD=25 TOKENS=off`
     applies to the current period at once. A limit left out keeps the value in force (the
     stored one, else the current period's, else the default below), so `TOKENS=5000000`
