@@ -1,5 +1,6 @@
 """Client side of the Go AI Gateway: types, errors and a test fake."""
 
+from ai_service.gateway.chat import HttpGatewayClient
 from ai_service.gateway.client import EmbeddingClient, GatewayClient
 from ai_service.gateway.embeddings import HttpEmbeddingClient
 from ai_service.gateway.errors import (
@@ -18,6 +19,8 @@ from ai_service.gateway.models import (
     ChatResult,
     EmbeddingResult,
     EmbedRequest,
+    IdempotencyHashes,
+    LookupRequest,
     Operation,
     Usage,
 )
@@ -38,6 +41,9 @@ __all__ = [
     "GatewayTimeoutError",
     "GatewayUnavailableError",
     "HttpEmbeddingClient",
+    "HttpGatewayClient",
+    "IdempotencyHashes",
+    "LookupRequest",
     "Operation",
     "Usage",
     "error_from_response",

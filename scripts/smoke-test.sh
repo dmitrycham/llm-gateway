@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Smoke test of the local Compose stack: migrations applied, every service healthy,
 # health endpoints answer, and (with LLM_PROVIDER=mock) ai-service takes an upload, the worker
-# indexes it through the gateway and the internal chat route answers. With SMOKE_CLAUDE=mock,
-# the claude alias answers through the Claude adapter and the mock Claude API (compose profile
-# mock-claude).
+# indexes it through the gateway, ai-service answers a question about it, and the internal chat
+# route answers. With SMOKE_CLAUDE=mock, the claude alias answers through the Claude adapter and
+# the mock Claude API (compose profile mock-claude).
 # Run after `docker compose up --build -d`.
 #
 # Env: SMOKE_TIMEOUT_S (180); SMOKE_CLAUDE (mock, or empty to skip the claude step). The
@@ -50,7 +50,10 @@ headers=""
 auth_header=""
 # Set once the indexing step (5) has something to clean up.
 workspace_id=""
-# The workspace of the internal chat step (6); the claude step (7) reads its usage rows.
+# What the indexing step uploaded; the question step (6) expects citations of it.
+smoke_document=""
+smoke_version=""
+# The workspace of the internal chat step (7); the claude step (8) reads its usage rows.
 chat_workspace=""
 
 # Runs on every exit and keeps the exit code. The gateway's usage rows stay: audit events
@@ -209,7 +212,8 @@ index_document() {
 
   uploaded="$(upload_document "$workspace_id")" ||
     fail "indexing: the upload failed (docker compose logs ai-service)"
-  read -r _ version_id job_id deduplicated <<<"$uploaded"
+  read -r smoke_document version_id job_id deduplicated <<<"$uploaded"
+  smoke_version="$version_id"
   [[ "$deduplicated" == False ]] ||
     fail "indexing: want a new document from the first upload, got '$uploaded'"
   ok "ai-service accepted an upload"
@@ -277,7 +281,96 @@ SQL
   ok "gateway recorded the embed_document calls"
 }
 
-# 6. The internal chat route answers condense and generate for a site, and records each call
+# 6. ai-service answers a question about the document of step 5: search, model call through the
+#    gateway, citations. The same request again gets the stored answer, without a model call. Only
+#    with the mock provider, as above: the mock repeats the prompt, so its answer cites [S1].
+answer_question() {
+  local recorded site step_deadline
+
+  site="$(docker compose exec -T ai-service python -c 'import uuid; print(uuid.uuid4())')" ||
+    fail "question: could not create a site id"
+
+  # From inside the container, as the upload: the token is in no command line and no output.
+  docker compose exec -T ai-service python -c '
+import os, sys, uuid
+
+import httpx
+
+workspace_id, site_id, document_id, version_id = sys.argv[1:]
+headers = {
+    "Authorization": "Bearer " + os.environ["AI_SERVICE_INTERNAL_API_TOKEN"],
+    "X-Request-Deadline-Ms": "20000",
+    "X-Idempotency-Key-Hash": os.urandom(32).hex(),
+    "X-Idempotency-Request-Hash": os.urandom(32).hex(),
+}
+body = {
+    "workspace_id": workspace_id,
+    "site_id": site_id,
+    "session_id": str(uuid.uuid4()),
+    "message": "What is in the smoke test document?",
+    "history": [],
+}
+
+
+def ask(name, replayed):
+    response = httpx.post(
+        "http://127.0.0.1:8000/internal/v1/chat/generate",
+        headers={**headers, "X-Request-ID": str(uuid.uuid4())},
+        json=body,
+        timeout=25,
+    )
+    if response.status_code != 200:
+        sys.exit("%s: status %d: %s" % (name, response.status_code, response.text))
+    answer = response.json()
+    if answer["grounding"] != "cited" or answer["replayed"] is not replayed:
+        sys.exit("%s: want grounding cited and replayed %s, got %s" % (name, replayed, answer))
+    return answer
+
+
+first = ask("question", False)
+want = {
+    "label": "S1",
+    "document_id": document_id,
+    "version_id": version_id,
+    "title_at_generation": "Smoke test",
+}
+got = {field: first["citations"][0][field] for field in want}
+if got != want:
+    sys.exit("question: want the first citation %s, got %s" % (want, got))
+
+second = ask("repeated question", True)
+for field in ("answer", "citations"):
+    if second[field] != first[field]:
+        sys.exit("repeated question: want the same %s: %s, got %s" % (field, first, second))
+if second["usage"]["request"] != {"input_tokens": 0, "output_tokens": 0}:
+    sys.exit("repeated question: want no request usage, got %s" % second["usage"])
+' "$workspace_id" "$site" "$smoke_document" "$smoke_version" ||
+    fail "question: ai-service gave no cited answer (docker compose logs ai-service gateway)"
+  ok "ai-service answered a question with a citation of the uploaded document"
+  ok "ai-service replayed the answer of the repeated question"
+
+  # One row per operation also proves that the repeated question made no model call. The gateway
+  # writes the embed_query row after its answer.
+  step_deadline=$((SECONDS + 15))
+  while :; do
+    recorded="$(
+      psql_admin -v workspace="$workspace_id" -v site="$site" <<'SQL'
+SELECT count(*) FILTER (WHERE operation = 'generate'),
+       count(*) FILTER (WHERE operation = 'generate' AND site_id = :'site'),
+       count(*) FILTER (WHERE operation = 'embed_query')
+FROM gateway.llm_usage_events
+WHERE workspace_id = :'workspace' AND outcome = 'success';
+SQL
+    )" || fail "question: could not read gateway.llm_usage_events"
+    [[ "$recorded" != '1|1|1' ]] || break
+    ((SECONDS < step_deadline)) ||
+      fail "question: want the usage rows 1|1|1 (generate|generate with the site|embed_query), got '$recorded'"
+    sleep 1
+  done
+  ok "gateway recorded one embed_query and one generate call for the question"
+}
+
+# 7. The internal chat route answers condense and generate for a site, and records each call
 #    with its site_id. generate sends the idempotency hash headers, so a retry and the lookup
 #    replay its stored answer. Only with the mock provider, as above. The gateway.* rows stay:
 #    audit events are append-only, and the generation record expires after 24 hours.
@@ -372,10 +465,10 @@ SQL
   done
 }
 
-# 7. The claude alias: one regular call through the Claude adapter to the mock Claude API.
+# 8. The claude alias: one regular call through the Claude adapter to the mock Claude API.
 #    Its usage row holds the mock's counts, the cache tokens apart from input_tokens; the
 #    answer's prompt_tokens includes them (11 + 5 + 7). The usage rows of the mock adapter
-#    (step 6) carry its estimated counts.
+#    (step 7) carry its estimated counts.
 claude_chat() {
   local key body request_id row step_deadline
 
@@ -448,9 +541,10 @@ provider="$(docker compose exec -T gateway printenv LLM_PROVIDER | tr '[:upper:]
   fail "gateway: could not read LLM_PROVIDER"
 if [[ "$provider" == mock ]]; then
   index_document
+  answer_question
   internal_chat
 else
-  echo "skip  indexing and internal chat: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
+  echo "skip  indexing, question and internal chat: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
 fi
 
 if [[ "${SMOKE_CLAUDE:-}" == mock ]]; then

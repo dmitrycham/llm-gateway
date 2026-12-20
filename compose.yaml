@@ -175,6 +175,10 @@ services:
       AI_SERVICE_DOCUMENTS_DIR: /data/documents
       # What callers send to /internal/v1/*. Not the gateway's token.
       AI_SERVICE_INTERNAL_API_TOKEN: ${AI_SERVICE_INTERNAL_API_TOKEN:?set it in .env}
+      # For the answers: what ai-service itself sends to the gateway, and the embedding profile,
+      # both as in ai-worker below.
+      AI_SERVICE_GATEWAY_SERVICE_TOKEN: ${GATEWAY_SERVICE_TOKEN:?set it in .env}
+      AI_SERVICE_EMBEDDING_PROVIDER: ${LLM_PROVIDER:-ollama}
     volumes:
       # Source files of the documents (ADR-015). Uploads write them here; ai-worker reads them.
       - documents:/data/documents

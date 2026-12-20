@@ -84,7 +84,7 @@ make smoke                    # scripts/smoke-test.sh
 | `go-api`     | `http://127.0.0.1:8090/health/live` | Public API                               |
 | `postgres`   | `127.0.0.1:5432`                    | PostgreSQL 18 + pgvector                 |
 | `gateway`    | `http://127.0.0.1:8080`             | OpenAI-compatible API; needs an API key  |
-| `ai-service` | not published                       | Internal API (`internal-ai.yaml`): document uploads |
+| `ai-service` | not published                       | Internal API (`internal-ai.yaml`): document uploads and answers with citations |
 | `ai-worker`  | not published                       | Indexes documents; no HTTP listener      |
 | `redis`      | not published                       | Rate limits and cache                    |
 | `api-docs`   | `http://127.0.0.1:8091`             | Swagger UI, `docs` profile only          |
@@ -129,6 +129,11 @@ make smoke                    # scripts/smoke-test.sh
   `ollama pull nomic-embed-text`. `make smoke` uploads and indexes a document when the provider
   is `mock`. Details: [uploads](services/ai-service/README.md#uploading-documents),
   [indexing](services/ai-service/README.md#indexing-pipeline).
+- Answers: `POST /internal/v1/chat/generate` on `ai-service` searches the indexed chunks of the
+  workspace, asks the model through the gateway and returns the answer with citations. The same
+  idempotency key gets the stored answer. It needs the embedding model and the chat model
+  (`GATEWAY_GENERATE_MODEL`). With the `mock` provider, `make smoke` asks a question about its
+  document. Details: [answers](services/ai-service/README.md#answering-questions).
 - `/internal/v1/*` of `ai-service` needs `Authorization: Bearer <AI_SERVICE_INTERNAL_API_TOKEN>`.
   Compose does not start without this variable: an `.env` from before it needs the line from
   `.env.example`. It is not `GATEWAY_SERVICE_TOKEN`, so a caller of `ai-service` cannot reach the

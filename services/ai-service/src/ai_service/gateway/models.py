@@ -3,10 +3,10 @@
 import math
 from enum import StrEnum
 from time import monotonic
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 HEADER_REQUEST_ID = "X-Request-ID"
 HEADER_DEADLINE_MS = "X-Request-Deadline-Ms"
@@ -15,7 +15,9 @@ DEFAULT_DEADLINE_MARGIN_MS = 2000
 
 
 class _Model(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    # hide_input_in_errors: these models hold questions and document text, and an error may
+    # reach the log.
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
 
 class Operation(StrEnum):
@@ -79,12 +81,42 @@ class ChatMessage(_Model):
     content: str
 
 
+type _Sha256Hex = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class IdempotencyHashes(_Model):
+    """The key of a stored generation, and the request that it belongs to (ADR-009)."""
+
+    key_hash: _Sha256Hex
+    request_hash: _Sha256Hex
+
+
 class ChatRequest(_Model):
     context: CallContext
     operation: ChatOperation
     messages: list[ChatMessage] = Field(min_length=1)
     max_output_tokens: int = Field(gt=0)
     temperature: float | None = Field(default=None, ge=0, le=2)
+    # The site whose daily budget pays for the call too.
+    site_id: UUID | None = None
+    idempotency: IdempotencyHashes | None = None
+    # The gateway does not read it: it stores it with the result and returns it on a replay.
+    client_metadata: dict[str, JsonValue] | None = None
+
+    @model_validator(mode="after")
+    def _only_generate_is_stored(self) -> Self:
+        # The gateway refuses both with condense.
+        if self.operation != Operation.GENERATE and (
+            self.idempotency is not None or self.client_metadata is not None
+        ):
+            msg = "idempotency and client_metadata are only allowed with generate"
+            raise ValueError(msg)
+        return self
+
+
+class LookupRequest(_Model):
+    context: CallContext
+    idempotency: IdempotencyHashes
 
 
 class ChatResult(_Model):
@@ -95,6 +127,9 @@ class ChatResult(_Model):
     usage_source: UsageSource
     finish_reason: str
     latency_ms: int = Field(ge=0)
+    # An earlier request with the same key made the model call, and `usage` is of that one.
+    replayed: bool = False
+    client_metadata: dict[str, JsonValue] | None = None
 
 
 class EmbedRequest(_Model):
