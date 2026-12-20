@@ -40,6 +40,10 @@ type budgetSpy struct {
 	// request there, as a slow reservation would.
 	afterReserve func()
 	released     []uuid.UUID
+	// lostCommit returns an error for that call (1-based) together with a fresh ID: Reserve
+	// could not tell whether its COMMIT took effect. The ID is in lost.
+	lostCommit func(call int) error
+	lost       []uuid.UUID
 }
 
 func (b *budgetSpy) Reserve(_ context.Context, r store.ReserveRequest, d store.Limits) (uuid.UUID, error) {
@@ -50,6 +54,14 @@ func (b *budgetSpy) Reserve(_ context.Context, r store.ReserveRequest, d store.L
 		if err := b.refuse(len(b.reqs)); err != nil {
 			b.mu.Unlock()
 			return uuid.Nil, err
+		}
+	}
+	if b.lostCommit != nil {
+		if err := b.lostCommit(len(b.reqs)); err != nil {
+			id := uuid.Must(uuid.NewV7())
+			b.lost = append(b.lost, id)
+			b.mu.Unlock()
+			return id, err
 		}
 	}
 	id := uuid.Must(uuid.NewV7())
@@ -73,6 +85,12 @@ func (b *budgetSpy) releases() []uuid.UUID {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]uuid.UUID(nil), b.released...)
+}
+
+func (b *budgetSpy) lostIDs() []uuid.UUID {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]uuid.UUID(nil), b.lost...)
 }
 
 func (b *budgetSpy) requests() []store.ReserveRequest {
@@ -272,6 +290,57 @@ func TestInternalBudgetStoreFailure(t *testing.T) {
 		rr := serve(e.h, newChatRequest(t.Context(), internalChatBody("generate", "")))
 		if rr.Code != http.StatusOK {
 			t.Fatalf("status %d, body %s", rr.Code, rr.Body)
+		}
+	})
+}
+
+// LGW-68: a reservation whose COMMIT reply was lost is released by the gate, and the client
+// gets the same reply as for a store failure without an ID.
+func TestInternalBudgetLostCommit(t *testing.T) {
+	lostCommit := func(int) error { return errors.New("store: reserve: conn closed") }
+	t.Run("no other candidate: same 503 as without an ID, one release", func(t *testing.T) {
+		withID := &budgetSpy{lostCommit: lostCommit}
+		e := newBudgetEnv(t, "cloud", forbiddenStub(t), forbiddenStub(t), withID)
+		rr := serve(e.h, newChatRequest(t.Context(), internalChatBody("generate", "")))
+		env := assertAPIError(t, rr, http.StatusServiceUnavailable, apierror.TypeAPI, apierror.CodeDependencyUnavailable, true, "")
+		if env.Error.Details["dependency"] != "postgres" {
+			t.Errorf("details = %v", env.Error.Details)
+		}
+		if got, want := withID.releases(), withID.lostIDs(); len(want) != 1 || len(got) != 1 || got[0] != want[0] {
+			t.Errorf("released = %v, want exactly the lost %v", got, want)
+		}
+		if rows := e.rec.all(); len(rows) != 0 {
+			t.Errorf("RecordAttempt calls = %+v, want none", rows)
+		}
+
+		plain := &budgetSpy{refuse: storeDown}
+		e2 := newBudgetEnv(t, "cloud", forbiddenStub(t), forbiddenStub(t), plain)
+		rr2 := serve(e2.h, newChatRequest(t.Context(), internalChatBody("generate", "")))
+		if rr.Code != rr2.Code || rr.Body.String() != rr2.Body.String() {
+			t.Errorf("reply with an ID: %d %s\nreply without: %d %s", rr.Code, rr.Body, rr2.Code, rr2.Body)
+		}
+		if n := len(plain.releases()); n != 0 {
+			t.Errorf("releases without an ID = %d, want 0", n)
+		}
+	})
+	t.Run("local fallback answers 200, one release, row without a reservation", func(t *testing.T) {
+		spy := &budgetSpy{lostCommit: lostCommit}
+		e := newBudgetEnv(t, "cloud-first", &stubChat{}, forbiddenStub(t), spy)
+		rr := serve(e.h, newChatRequest(t.Context(), internalChatBody("generate", "")))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status %d, body %s", rr.Code, rr.Body)
+		}
+		if got, want := spy.releases(), spy.lostIDs(); len(want) != 1 || len(got) != 1 || got[0] != want[0] {
+			t.Errorf("released = %v, want exactly the lost %v", got, want)
+		}
+		rows := e.rec.all()
+		if len(rows) == 0 {
+			t.Fatal("no usage row")
+		}
+		for _, r := range rows {
+			if r.usage.Provider != catalog.ProviderOllama || r.usage.ReservationID.Valid {
+				t.Errorf("usage row = %+v, want an unreserved local attempt", r.usage)
+			}
 		}
 	})
 }
