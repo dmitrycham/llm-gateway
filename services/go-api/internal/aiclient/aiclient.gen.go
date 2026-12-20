@@ -36,6 +36,33 @@ func (e CheckResult) Valid() bool {
 	}
 }
 
+// Defines values for DocumentErrorCode.
+const (
+	DocumentErrorCodeFileTooLarge        DocumentErrorCode = "file_too_large"
+	DocumentErrorCodeNotFound            DocumentErrorCode = "not_found"
+	DocumentErrorCodeTooManyJobs         DocumentErrorCode = "too_many_jobs"
+	DocumentErrorCodeUnsupportedFileType DocumentErrorCode = "unsupported_file_type"
+	DocumentErrorCodeValidationFailed    DocumentErrorCode = "validation_failed"
+)
+
+// Valid indicates whether the value is a known member of the DocumentErrorCode enum.
+func (e DocumentErrorCode) Valid() bool {
+	switch e {
+	case DocumentErrorCodeFileTooLarge:
+		return true
+	case DocumentErrorCodeNotFound:
+		return true
+	case DocumentErrorCodeTooManyJobs:
+		return true
+	case DocumentErrorCodeUnsupportedFileType:
+		return true
+	case DocumentErrorCodeValidationFailed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ErrorCode.
 const (
 	ErrorCodeBudgetExceeded        ErrorCode = "budget_exceeded"
@@ -217,6 +244,31 @@ type Citation struct {
 	VersionId         openapi_types.UUID `json:"version_id"`
 }
 
+// DocumentError defines model for DocumentError.
+type DocumentError struct {
+	Code DocumentErrorCode `json:"code"`
+
+	// Details Optional machine-readable context, for example invalid fields.
+	Details *map[string]any `json:"details,omitempty"`
+
+	// Message Human-readable text. Never contains a title, a file name or document text.
+	Message string `json:"message"`
+
+	// Retryable Whether the same upload can succeed later.
+	Retryable bool `json:"retryable"`
+}
+
+// DocumentErrorCode defines model for DocumentError.Code.
+type DocumentErrorCode string
+
+// DocumentErrorResponse Unified error contract (spec 7.4) with the codes of the document operations.
+type DocumentErrorResponse struct {
+	Error DocumentError `json:"error"`
+
+	// RequestId UUID or ULID (spec 4.2).
+	RequestId RequestId `json:"request_id"`
+}
+
 // Error defines model for Error.
 type Error struct {
 	Code ErrorCode `json:"code"`
@@ -306,6 +358,17 @@ type HistoryMessage struct {
 
 // HistoryMessageRole defines model for HistoryMessage.Role.
 type HistoryMessageRole string
+
+// IngestionAccepted defines model for IngestionAccepted.
+type IngestionAccepted struct {
+	// Deduplicated `true` when the content was already there and nothing was written.
+	Deduplicated bool               `json:"deduplicated"`
+	DocumentId   openapi_types.UUID `json:"document_id"`
+
+	// JobId The new indexing job, or the newest one of the existing version.
+	JobId     openapi_types.UUID `json:"job_id"`
+	VersionId openapi_types.UUID `json:"version_id"`
+}
 
 // Latency Report elapsed time for each stage executed by this request. Skipped stages are zero
 // (spec 14.3).
@@ -397,6 +460,20 @@ type TokenUsage struct {
 	OutputTokens int `json:"output_tokens"`
 }
 
+// UploadDocumentRequest defines model for UploadDocumentRequest.
+type UploadDocumentRequest struct {
+	// DocumentId Add a version to this document. Without it, a new document is created.
+	DocumentId *openapi_types.UUID `json:"document_id,omitempty"`
+
+	// File The source file, UTF-8 text with or without a byte order mark. Its name and its
+	// `Content-Type` are ignored.
+	File openapi_types.File `json:"file"`
+
+	// Title Title of the document, not blank. Go sends the file name if the client gave no
+	// title. Used only when the upload creates a document.
+	Title string `json:"title"`
+}
+
 // Usage Informational token counts. Billing records are kept by the gateway for every paid
 // call (ADR-003), not derived from this object.
 type Usage struct {
@@ -414,6 +491,9 @@ type Usage struct {
 // Traceparent defines model for Traceparent.
 type Traceparent = string
 
+// WorkspaceId defines model for WorkspaceId.
+type WorkspaceId = openapi_types.UUID
+
 // XIdempotencyKeyHash defines model for XIdempotencyKeyHash.
 type XIdempotencyKeyHash = Sha256Hex
 
@@ -428,6 +508,12 @@ type XRequestId = RequestId
 
 // BadRequest Unified error contract (spec 7.4).
 type BadRequest = ErrorResponse
+
+// DocumentNotFound Unified error contract (spec 7.4) with the codes of the document operations.
+type DocumentNotFound = DocumentErrorResponse
+
+// FileTooLarge Unified error contract (spec 7.4) with the codes of the document operations.
+type FileTooLarge = DocumentErrorResponse
 
 // InternalError Unified error contract (spec 7.4).
 type InternalError = ErrorResponse
@@ -447,11 +533,17 @@ type ServiceUnavailable = ErrorResponse
 // Timeout Unified error contract (spec 7.4).
 type Timeout = ErrorResponse
 
+// TooManyJobs Unified error contract (spec 7.4) with the codes of the document operations.
+type TooManyJobs = DocumentErrorResponse
+
 // TooManyRequests Unified error contract (spec 7.4).
 type TooManyRequests = ErrorResponse
 
 // Unauthenticated Unified error contract (spec 7.4).
 type Unauthenticated = ErrorResponse
+
+// UnprocessableDocument Unified error contract (spec 7.4) with the codes of the document operations.
+type UnprocessableDocument = DocumentErrorResponse
 
 // UnprocessableEntity Unified error contract (spec 7.4).
 type UnprocessableEntity = ErrorResponse
@@ -479,8 +571,25 @@ type GenerateChatAnswerParams struct {
 	XIdempotencyRequestHash XIdempotencyRequestHash `json:"X-Idempotency-Request-Hash"`
 }
 
+// UploadDocumentParams defines parameters for UploadDocument.
+type UploadDocumentParams struct {
+	// XRequestID Request ID (UUID or ULID) created at the Go entry point.
+	XRequestID XRequestId `json:"X-Request-ID"`
+
+	// XRequestDeadlineMs Remaining time budget in milliseconds, already minus the caller's margin. No upper
+	// bound in the schema: the handler deadline is a deployment setting (spec 4.3).
+	XRequestDeadlineMs XRequestDeadlineMs `json:"X-Request-Deadline-Ms"`
+
+	// Traceparent W3C trace context. `X-Request-ID` does not replace it. Not validated by the API:
+	// tracing middleware parses it and starts a new trace when the value is invalid.
+	Traceparent *Traceparent `json:"traceparent,omitempty"`
+}
+
 // GenerateChatAnswerJSONRequestBody defines body for GenerateChatAnswer for application/json ContentType.
 type GenerateChatAnswerJSONRequestBody = GenerateRequest
+
+// UploadDocumentMultipartRequestBody defines body for UploadDocument for multipart/form-data ContentType.
+type UploadDocumentMultipartRequestBody = UploadDocumentRequest
 
 // Getter for additional properties for NotReadyChecks. Returns the specified
 // element and whether it was found
@@ -942,6 +1051,37 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /internal/v1/chat/generate (the `GenerateChatAnswer` operationId).
 	GenerateChatAnswer(ctx context.Context, params *GenerateChatAnswerParams, body GenerateChatAnswerJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// UploadDocumentWithBody Upload a source file and queue its indexing
+	//
+	// Stores a UTF-8 text file (Markdown, plain text) as a new document, or as the next
+	// version of `document_id`, and queues an indexing job in the same transaction (spec
+	// 4.5). The answer comes before the indexing: the version becomes searchable when its job
+	// completes, and until then the previous version stays active.
+	//
+	// **Repeating an upload is safe.** The content decides, not the title or the file name. If
+	// the workspace already has the same content, nothing is written, and the answer holds the
+	// existing IDs with `deduplicated: true`:
+	//
+	// - with `document_id`: a version of that document with this content, in any state but
+	//   failed. A superseded version is returned too, and does not become active again;
+	// - otherwise a version of any document that is not deleted, if it is indexed or waits for
+	//   its indexing. A superseded version of another document does not count.
+	//
+	// **Retry after a failed indexing.** The same content again starts a new job for the failed
+	// version: the same `version_id`, a new `job_id` and `deduplicated: false`. Without
+	// `document_id`, this needs the failed version to be the latest of its document.
+	//
+	// **Limits** are deployment settings: the file size (default 10 MiB, `413
+	// file_too_large`) and the active indexing jobs of a workspace (default 3, `429
+	// too_many_jobs`). A deduplicated upload is never refused for the job limit.
+	//
+	// The token is checked before the body is read.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /internal/v1/workspaces/{workspace_id}/documents (the `UploadDocument` operationId).
+	UploadDocumentWithBody(ctx context.Context, workspaceId WorkspaceId, params *UploadDocumentParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 }
 
 // GetLiveness Liveness probe
@@ -1092,6 +1232,47 @@ func (c *Client) GenerateChatAnswer(ctx context.Context, params *GenerateChatAns
 	return c.Client.Do(req)
 }
 
+// UploadDocumentWithBody Upload a source file and queue its indexing
+//
+// Stores a UTF-8 text file (Markdown, plain text) as a new document, or as the next
+// version of `document_id`, and queues an indexing job in the same transaction (spec
+// 4.5). The answer comes before the indexing: the version becomes searchable when its job
+// completes, and until then the previous version stays active.
+//
+// **Repeating an upload is safe.** The content decides, not the title or the file name. If
+// the workspace already has the same content, nothing is written, and the answer holds the
+// existing IDs with `deduplicated: true`:
+//
+//   - with `document_id`: a version of that document with this content, in any state but
+//     failed. A superseded version is returned too, and does not become active again;
+//   - otherwise a version of any document that is not deleted, if it is indexed or waits for
+//     its indexing. A superseded version of another document does not count.
+//
+// **Retry after a failed indexing.** The same content again starts a new job for the failed
+// version: the same `version_id`, a new `job_id` and `deduplicated: false`. Without
+// `document_id`, this needs the failed version to be the latest of its document.
+//
+// **Limits** are deployment settings: the file size (default 10 MiB, `413
+// file_too_large`) and the active indexing jobs of a workspace (default 3, `429
+// too_many_jobs`). A deduplicated upload is never refused for the job limit.
+//
+// The token is checked before the body is read.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /internal/v1/workspaces/{workspace_id}/documents (the `UploadDocument` operationId).
+func (c *Client) UploadDocumentWithBody(ctx context.Context, workspaceId WorkspaceId, params *UploadDocumentParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewUploadDocumentRequestWithBody(c.Server, workspaceId, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 // NewGetLivenessRequest constructs an http.Request for the GetLiveness method
 func NewGetLivenessRequest(server string) (*http.Request, error) {
 	var err error
@@ -1231,6 +1412,75 @@ func NewGenerateChatAnswerRequestWithBody(server string, params *GenerateChatAns
 		}
 
 		req.Header.Set("X-Idempotency-Request-Hash", headerParam4)
+
+	}
+
+	return req, nil
+}
+
+// NewUploadDocumentRequestWithBody constructs an http.Request for the UploadDocument method, with any body, and a specified content type
+func NewUploadDocumentRequestWithBody(server string, workspaceId WorkspaceId, params *UploadDocumentParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "workspace_id", workspaceId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: "uuid"})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/internal/v1/workspaces/" + pathParam0 + "/documents"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "X-Request-ID", params.XRequestID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("X-Request-ID", headerParam0)
+
+		var headerParam1 string
+
+		headerParam1, err = runtime.StyleParamWithOptions("simple", false, "X-Request-Deadline-Ms", params.XRequestDeadlineMs, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "integer", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("X-Request-Deadline-Ms", headerParam1)
+
+		if params.Traceparent != nil {
+			var headerParam2 string
+
+			headerParam2, err = runtime.StyleParamWithOptions("simple", false, "traceparent", *params.Traceparent, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("traceparent", headerParam2)
+		}
 
 	}
 
@@ -1392,6 +1642,37 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /internal/v1/chat/generate (the `GenerateChatAnswer` operationId).
 	GenerateChatAnswerWithResponse(ctx context.Context, params *GenerateChatAnswerParams, body GenerateChatAnswerJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateChatAnswerResponse, error)
+
+	// UploadDocumentWithBodyWithResponse Upload a source file and queue its indexing
+	//
+	// Stores a UTF-8 text file (Markdown, plain text) as a new document, or as the next
+	// version of `document_id`, and queues an indexing job in the same transaction (spec
+	// 4.5). The answer comes before the indexing: the version becomes searchable when its job
+	// completes, and until then the previous version stays active.
+	//
+	// **Repeating an upload is safe.** The content decides, not the title or the file name. If
+	// the workspace already has the same content, nothing is written, and the answer holds the
+	// existing IDs with `deduplicated: true`:
+	//
+	// - with `document_id`: a version of that document with this content, in any state but
+	//   failed. A superseded version is returned too, and does not become active again;
+	// - otherwise a version of any document that is not deleted, if it is indexed or waits for
+	//   its indexing. A superseded version of another document does not count.
+	//
+	// **Retry after a failed indexing.** The same content again starts a new job for the failed
+	// version: the same `version_id`, a new `job_id` and `deduplicated: false`. Without
+	// `document_id`, this needs the failed version to be the latest of its document.
+	//
+	// **Limits** are deployment settings: the file size (default 10 MiB, `413
+	// file_too_large`) and the active indexing jobs of a workspace (default 3, `429
+	// too_many_jobs`). A deduplicated upload is never refused for the job limit.
+	//
+	// The token is checked before the body is read.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /internal/v1/workspaces/{workspace_id}/documents (the `UploadDocument` operationId).
+	UploadDocumentWithBodyWithResponse(ctx context.Context, workspaceId WorkspaceId, params *UploadDocumentParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UploadDocumentResponse, error)
 }
 
 type GetLivenessResponse struct {
@@ -1622,6 +1903,124 @@ func (r GenerateChatAnswerResponse) ContentType() string {
 	return ""
 }
 
+// UploadDocumentResponse401Headers the declared response headers of an HTTP 401 response for UploadDocument
+type UploadDocumentResponse401Headers struct {
+	WWWAuthenticate string
+}
+
+// UploadDocumentResponse503Headers the declared response headers of an HTTP 503 response for UploadDocument
+type UploadDocumentResponse503Headers struct {
+	RetryAfter *int
+}
+
+type UploadDocumentResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON202 the response for an HTTP 202 `application/json` response
+	JSON202 *IngestionAccepted
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthenticated
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *DocumentNotFound
+	// JSON413 the response for an HTTP 413 `application/json` response
+	JSON413 *FileTooLarge
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *UnprocessableDocument
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyJobs
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *ServiceUnavailable
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *Timeout
+	// Headers401 the parsed response headers for an HTTP 401 response
+	Headers401 *UploadDocumentResponse401Headers
+	// Headers503 the parsed response headers for an HTTP 503 response
+	Headers503 *UploadDocumentResponse503Headers
+}
+
+// GetJSON202 returns the response for an HTTP 202 `application/json` response
+func (r UploadDocumentResponse) GetJSON202() *IngestionAccepted {
+	return r.JSON202
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r UploadDocumentResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r UploadDocumentResponse) GetJSON401() *Unauthenticated {
+	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r UploadDocumentResponse) GetJSON404() *DocumentNotFound {
+	return r.JSON404
+}
+
+// GetJSON413 returns the response for an HTTP 413 `application/json` response
+func (r UploadDocumentResponse) GetJSON413() *FileTooLarge {
+	return r.JSON413
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r UploadDocumentResponse) GetJSON422() *UnprocessableDocument {
+	return r.JSON422
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r UploadDocumentResponse) GetJSON429() *TooManyJobs {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r UploadDocumentResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r UploadDocumentResponse) GetJSON503() *ServiceUnavailable {
+	return r.JSON503
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r UploadDocumentResponse) GetJSON504() *Timeout {
+	return r.JSON504
+}
+
+// GetBody returns the raw response body bytes
+func (r UploadDocumentResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r UploadDocumentResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r UploadDocumentResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r UploadDocumentResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // GetLivenessWithResponse Liveness probe
 //
 // Returns 200 while the process can serve HTTP. Checks no dependencies.
@@ -1756,6 +2155,43 @@ func (c *ClientWithResponses) GenerateChatAnswerWithResponse(ctx context.Context
 		return nil, err
 	}
 	return ParseGenerateChatAnswerResponse(rsp)
+}
+
+// UploadDocumentWithBodyWithResponse Upload a source file and queue its indexing
+//
+// Stores a UTF-8 text file (Markdown, plain text) as a new document, or as the next
+// version of `document_id`, and queues an indexing job in the same transaction (spec
+// 4.5). The answer comes before the indexing: the version becomes searchable when its job
+// completes, and until then the previous version stays active.
+//
+// **Repeating an upload is safe.** The content decides, not the title or the file name. If
+// the workspace already has the same content, nothing is written, and the answer holds the
+// existing IDs with `deduplicated: true`:
+//
+//   - with `document_id`: a version of that document with this content, in any state but
+//     failed. A superseded version is returned too, and does not become active again;
+//   - otherwise a version of any document that is not deleted, if it is indexed or waits for
+//     its indexing. A superseded version of another document does not count.
+//
+// **Retry after a failed indexing.** The same content again starts a new job for the failed
+// version: the same `version_id`, a new `job_id` and `deduplicated: false`. Without
+// `document_id`, this needs the failed version to be the latest of its document.
+//
+// **Limits** are deployment settings: the file size (default 10 MiB, `413
+// file_too_large`) and the active indexing jobs of a workspace (default 3, `429
+// too_many_jobs`). A deduplicated upload is never refused for the job limit.
+//
+// The token is checked before the body is read.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /internal/v1/workspaces/{workspace_id}/documents (the `UploadDocument` operationId).
+func (c *ClientWithResponses) UploadDocumentWithBodyWithResponse(ctx context.Context, workspaceId WorkspaceId, params *UploadDocumentParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UploadDocumentResponse, error) {
+	rsp, err := c.UploadDocumentWithBody(ctx, workspaceId, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseUploadDocumentResponse(rsp)
 }
 
 // ParseGetLivenessResponse parses an HTTP response from a GetLivenessWithResponse call
@@ -1943,6 +2379,118 @@ func ParseGenerateChatAnswerResponse(rsp *http.Response) (*GenerateChatAnswerRes
 		response.Headers429 = &headers
 	case rsp.StatusCode == 503:
 		var headers GenerateChatAnswerResponse503Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		response.Headers503 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseUploadDocumentResponse parses an HTTP response from a UploadDocumentWithResponse call
+func ParseUploadDocumentResponse(rsp *http.Response) (*UploadDocumentResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &UploadDocumentResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 202:
+		var dest IngestionAccepted
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON202 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest DocumentNotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest FileTooLarge
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON413 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest UnprocessableDocument
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyJobs
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest Timeout
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 401:
+		var headers UploadDocumentResponse401Headers
+		if values := rsp.Header.Values("WWW-Authenticate"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "WWW-Authenticate", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.WWWAuthenticate = value
+		}
+		response.Headers401 = &headers
+	case rsp.StatusCode == 503:
+		var headers UploadDocumentResponse503Headers
 		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
 			var value int
 			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {

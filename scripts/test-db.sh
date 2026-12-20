@@ -45,8 +45,8 @@ gateway_password="$(docker compose exec -T gateway printenv PGPASSWORD)" ||
 # own variable, which the test sets on its connection config.
 migrator_password="$(docker compose exec -T postgres printenv MIGRATOR_PASSWORD)" ||
   fail "postgres: could not read MIGRATOR_PASSWORD"
-# ai-service has no database connection yet, so its password comes from the postgres
-# container, which created the role with it.
+# The passwords of the ai roles come from the postgres container, which created the roles with
+# them, so ai-service and ai-worker need not run.
 ai_service_password="$(docker compose exec -T postgres printenv AI_SERVICE_PASSWORD)" ||
   fail "postgres: could not read AI_SERVICE_PASSWORD"
 ai_worker_password="$(docker compose exec -T postgres printenv AI_WORKER_PASSWORD)" ||

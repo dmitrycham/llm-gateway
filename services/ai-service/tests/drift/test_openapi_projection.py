@@ -143,7 +143,11 @@ def test_effective_security_and_named_schemes(contract: Spec) -> None:
     projected = project(contract, read_pending(PENDING))
     # Health overrides the root requirement with `security: []`: no authentication.
     assert "security" not in projected["paths"]["/internal/health/live"]["get"]
-    assert "components" not in projected
+    # The upload operation needs the service token, so its scheme is the only component.
+    upload = projected["paths"]["/internal/v1/workspaces/{workspace_id}/documents"]["post"]
+    assert upload["security"] == [{"serviceToken": []}]
+    assert set(projected["components"]) == {"securitySchemes"}
+    assert set(projected["components"]["securitySchemes"]) == {"serviceToken"}
 
     spec = _spec(
         {"/p": {"get": _op()}, "/open": {"get": _op([])}},

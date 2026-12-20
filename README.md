@@ -84,7 +84,7 @@ make smoke                    # scripts/smoke-test.sh
 | `go-api`     | `http://127.0.0.1:8090/health/live` | Public API                               |
 | `postgres`   | `127.0.0.1:5432`                    | PostgreSQL 18 + pgvector                 |
 | `gateway`    | `http://127.0.0.1:8080`             | OpenAI-compatible API; needs an API key  |
-| `ai-service` | not published                       | Internal API (`internal-ai.yaml`)        |
+| `ai-service` | not published                       | Internal API (`internal-ai.yaml`): document uploads |
 | `ai-worker`  | not published                       | Indexes documents; no HTTP listener      |
 | `redis`      | not published                       | Rate limits and cache                    |
 | `api-docs`   | `http://127.0.0.1:8091`             | Swagger UI, `docs` profile only          |
@@ -122,11 +122,17 @@ make smoke                    # scripts/smoke-test.sh
   `GATEWAY_MODEL_CATALOG` points to a custom catalog file instead. With
   `GATEWAY_ANTHROPIC_API_KEY` set, either catalog also gets the `claude` alias and the rule
   `auto` (see "Claude API" and "Routing, fallback and data policies" below).
-- Indexing: `ai-worker` takes jobs from the queue in PostgreSQL, reads the source files from
-  the `documents` volume (`ai-service` writes them there), and embeds the chunks through the
-  gateway. `LLM_PROVIDER` also picks its embedding profile; with `ollama`, pull the model once
-  with `ollama pull nomic-embed-text`. `make smoke` indexes a document when the provider is
-  `mock`. Details: [`services/ai-service/README.md`](services/ai-service/README.md#indexing-pipeline).
+- Indexing: `POST /internal/v1/workspaces/{workspace_id}/documents` on `ai-service` stores a
+  text file in the `documents` volume and queues a job. `ai-worker` takes jobs from the queue in
+  PostgreSQL, reads the files from the volume, and embeds the chunks through the gateway.
+  `LLM_PROVIDER` also picks its embedding profile; with `ollama`, pull the model once with
+  `ollama pull nomic-embed-text`. `make smoke` uploads and indexes a document when the provider
+  is `mock`. Details: [uploads](services/ai-service/README.md#uploading-documents),
+  [indexing](services/ai-service/README.md#indexing-pipeline).
+- `/internal/v1/*` of `ai-service` needs `Authorization: Bearer <AI_SERVICE_INTERNAL_API_TOKEN>`.
+  Compose does not start without this variable: an `.env` from before it needs the line from
+  `.env.example`. It is not `GATEWAY_SERVICE_TOKEN`, so a caller of `ai-service` cannot reach the
+  gateway with it.
 - Chat: `POST /v1/chat/completions` on the gateway, plain or streaming (SSE). Any OpenAI
   client works with base URL `http://127.0.0.1:8080/v1` and a dev key:
 

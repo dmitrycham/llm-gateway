@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Smoke test of the local Compose stack: migrations applied, every service healthy,
-# health endpoints answer, and (with LLM_PROVIDER=mock) the worker indexes a document through
-# the gateway and the internal chat route answers. With SMOKE_CLAUDE=mock, the claude alias
-# answers through the Claude adapter and the mock Claude API (compose profile mock-claude).
+# health endpoints answer, and (with LLM_PROVIDER=mock) ai-service takes an upload, the worker
+# indexes it through the gateway and the internal chat route answers. With SMOKE_CLAUDE=mock,
+# the claude alias answers through the Claude adapter and the mock Claude API (compose profile
+# mock-claude).
 # Run after `docker compose up --build -d`.
 #
 # Env: SMOKE_TIMEOUT_S (180); SMOKE_CLAUDE (mock, or empty to skip the claude step). The
@@ -49,7 +50,6 @@ headers=""
 auth_header=""
 # Set once the indexing step (5) has something to clean up.
 workspace_id=""
-document_path=""
 # The workspace of the internal chat step (6); the claude step (7) reads its usage rows.
 chat_workspace=""
 
@@ -58,9 +58,10 @@ chat_workspace=""
 cleanup() {
   [[ -z "$headers" ]] || rm -f "$headers"
   [[ -z "$auth_header" ]] || rm -f "$auth_header"
+  # Also the guard of the rm below: an empty id would delete the files of every workspace.
   [[ -n "$workspace_id" ]] || return 0
-  docker compose exec -T ai-service rm -f "$document_path" ||
-    echo "could not delete $document_path in ai-service" >&2
+  docker compose exec -T ai-service rm -rf "/data/documents/workspaces/${workspace_id:?}" ||
+    echo "could not delete the files of workspace $workspace_id in ai-service" >&2
   psql_admin -v workspace="$workspace_id" <<'SQL' ||
 BEGIN;
 DELETE FROM ai.ingestion_jobs WHERE workspace_id = :'workspace';
@@ -164,40 +165,54 @@ SQL
   fail "postgres: want schemas ai,app,gateway and 0 dirty migrations, got: $schemas"
 ok "postgres schemas ai, app, gateway; no dirty migrations"
 
-# 5. The worker indexes a document: file -> chunks -> embeddings from the gateway -> active
-#    version. Only with the mock provider: Ollama may not run or may not have the model.
-index_document() {
-  local ids document_id version_id job_id sha256 row state error_code active chunks embedded
-  local usage step_deadline
+# Uploads the smoke document to ai-service as the workspace in $1, and prints
+# "<document id> <version id> <job id> <deduplicated>". The request runs inside the ai-service
+# container, which has the token in its environment, so the token is in no command line and no
+# output.
+upload_document() {
+  docker compose exec -T ai-service python -c '
+import os, sys, uuid
 
-  ids="$(docker compose exec -T ai-service python -c \
-    'import uuid; print(*(uuid.uuid4() for _ in range(4)))')" ||
-    fail "indexing: could not create ids"
-  # From here on, cleanup deletes the file and the rows.
-  read -r workspace_id document_id version_id job_id <<<"$ids"
-  document_path="/data/documents/smoke-$version_id.md"
+import httpx
 
-  # About 1200 estimated tokens, so more than one chunk of at most 500.
-  sha256="$(docker compose exec -T ai-service python -c '
-import hashlib, pathlib, sys
+# About 1200 estimated tokens, so more than one chunk of at most 500.
 lines = ["Paragraph %d of the smoke test document, long enough for several chunks." % n for n in range(66)]
-data = ("# Smoke test\n\n" + "\n\n".join(lines) + "\n").encode()
-pathlib.Path(sys.argv[1]).write_bytes(data)
-print(hashlib.sha256(data).hexdigest())
-' "$document_path")" || fail "indexing: could not write $document_path in ai-service"
+text = "# Smoke test\n\n" + "\n\n".join(lines) + "\n"
+response = httpx.post(
+    "http://127.0.0.1:8000/internal/v1/workspaces/%s/documents" % sys.argv[1],
+    headers={
+        "Authorization": "Bearer " + os.environ["AI_SERVICE_INTERNAL_API_TOKEN"],
+        "X-Request-ID": str(uuid.uuid4()),
+        "X-Request-Deadline-Ms": "10000",
+    },
+    data={"title": "Smoke test"},
+    files={"file": ("smoke.md", text.encode(), "text/markdown")},
+    timeout=15,
+)
+if response.status_code != 202:
+    sys.exit("status %d: %s" % (response.status_code, response.text))
+body = response.json()
+print(body["document_id"], body["version_id"], body["job_id"], body["deduplicated"])
+' "$1"
+}
 
-  psql_admin -v workspace="$workspace_id" -v document="$document_id" -v version="$version_id" \
-    -v job="$job_id" -v sha256="$sha256" -v path="${document_path##*/}" <<'SQL' ||
-BEGIN;
-INSERT INTO ai.documents (id, workspace_id, title, fts_config)
-VALUES (:'document', :'workspace', 'Smoke test', 'english');
-INSERT INTO ai.document_versions (id, document_id, workspace_id, version, content_hash, storage_path)
-VALUES (:'version', :'document', :'workspace', 1, decode(:'sha256', 'hex'), :'path');
-INSERT INTO ai.ingestion_jobs (id, workspace_id, document_id, version_id, max_attempts)
-VALUES (:'job', :'workspace', :'document', :'version', 5);
-COMMIT;
-SQL
-    fail "indexing: could not enqueue the document"
+# 5. ai-service takes an upload, and the worker indexes it: file -> chunks -> embeddings from
+#    the gateway -> active version. Only with the mock provider: Ollama may not run or may not
+#    have the model.
+index_document() {
+  local uploaded repeated version_id job_id deduplicated row state error_code active chunks
+  local embedded usage step_deadline
+
+  # From here on, cleanup deletes the files and the rows.
+  workspace_id="$(docker compose exec -T ai-service python -c 'import uuid; print(uuid.uuid4())')" ||
+    fail "indexing: could not create a workspace id"
+
+  uploaded="$(upload_document "$workspace_id")" ||
+    fail "indexing: the upload failed (docker compose logs ai-service)"
+  read -r _ version_id job_id deduplicated <<<"$uploaded"
+  [[ "$deduplicated" == False ]] ||
+    fail "indexing: want a new document from the first upload, got '$uploaded'"
+  ok "ai-service accepted an upload"
 
   step_deadline=$((SECONDS + TIMEOUT_S))
   while :; do
@@ -237,6 +252,13 @@ SQL
   [[ "$embedded" == "$chunks" ]] ||
     fail "indexing: $embedded of $chunks chunks have exactly one embedding of 768 dimensions"
   ok "ai-worker indexed a document: $chunks chunks, each with an embedding"
+
+  # The same content again: the same three ids, and nothing new to index.
+  repeated="$(upload_document "$workspace_id")" ||
+    fail "indexing: the repeated upload failed (docker compose logs ai-service)"
+  [[ "$repeated" == "${uploaded% *} True" ]] ||
+    fail "indexing: want '${uploaded% *} True' from the repeated upload, got '$repeated'"
+  ok "ai-service deduplicated the repeated upload"
 
   # The gateway writes the usage row after its answer, so the job can be done before it.
   step_deadline=$((SECONDS + 15))

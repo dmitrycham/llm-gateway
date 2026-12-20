@@ -27,12 +27,13 @@ info:
     connection error before the request body is sent. Python does not retry paid calls
     either: retries, fallback and budgets belong to the Go Gateway (ADR-003).
 
-    **Request errors.** A missing or invalid required header, or a body that is not valid
-    JSON, is `400 invalid_request`. A well-formed JSON body that breaks a field rule is
-    `422 validation_failed`, with one exception: a `message` longer than the limit is
-    `413 message_too_long` (spec 7.4). Limits that are deployment settings (history length,
-    maximum deadline) are not fixed in this schema; Python enforces the configured values at
-    runtime and answers `422 validation_failed` when a request exceeds them.
+    **Request errors.** A missing or invalid required header, or a body that cannot be parsed
+    (invalid JSON, malformed multipart), is `400 invalid_request`. A well-formed body that
+    breaks a field rule is `422 validation_failed`, with one exception: a `message` longer
+    than the limit is `413 message_too_long` (spec 7.4). Limits that are deployment settings
+    (history length, maximum deadline, file size) are not fixed in this schema; Python
+    enforces the configured values at runtime and answers `422 validation_failed` when a
+    request exceeds them, or `413 file_too_large` for a file.
 
     **Unexpected errors.** Any error the service does not map to a code above is
     `500 internal_error` in the same format, with a generic message and no internal details.
@@ -54,6 +55,8 @@ tags:
     description: Liveness and readiness probes. No authentication.
   - name: chat
     description: RAG answer generation for the widget.
+  - name: documents
+    description: Source documents of a workspace.
 
 paths:
   /internal/health/live:
@@ -298,6 +301,83 @@ paths:
         '504':
           $ref: '#/components/responses/Timeout'
 
+  /internal/v1/workspaces/{workspace_id}/documents:
+    post:
+      tags: [documents]
+      operationId: uploadDocument
+      summary: Upload a source file and queue its indexing
+      description: |
+        Stores a UTF-8 text file (Markdown, plain text) as a new document, or as the next
+        version of `document_id`, and queues an indexing job in the same transaction (spec
+        4.5). The answer comes before the indexing: the version becomes searchable when its job
+        completes, and until then the previous version stays active.
+
+        **Repeating an upload is safe.** The content decides, not the title or the file name. If
+        the workspace already has the same content, nothing is written, and the answer holds the
+        existing IDs with `deduplicated: true`:
+
+        - with `document_id`: a version of that document with this content, in any state but
+          failed. A superseded version is returned too, and does not become active again;
+        - otherwise a version of any document that is not deleted, if it is indexed or waits for
+          its indexing. A superseded version of another document does not count.
+
+        **Retry after a failed indexing.** The same content again starts a new job for the failed
+        version: the same `version_id`, a new `job_id` and `deduplicated: false`. Without
+        `document_id`, this needs the failed version to be the latest of its document.
+
+        **Limits** are deployment settings: the file size (default 10 MiB, `413
+        file_too_large`) and the active indexing jobs of a workspace (default 3, `429
+        too_many_jobs`). A deduplicated upload is never refused for the job limit.
+
+        The token is checked before the body is read.
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - $ref: '#/components/parameters/XRequestId'
+        - $ref: '#/components/parameters/XRequestDeadlineMs'
+        - $ref: '#/components/parameters/Traceparent'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UploadDocumentRequest'
+            encoding:
+              file:
+                # The content decides whether the file is text; the part's own type is ignored.
+                contentType: '*/*'
+      responses:
+        '202':
+          description: |
+            The file is stored and its indexing is queued, or the content was already there
+            (`deduplicated: true`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestionAccepted'
+              example:
+                document_id: 0193a0aa-1111-7e55-8d44-0a1b2c3d4e5f
+                version_id: 0193a0aa-1112-7e55-8d44-0a1b2c3d4e5f
+                job_id: 0193a0aa-3333-7a77-8e66-2c3d4e5f6071
+                deduplicated: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/DocumentNotFound'
+        '413':
+          $ref: '#/components/responses/FileTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableDocument'
+        '429':
+          $ref: '#/components/responses/TooManyJobs'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '504':
+          $ref: '#/components/responses/Timeout'
+
 components:
   securitySchemes:
     serviceToken:
@@ -308,6 +388,15 @@ components:
         service JWT outside Compose (spec 4.2).
 
   parameters:
+    WorkspaceId:
+      name: workspace_id
+      in: path
+      required: true
+      description: From the verified session, never from the client.
+      schema:
+        type: string
+        format: uuid
+      example: 0193a0aa-0000-7a10-8d44-0a1b2c3d4e5f
     XRequestId:
       name: X-Request-ID
       in: header
@@ -628,6 +717,48 @@ components:
           type: integer
           minimum: 0
 
+    UploadDocumentRequest:
+      type: object
+      additionalProperties: false
+      required: [file, title]
+      properties:
+        file:
+          type: string
+          contentMediaType: application/octet-stream
+          description: |
+            The source file, UTF-8 text with or without a byte order mark. Its name and its
+            `Content-Type` are ignored.
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: |
+            Title of the document, not blank. Go sends the file name if the client gave no
+            title. Used only when the upload creates a document.
+        document_id:
+          type: string
+          format: uuid
+          description: Add a version to this document. Without it, a new document is created.
+
+    IngestionAccepted:
+      type: object
+      additionalProperties: false
+      required: [document_id, version_id, job_id, deduplicated]
+      properties:
+        document_id:
+          type: string
+          format: uuid
+        version_id:
+          type: string
+          format: uuid
+        job_id:
+          type: string
+          format: uuid
+          description: The new indexing job, or the newest one of the existing version.
+        deduplicated:
+          type: boolean
+          description: '`true` when the content was already there and nothing was written.'
+
     ErrorResponse:
       type: object
       additionalProperties: false
@@ -671,9 +802,48 @@ components:
           description: Optional machine-readable context, for example invalid fields.
           additionalProperties: true
 
+    # The same format with the codes of the document operations. Not in `Error.code`: a new
+    # value there would be a breaking change for the operations that never return it.
+    DocumentErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error, request_id]
+      description: Unified error contract (spec 7.4) with the codes of the document operations.
+      properties:
+        error:
+          $ref: '#/components/schemas/DocumentError'
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+
+    DocumentError:
+      type: object
+      additionalProperties: false
+      required: [code, message, retryable]
+      properties:
+        code:
+          type: string
+          enum:
+            - not_found
+            - file_too_large
+            - unsupported_file_type
+            - validation_failed
+            - too_many_jobs
+        message:
+          type: string
+          description: Human-readable text. Never contains a title, a file name or document text.
+        retryable:
+          type: boolean
+          description: Whether the same upload can succeed later.
+        details:
+          type: object
+          description: Optional machine-readable context, for example invalid fields.
+          additionalProperties: true
+
   responses:
     BadRequest:
-      description: Missing or invalid header, or a body that is not valid JSON.
+      description: |
+        Missing or invalid header, or a body that cannot be parsed: invalid JSON, or malformed
+        multipart where the operation takes a form.
       content:
         application/json:
           schema:
@@ -864,6 +1034,81 @@ components:
                   details:
                     dependency: gateway
                 request_id: 0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a
+
+    DocumentNotFound:
+      description: '`document_id` is unknown, deleted or in another workspace.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DocumentErrorResponse'
+          example:
+            error:
+              code: not_found
+              message: Document not found
+              retryable: false
+            request_id: 0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a
+
+    FileTooLarge:
+      description: The file is larger than the limit in `details.max_bytes`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DocumentErrorResponse'
+          example:
+            error:
+              code: file_too_large
+              message: The file exceeds the maximum size
+              retryable: false
+              details:
+                max_bytes: 10485760
+            request_id: 0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a
+
+    UnprocessableDocument:
+      description: |
+        A field breaks its rule or the file has no text (`validation_failed`), or the file is
+        not UTF-8 text (`unsupported_file_type`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DocumentErrorResponse'
+          examples:
+            validationFailed:
+              summary: Field rule broken
+              value:
+                error:
+                  code: validation_failed
+                  message: Request body failed validation
+                  retryable: false
+                  details:
+                    fields:
+                      - path: title
+                        reason: must not be blank
+                request_id: 0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a
+            unsupportedFileType:
+              summary: Not a text file
+              value:
+                error:
+                  code: unsupported_file_type
+                  message: The file must be UTF-8 text
+                  retryable: false
+                request_id: 0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a
+
+    TooManyJobs:
+      description: |
+        The workspace has as many active indexing jobs as `details.max_active_jobs` allows.
+        Retry when one of them has ended.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DocumentErrorResponse'
+          example:
+            error:
+              code: too_many_jobs
+              message: The workspace has too many active indexing jobs
+              retryable: true
+              details:
+                max_active_jobs: 3
+            request_id: 0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a
 
     Timeout:
       description: |

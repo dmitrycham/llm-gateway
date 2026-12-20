@@ -10,11 +10,14 @@ from http import HTTPStatus
 from typing import Literal, Self
 
 import httpx
+import psycopg
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
+from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ai_service.api.settings import Settings
+from ai_service.worker.handler import Conn
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +94,8 @@ class ReadinessChecks:
 def tcp_check(host: str, port: int) -> Check:
     """Pass when a TCP connection opens. The deadline comes from the caller (`_run`).
 
-    Placeholder until the PostgreSQL pool exists; its ticket replaces it with `SELECT 1`.
+    For Redis, and for PostgreSQL when the service has no database URL (the k3s pods): then
+    there is no pool to ask.
     """
 
     async def check() -> bool:
@@ -102,6 +106,20 @@ def tcp_check(host: str, port: int) -> Check:
         writer.close()
         with contextlib.suppress(OSError):
             await writer.wait_closed()
+        return True
+
+    return check
+
+
+def pool_check(pool: AsyncConnectionPool[Conn]) -> Check:
+    """Pass when a query succeeds. The deadline comes from the caller (`_run`)."""
+
+    async def check() -> bool:
+        try:
+            async with pool.connection() as conn:
+                await conn.execute("SELECT 1")
+        except psycopg.OperationalError:
+            return False
         return True
 
     return check
@@ -136,14 +154,22 @@ def gateway_ready_url(settings: Settings) -> str:
     return str(url)
 
 
-def checks_from_settings(settings: Settings, http_client: httpx.AsyncClient) -> ReadinessChecks:
+def checks_from_settings(
+    settings: Settings,
+    http_client: httpx.AsyncClient,
+    pool: AsyncConnectionPool[Conn] | None = None,
+) -> ReadinessChecks:
     redis = (
         tcp_check(settings.redis_host, settings.redis_port)
         if settings.redis_host is not None
         else None
     )
     return ReadinessChecks(
-        postgres=tcp_check(settings.postgres_host, settings.postgres_port),
+        postgres=(
+            tcp_check(settings.postgres_host, settings.postgres_port)
+            if pool is None
+            else pool_check(pool)
+        ),
         gateway=http_check(http_client, gateway_ready_url(settings)),
         redis=redis,
     )

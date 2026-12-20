@@ -81,6 +81,14 @@ implementations.
 - **Phase 1: `FilesystemBlobStore`** on the named volume shared by `ai-service` and
   `ai-worker`. The final step is an atomic rename on the same file system. There is no
   object versioning in Phase 1; the volume is backed up with the database volume.
+- **What Phase 1 starts with.** LGW-69 built the upload without `ai.blobs` and the janitor:
+  - each version has a file of its own, under the key format above with the upload's ID in
+    place of `blob_id`, and `ai.document_versions.storage_path` holds that key;
+  - one upload lock per workspace replaces the content lock and the `upload_id` lock. It also
+    makes the limit of active jobs hold for parallel uploads;
+  - a failed version that is uploaded again gets a new file, and the old one is deleted;
+  - nothing cleans up after a crash. It can leave a temporary file, or a final file that no
+    version uses, but never a version without its file. The janitor will delete both kinds.
 - **Phases 2–3: `S3BlobStore`** against an S3-compatible API with bucket versioning
   on. On S3 the final step is a copy from the temporary key and a delete of it.
   Phase 2 uses local S3-compatible storage, Phase 3 Amazon S3 (ADR-012).

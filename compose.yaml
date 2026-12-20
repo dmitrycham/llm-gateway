@@ -166,9 +166,15 @@ services:
       <<: *otel-env
       OTEL_SERVICE_NAME: ai-service
       AI_SERVICE_POSTGRES_HOST: postgres
+      # No password in the URL: libpq reads PGPASSWORD.
+      AI_SERVICE_DATABASE_URL: postgres://ai_service@postgres:5432/${POSTGRES_DB:-llm_gateway}?sslmode=disable&connect_timeout=3
+      PGPASSWORD: ${AI_SERVICE_PASSWORD:?set it in .env}
       AI_SERVICE_GATEWAY_HOST: gateway
       AI_SERVICE_GATEWAY_PORT: "8081"
       AI_SERVICE_REDIS_HOST: redis
+      AI_SERVICE_DOCUMENTS_DIR: /data/documents
+      # What callers send to /internal/v1/*. Not the gateway's token.
+      AI_SERVICE_INTERNAL_API_TOKEN: ${AI_SERVICE_INTERNAL_API_TOKEN:?set it in .env}
     volumes:
       # Source files of the documents (ADR-015). Uploads write them here; ai-worker reads them.
       - documents:/data/documents
