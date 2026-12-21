@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Smoke test of the local Compose stack: migrations applied, every service healthy,
 # health endpoints answer, and (with LLM_PROVIDER=mock) ai-service takes an upload, the worker
-# indexes it through the gateway, ai-service answers a question about it, and the internal chat
-# route answers. With SMOKE_CLAUDE=mock, the claude alias answers through the Claude adapter and
-# the mock Claude API (compose profile mock-claude).
+# indexes it through the gateway, ai-service answers a question about it, go-api answers one in
+# a guest session, and the internal chat route answers. With SMOKE_CLAUDE=mock, the claude alias
+# answers through the Claude adapter and the mock Claude API (compose profile mock-claude).
 # Run after `docker compose up --build -d`.
 #
 # Env: SMOKE_TIMEOUT_S (180); SMOKE_CLAUDE (mock, or empty to skip the claude step). The
@@ -50,10 +50,14 @@ headers=""
 auth_header=""
 # Set once the indexing step (5) has something to clean up.
 workspace_id=""
-# What the indexing step uploaded; the question step (6) expects citations of it.
+# What the indexing step uploaded; the question steps (6 and 7) expect citations of it.
 smoke_document=""
 smoke_version=""
-# The workspace of the internal chat step (7); the claude step (8) reads its usage rows.
+# The new guest session of the widget step (7) and its Authorization header, in files, so the
+# session token is in no command line and no output.
+widget_session=""
+widget_auth=""
+# The workspace of the internal chat step (8); the claude step (9) reads its usage rows.
 chat_workspace=""
 
 # Runs on every exit and keeps the exit code. The gateway's usage rows stay: audit events
@@ -61,6 +65,8 @@ chat_workspace=""
 cleanup() {
   [[ -z "$headers" ]] || rm -f "$headers"
   [[ -z "$auth_header" ]] || rm -f "$auth_header"
+  [[ -z "$widget_session" ]] || rm -f "$widget_session"
+  [[ -z "$widget_auth" ]] || rm -f "$widget_auth"
   # Also the guard of the rm below: an empty id would delete the files of every workspace.
   [[ -n "$workspace_id" ]] || return 0
   docker compose exec -T ai-service rm -rf "/data/documents/workspaces/${workspace_id:?}" ||
@@ -76,6 +82,15 @@ DELETE FROM ai.documents WHERE workspace_id = :'workspace';
 COMMIT;
 SQL
     echo "could not delete the ai.* rows of workspace $workspace_id" >&2
+  # The messages go with their session (ON DELETE CASCADE).
+  psql_admin -v workspace="$workspace_id" <<'SQL' ||
+BEGIN;
+DELETE FROM app.visitor_sessions WHERE workspace_id = :'workspace';
+DELETE FROM app.sites WHERE workspace_id = :'workspace';
+DELETE FROM app.workspaces WHERE id = :'workspace';
+COMMIT;
+SQL
+    echo "could not delete the app.* rows of workspace $workspace_id" >&2
 }
 trap cleanup EXIT
 
@@ -370,7 +385,96 @@ SQL
   ok "gateway recorded one embed_query and one generate call for the question"
 }
 
-# 7. The internal chat route answers condense and generate for a site, and records each call
+# Sends a request to go-api and prints the body, then the status on its own line. The arguments
+# go to curl.
+go_api() {
+  curl -sS --max-time 70 -w '\n%{http_code}' "$@"
+}
+
+# 7. The widget path: go-api creates a guest session on a site of the workspace of step 5, and
+#    answers a question in it through ai-service. The same request again gets the stored answer.
+#    Only with the mock provider, as above.
+widget_question() {
+  local question='{"message":"What is in the smoke test document?"}'
+  local first history key messages recorded second session_id site site_key source_pattern
+  local step_deadline url
+
+  site_key="smoke-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  site="$(
+    psql_admin -v workspace="$workspace_id" -v site_key="$site_key" <<'SQL'
+INSERT INTO app.workspaces (id, name) VALUES (:'workspace', 'Smoke test');
+INSERT INTO app.sites (id, workspace_id, site_key)
+VALUES (uuidv7(), :'workspace', :'site_key') RETURNING id;
+SQL
+  )" || fail "widget: could not create a site"
+
+  widget_session="$(mktemp)"
+  widget_auth="$(mktemp)"
+  curl -fsS --max-time 10 -o "$widget_session" -X POST \
+    "$GO_API_URL/api/v1/sites/$site_key/sessions" ||
+    fail "widget: could not create a session (docker compose logs go-api)"
+  sed -n 's/.*"session_token":"\([A-Za-z0-9_-]*\)".*/Authorization: Bearer \1/p' \
+    "$widget_session" >"$widget_auth"
+  session_id="$(sed -n 's/.*"session_id":"\([0-9a-f-]*\)".*/\1/p' "$widget_session")"
+  [[ -s "$widget_auth" && -n "$session_id" ]] ||
+    fail "widget: the new session has no session_token or no session_id"
+  ok "go-api created a guest session"
+
+  url="$GO_API_URL/api/v1/sessions/$session_id/messages"
+  history="$(go_api "$url")" || fail "widget: GET messages without a token failed"
+  [[ "$history" == *$'\n401' ]] || fail "widget: want 401 without a session token, got $history"
+  ok "go-api: 401 without a session token"
+
+  key="$(docker compose exec -T ai-service python -c 'import uuid; print(uuid.uuid4())')" ||
+    fail "widget: could not create an idempotency key"
+  first="$(go_api -H @"$widget_auth" -H "Idempotency-Key: $key" \
+    -H 'Content-Type: application/json' -d "$question" "$url")" ||
+    fail "widget: POST messages failed"
+  [[ "$first" == *$'\n200' ]] ||
+    fail "widget: want 200 for a question, got $first (docker compose logs go-api ai-service)"
+  [[ "$first" == *'"status":"completed"'* && "$first" == *'"grounding":"cited"'* ]] ||
+    fail "widget: want a completed answer with grounding cited, got $first"
+  # The first source of the list.
+  source_pattern="\"sources\":\[\{\"label\":\"S[0-9]+\",\"document_id\":\"$smoke_document\",\"chunk_id\":\"[0-9a-f-]+\",\"title\":\"Smoke test\""
+  [[ "$first" =~ $source_pattern ]] ||
+    fail "widget: want the document $smoke_document as the first source, got $first"
+  ok "go-api answered a question with the uploaded document as its source"
+
+  # The whole body is the same, so also the message_id, the answer and the sources.
+  second="$(go_api -H @"$widget_auth" -H "Idempotency-Key: $key" \
+    -H 'Content-Type: application/json' -d "$question" "$url")" ||
+    fail "widget: the repeated POST messages failed"
+  [[ "$second" == "$first" ]] ||
+    fail "widget: want the same answer for the same key: $first, got $second"
+  ok "go-api replayed the answer of the repeated question"
+
+  history="$(go_api -H @"$widget_auth" "$url")" || fail "widget: GET messages failed"
+  [[ "$history" == *$'\n200' ]] || fail "widget: want 200 for the history, got $history"
+  messages="$(grep -o '"message_id":' <<<"$history" | wc -l | tr -d ' ')" ||
+    fail "widget: the history has no messages: $history"
+  [[ "$messages" == 2 && "$history" == *'"role":"user"'*'"role":"assistant"'* ]] ||
+    fail "widget: want the question and then the answer in the history, got $history"
+  ok "go-api listed the question and its answer"
+
+  # Exactly one row also proves that the repeated question made no model call. The gateway
+  # writes the row after its answer.
+  step_deadline=$((SECONDS + 15))
+  while :; do
+    recorded="$(
+      psql_admin -v site="$site" <<'SQL'
+SELECT count(*) FROM gateway.llm_usage_events
+WHERE site_id = :'site' AND operation = 'generate' AND outcome = 'success';
+SQL
+    )" || fail "widget: could not read gateway.llm_usage_events"
+    [[ "$recorded" != 1 ]] || break
+    ((SECONDS < step_deadline)) ||
+      fail "widget: want 1 generate row for site $site, got $recorded"
+    sleep 1
+  done
+  ok "gateway recorded one generate call for the site"
+}
+
+# 8. The internal chat route answers condense and generate for a site, and records each call
 #    with its site_id. generate sends the idempotency hash headers, so a retry and the lookup
 #    replay its stored answer. Only with the mock provider, as above. The gateway.* rows stay:
 #    audit events are append-only, and the generation record expires after 24 hours.
@@ -465,10 +569,10 @@ SQL
   done
 }
 
-# 8. The claude alias: one regular call through the Claude adapter to the mock Claude API.
+# 9. The claude alias: one regular call through the Claude adapter to the mock Claude API.
 #    Its usage row holds the mock's counts, the cache tokens apart from input_tokens; the
 #    answer's prompt_tokens includes them (11 + 5 + 7). The usage rows of the mock adapter
-#    (step 7) carry its estimated counts.
+#    (step 8) carry its estimated counts.
 claude_chat() {
   local key body request_id row step_deadline
 
@@ -542,9 +646,10 @@ provider="$(docker compose exec -T gateway printenv LLM_PROVIDER | tr '[:upper:]
 if [[ "$provider" == mock ]]; then
   index_document
   answer_question
+  widget_question
   internal_chat
 else
-  echo "skip  indexing, question and internal chat: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
+  echo "skip  indexing, question, widget and internal chat: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
 fi
 
 if [[ "${SMOKE_CLAUDE:-}" == mock ]]; then

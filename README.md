@@ -81,7 +81,7 @@ make smoke                    # scripts/smoke-test.sh
 
 | Service      | Host address                        | Notes                                    |
 |--------------|-------------------------------------|------------------------------------------|
-| `go-api`     | `http://127.0.0.1:8090/health/live` | Public API                               |
+| `go-api`     | `http://127.0.0.1:8090/health/ready` | Public API: guest sessions and questions |
 | `postgres`   | `127.0.0.1:5432`                    | PostgreSQL 18 + pgvector                 |
 | `gateway`    | `http://127.0.0.1:8080`             | OpenAI-compatible API; needs an API key  |
 | `ai-service` | not published                       | Internal API (`internal-ai.yaml`): document uploads and answers with citations |
@@ -95,9 +95,12 @@ make smoke                    # scripts/smoke-test.sh
   models (default `redact`, see "Personal data" below). `LOCAL_ONLY=true` and
   `ALLOWED_PROVIDERS=ollama,anthropic` set its data policy (default: cloud allowed, every
   provider; see "Routing, fallback and data policies" below).
-- `make test-db` runs the gateway DB tests against the running stack. It rolls the
-  `gateway` migrations down and up first, so it **deletes all `gateway.*` rows**,
-  including issued dev keys.
+- `make seed` creates the demo workspace and its site (`site_key` `demo`) and prints their IDs.
+  A second run creates nothing and prints the same IDs.
+- `make test-db` runs the DB tests of the gateway, `go-api` and `ai-service` against the
+  running stack. It rolls the `app`, `gateway` and `ai` migrations down and up first, so it
+  **deletes all `app.*`, `gateway.*` and `ai.*` rows**, including the demo site and issued dev
+  keys.
 - `migrate` runs once before the services start. It applies the `app`, `ai` and
   `gateway` migrations in that order as the `migrator` role, the owner of every object.
   Migrations live in `services/<service>/migrations` as
@@ -134,6 +137,24 @@ make smoke                    # scripts/smoke-test.sh
   idempotency key gets the stored answer. It needs the embedding model and the chat model
   (`GATEWAY_GENERATE_MODEL`). With the `mock` provider, `make smoke` asks a question about its
   document. Details: [answers](services/ai-service/README.md#answering-questions).
+- Ask a question through `go-api`, as the widget does: create a guest session, ask, read the
+  history. The answer comes from the documents of the site's workspace (`make seed` prints its
+  ID), so upload one there first.
+
+  ```sh
+  make seed
+  API=http://127.0.0.1:8090/api/v1
+  SESSION=$(curl -sS -X POST "$API/sites/demo/sessions")   # holds the token: do not print it
+  ID=$(sed -n 's/.*"session_id":"\([^"]*\)".*/\1/p' <<<"$SESSION")
+  TOKEN=$(sed -n 's/.*"session_token":"\([^"]*\)".*/\1/p' <<<"$SESSION")
+  curl -sS "$API/sessions/$ID/messages" \
+    -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $(uuidgen)" \
+    -H 'Content-Type: application/json' -d '{"message":"What are the return conditions?"}'
+  curl -sS "$API/sessions/$ID/messages" -H "Authorization: Bearer $TOKEN"
+  ```
+
+  A retry with the same `Idempotency-Key` and body gets the stored answer. Errors, limits and
+  settings: [go-api](services/go-api/README.md).
 - `/internal/v1/*` of `ai-service` needs `Authorization: Bearer <AI_SERVICE_INTERNAL_API_TOKEN>`.
   Compose does not start without this variable: an `.env` from before it needs the line from
   `.env.example`. It is not `GATEWAY_SERVICE_TOKEN`, so a caller of `ai-service` cannot reach the

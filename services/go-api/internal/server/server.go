@@ -31,13 +31,17 @@ const (
 	idleTimeout = 120 * time.Second
 )
 
-// NewRouter returns the router with the common middleware and all routes.
-func NewRouter(logger *slog.Logger) *chi.Mux {
+// NewRouter returns the router with the common middleware, the liveness probe and the given
+// routes: each function registers its own (health.Routes, widget.Handler.Routes).
+func NewRouter(logger *slog.Logger, routes ...func(chi.Router)) *chi.Mux {
 	r := chi.NewRouter()
 	// Order matters: the request ID must exist before anything logs, and the access log
 	// wraps the recoverer so that it records the 500 the recoverer writes.
 	r.Use(requestid.Middleware, logging.AccessLog(logger), logging.Recoverer(logger))
-	r.Get("/health/live", health)
+	r.Get("/health/live", live)
+	for _, register := range routes {
+		register(r)
+	}
 	return r
 }
 
@@ -47,8 +51,8 @@ func NewRouter(logger *slog.Logger) *chi.Mux {
 // client must not pick the trace ID or the sampling decision of our traces (the same
 // reason as for X-Request-ID, ADR-001). Health probes are not traced: Compose polls them
 // every few seconds, and those traces would bury the real ones.
-func NewHandler(logger *slog.Logger) http.Handler {
-	return otelhttp.NewHandler(NewRouter(logger), "go-api",
+func NewHandler(logger *slog.Logger, routes ...func(chi.Router)) http.Handler {
+	return otelhttp.NewHandler(NewRouter(logger, routes...), "go-api",
 		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }),
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			return !strings.HasPrefix(r.URL.Path, "/health/")
@@ -56,9 +60,9 @@ func NewHandler(logger *slog.Logger) http.Handler {
 	)
 }
 
-// health is the liveness probe (spec §7.1): it answers while the process can serve HTTP.
-// /health/ready comes with the first dependency (the database pool).
-func health(w http.ResponseWriter, _ *http.Request) {
+// live is the liveness probe (spec §7.1): it answers while the process can serve HTTP. The
+// readiness probe is in package health.
+func live(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"status":"ok"}`+"\n")
 }

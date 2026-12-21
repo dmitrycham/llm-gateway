@@ -25,7 +25,7 @@ K8S_IMAGES := gateway go-api ai-service migrations
 CHART      := deploy/k8s/llm-gateway
 K8S_VERSION := 1.36.7
 
-.PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke \
+.PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke seed \
 	test-db dev-key budget-set budget-show e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test \
 	k8s-images k8s-secrets lint-helm test-helm check-sops
 
@@ -77,9 +77,12 @@ py-sync:
 smoke: ## Smoke-test the running Compose stack
 	scripts/smoke-test.sh
 
-# Destructive: rolls the gateway and ai migrations down and up, which deletes every
-# gateway.* and ai.* row.
-test-db: ## Gateway and ai-service DB tests against the running Compose stack (wipes gateway.* and ai.* rows)
+seed: ## Create the demo workspace and site in the running Compose stack, or print their IDs
+	scripts/seed.sh
+
+# Destructive: rolls the app, gateway and ai migrations down and up, which deletes every
+# app.*, gateway.* and ai.* row.
+test-db: ## DB tests of go-api, gateway and ai-service against the running Compose stack (wipes app.*, gateway.* and ai.* rows)
 	scripts/test-db.sh
 
 # -T keeps stdout clean, so KEY=$$(make -s dev-key) captures the key alone.

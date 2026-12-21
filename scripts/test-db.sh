@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Gateway and ai-service DB tests against the running Compose stack. Run after
+# DB tests of the gateway, go-api and ai-service against the running Compose stack. Run after
 # `docker compose up -d`.
 #
-# 1. Rolls the gateway and ai migrations down to zero and up again, so both directions
-#    are checked. This DELETES every gateway.* and ai.* row, including issued dev keys.
+# 1. Rolls the app, gateway and ai migrations down to zero and up again, so both directions
+#    are checked. This DELETES every app.*, gateway.* and ai.* row, including the demo site of
+#    `make seed` and issued dev keys.
 # 2. Runs the gateway Go tests with GATEWAY_TEST_DATABASE_URL set, so the DB tests run
 #    instead of skipping. They connect as gateway_service, the role the gateway uses.
 #    The append-only checks of gateway.audit_events also connect as migrator, the owner
 #    (GATEWAY_TEST_MIGRATOR_DATABASE_URL and GATEWAY_TEST_MIGRATOR_PASSWORD).
-# 3. Runs the ai-service tests marked `db` with AI_SERVICE_TEST_DATABASE_URL set. They
+# 3. Runs the go-api Go tests with GO_API_TEST_DATABASE_URL set. They connect as app_service,
+#    the role go-api uses.
+# 4. Runs the ai-service tests marked `db` with AI_SERVICE_TEST_DATABASE_URL set. They
 #    connect as ai_service, the role under the RLS policies of ADR-008. Embedding profiles
 #    are read-only for ai_service, so the tests create them as migrator
 #    (AI_SERVICE_TEST_MIGRATOR_DATABASE_URL and AI_SERVICE_TEST_MIGRATOR_PASSWORD).
@@ -21,7 +24,8 @@
 # expired jobs the queue tests set up, and its queries would fail while the tables are gone.
 # A running gateway is stopped and started again in the same way: its budget reaper would
 # settle the expired reservations the gateway reaper tests set up, and its generation cleanup
-# would delete the expired generation records of the cleanup tests.
+# would delete the expired generation records of the cleanup tests. A running go-api is stopped
+# too: its queries would fail while the tables are gone.
 #
 # The address, database name and password come from the running stack, not from .env:
 # Compose parses .env with its own rules (not shell), and shell variables override it.
@@ -45,6 +49,9 @@ gateway_password="$(docker compose exec -T gateway printenv PGPASSWORD)" ||
 # own variable, which the test sets on its connection config.
 migrator_password="$(docker compose exec -T postgres printenv MIGRATOR_PASSWORD)" ||
   fail "postgres: could not read MIGRATOR_PASSWORD"
+# From the postgres container, which created the role with it, so go-api need not run.
+app_service_password="$(docker compose exec -T postgres printenv APP_SERVICE_PASSWORD)" ||
+  fail "postgres: could not read APP_SERVICE_PASSWORD"
 # The passwords of the ai roles come from the postgres container, which created the roles with
 # them, so ai-service and ai-worker need not run.
 ai_service_password="$(docker compose exec -T postgres printenv AI_SERVICE_PASSWORD)" ||
@@ -55,7 +62,7 @@ ai_worker_password="$(docker compose exec -T postgres printenv AI_WORKER_PASSWOR
 # The same URL as the migrate service in compose.yaml; it reads PGPASSWORD from its own
 # environment. PGDATABASE is passed explicitly: a new container takes POSTGRES_DB from
 # this shell, which may differ from the one the running stack was started with.
-# $1: the schema (gateway or ai); the rest goes to migrate.
+# $1: the schema (app, gateway or ai); the rest goes to migrate.
 migrate_schema() {
   local schema="$1"
   shift
@@ -78,7 +85,7 @@ start_again() {
 trap start_again EXIT
 
 # The gateway's password was read above, while it was still running.
-for service in ai-worker gateway; do
+for service in go-api ai-worker gateway; do
   if [[ -n "$(docker compose ps --status running --quiet "$service")" ]]; then
     echo "==> stopping $service for the tests"
     stopped+=("$service")
@@ -86,7 +93,7 @@ for service in ai-worker gateway; do
   fi
 done
 
-for schema in gateway ai; do
+for schema in app gateway ai; do
   echo "==> $schema migrations: down -all"
   migrate_schema "$schema" down -all
   echo "==> $schema migrations: up"
@@ -100,6 +107,14 @@ echo "==> go test services/gateway (with PostgreSQL)"
     PGPASSWORD="$gateway_password" \
     GATEWAY_TEST_MIGRATOR_DATABASE_URL="postgres://migrator@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
     GATEWAY_TEST_MIGRATOR_PASSWORD="$migrator_password" \
+    go test -race -count=1 ./...
+)
+
+echo "==> go test services/go-api (with PostgreSQL)"
+(
+  cd services/go-api
+  GO_API_TEST_DATABASE_URL="postgres://app_service@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
+    PGPASSWORD="$app_service_password" \
     go test -race -count=1 ./...
 )
 

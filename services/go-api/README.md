@@ -15,8 +15,6 @@ The HTTP API follows [`public.yaml`](../../api/openapi/public.yaml).
 `internal/aiclient` is the ai-service client, generated from
 [`internal-ai.yaml`](../../api/openapi/internal-ai.yaml) by oapi-codegen (`make generate`);
 do not edit `aiclient.gen.go` by hand.
-`GET /health/live` is the liveness probe (spec §7.1): `200 {"status":"ok"}` while the
-process serves HTTP. `/health/ready` comes with the first dependency (the database pool).
 
 Every response carries `X-Request-ID`, a new UUIDv7. The Go API is the entry point, so it
 always creates the ID and ignores any client value (spec §4.2, ADR-001). The ID is stored
@@ -31,12 +29,99 @@ in-flight requests get `GO_API_SHUTDOWN_TIMEOUT` to finish. After that the remai
 connections are closed and the process exits with code 1. A second signal kills the
 process at once.
 
+## Endpoints
+
+| Endpoint | What |
+|----------|------|
+| `GET /health/live` | Liveness (spec §7.1): `200` while the process serves HTTP |
+| `GET /health/ready` | Readiness: `200` when PostgreSQL answers, else `503`. Redis is optional: when it is down, `degraded` is `true`. Both checks take at most 2 s |
+| `POST /api/v1/sites/{site_key}/sessions` | Creates a guest session and returns its token, once |
+| `POST /api/v1/sessions/{session_id}/messages` | Asks a question and waits for the answer. Needs `Idempotency-Key` |
+| `GET /api/v1/sessions/{session_id}/messages` | The history of the session, oldest first |
+| `GET /api/v1/sessions/{session_id}/messages/{message_id}` | The state of one question, for the recovery after a timeout |
+
+The session routes need `Authorization: Bearer <session token>`. The database keeps only the
+SHA-256 of the token.
+
+The site has to exist: `make seed` creates the demo workspace and the site `demo` and prints
+their IDs. A second run creates nothing.
+
+### Questions
+
+- `ai-service` gets the workspace and the site of the session, never values of the client, with
+  the last completed messages of the session as the history.
+- **Idempotency** (ADR-009). The same key and body get the stored answer, without a call of
+  `ai-service`; the same key with another body is `422 idempotency_key_reuse`. A question that
+  failed with `retryable: false` gives the same error again. One that failed with
+  `retryable: true` runs again and does not count again. While it runs, the same key is
+  `409 request_in_progress`.
+- A run holds its question for `GO_API_MESSAGE_DEADLINE` + 30 s. If go-api dies during a run, a
+  retry takes the question over after that, and the gateway returns its stored answer.
+- go-api never repeats a call of `ai-service`: only the gateway retries paid calls (spec §4.2).
+  No database connection is held during the call.
+- Each question writes one log line (`question`) with its IDs, outcome and latency, never the
+  text, a document title, the token or the key.
+
+Errors of `ai-service` become these answers. `retryable` means that a retry with the same key can
+succeed; the messages of `ai-service` are never passed on.
+
+| ai-service | Answer | Stored question |
+|------------|--------|-----------------|
+| `409 request_in_progress` | `409`, `Retry-After` of ai-service or 5 | unchanged |
+| `422 idempotency_key_reuse` | `422`, not retryable | failed, final |
+| `429 budget_exceeded`, `rate_limited` | `429`, same code, its `retryable` and `Retry-After` (always sent with `rate_limited`) | failed, its `retryable` |
+| `502 provider_error` | `502`, its `retryable` | failed, its `retryable` |
+| `503 provider_unavailable` | `503`, its `retryable` and `Retry-After` | failed, its `retryable` |
+| `503 dependency_unavailable` | `503`, its `retryable` and `Retry-After`, `details.dependency: ai-service` | failed, its `retryable` |
+| `504 timeout`, or our own deadline | `504` with `details.message_id` | failed, `timeout`, retryable |
+| No connection, or an unreadable answer | `503 dependency_unavailable`, `details.dependency: ai-service`, retryable | failed, retryable |
+| Anything else (`400`, `401`, `413`, `422 validation_failed`, `500`) | `500 internal_error`, not retryable, logged as an error | failed, final |
+
+### Limits of this version
+
+- No rate limits by IP and no human check yet: only the session lifetime and the questions per
+  session (`max_messages` in `app.sites.session_limits`, default 50; then
+  `429 budget_exceeded`).
+- A source always has `available: true` and no `url`: go-api cannot check the documents yet.
+- A question can be retried by its key only while its session lives (24 h by default).
+- A `409` of ai-service leaves the lock of the retry in place. So after a `504`, a retry that
+  meets the first run in the gateway makes further retries wait until the lock ends
+  (`GO_API_MESSAGE_DEADLINE` + 30 s).
+- On shutdown, a question that runs longer than `GO_API_SHUTDOWN_TIMEOUT` is cut. Its retry after
+  the lock gets the answer from the gateway.
+- In k3s the widget routes answer `503` until the Helm chart sets the database URL and the
+  token.
+
+## Settings
+
 Settings come from environment variables only:
 
-| Variable                  | Default | Meaning                                               |
-|---------------------------|---------|-------------------------------------------------------|
-| `GO_API_HTTP_ADDR`        | `:8090` | Listen address                                        |
-| `GO_API_SHUTDOWN_TIMEOUT` | `15s`   | Wait for in-flight requests on shutdown (Go duration) |
-| `GO_API_LOG_LEVEL`        | `info`  | `debug`, `info`, `warn` or `error`                    |
+| Variable                      | Default                  | Meaning                                               |
+|-------------------------------|--------------------------|-------------------------------------------------------|
+| `GO_API_HTTP_ADDR`            | `:8090`                  | Listen address                                        |
+| `GO_API_SHUTDOWN_TIMEOUT`     | `15s`                    | Wait for in-flight requests on shutdown (Go duration) |
+| `GO_API_LOG_LEVEL`            | `info`                   | `debug`, `info`, `warn` or `error`                    |
+| `GO_API_DATABASE_URL`         | unset                    | PostgreSQL connection string. Leave the password out: it comes from `PGPASSWORD` |
+| `GO_API_DB_MAX_CONNS`         | `20`                     | Connection pool size, 1 to 100                        |
+| `GO_API_REDIS_ADDR`           | `redis:6379`             | Only for the readiness check                          |
+| `GO_API_AI_SERVICE_URL`       | `http://ai-service:8000` | Base URL of ai-service                                |
+| `GO_API_AI_SERVICE_TOKEN`     | unset                    | The `AI_SERVICE_INTERNAL_API_TOKEN` of ai-service. Printable ASCII without spaces |
+| `GO_API_MESSAGE_DEADLINE`     | `60s`                    | Handler deadline of a question, 5s to 5m              |
+| `GO_API_DEADLINE_MARGIN`      | `2s`                     | Subtracted from the time left for ai-service; below the deadline |
+| `GO_API_SESSION_TTL`          | `24h`                    | Lifetime of a guest session, 1m to 720h               |
+| `GO_API_HISTORY_MAX_MESSAGES` | `6`                      | Previous messages sent to ai-service, 0 to 20         |
 
-An invalid value stops the service at startup with an error that names the variable.
+- An invalid value stops the service at startup with an error that names the variable. The
+  errors never quote the database URL, the URL of ai-service or the token.
+- Without `GO_API_DATABASE_URL` or `GO_API_AI_SERVICE_TOKEN` go-api starts, and the widget routes
+  answer `503 dependency_unavailable`. Without the database URL, `/health/ready` is `503` too.
+- `GO_API_HISTORY_MAX_MESSAGES` must not exceed `AI_SERVICE_HISTORY_MAX_MESSAGES` of ai-service
+  (default 6). ai-service refuses a longer history, so every follow-up question would fail.
+- In the same way, `GO_API_MESSAGE_DEADLINE` minus the margin must not exceed
+  `AI_SERVICE_MAX_DEADLINE_MS` (default 60 s), or ai-service refuses every question.
+
+## Database
+
+The migrations of the `app` schema are in `migrations` (see the root README). go-api connects as
+`app_service`. The DB tests need `GO_API_TEST_DATABASE_URL` and skip without it; `make test-db`
+sets it.

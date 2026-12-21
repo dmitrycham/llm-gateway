@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -19,9 +20,16 @@ func TestLoadDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := config.Config{
-		HTTPAddr:        config.DefaultHTTPAddr,
-		ShutdownTimeout: config.DefaultShutdownTimeout,
-		LogLevel:        slog.LevelInfo,
+		HTTPAddr:           ":8090",
+		ShutdownTimeout:    15 * time.Second,
+		LogLevel:           slog.LevelInfo,
+		DBMaxConns:         20,
+		RedisAddr:          "redis:6379",
+		AIServiceURL:       "http://ai-service:8000",
+		MessageDeadline:    60 * time.Second,
+		DeadlineMargin:     2 * time.Second,
+		SessionTTL:         24 * time.Hour,
+		HistoryMaxMessages: 6,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -33,6 +41,16 @@ func TestLoadOverrides(t *testing.T) {
 		"GO_API_HTTP_ADDR":        "127.0.0.1:9000",
 		"GO_API_SHUTDOWN_TIMEOUT": "2500ms",
 		"GO_API_LOG_LEVEL":        "DEBUG",
+
+		"GO_API_DATABASE_URL":         "postgres://app_service@db:5432/x?sslmode=disable",
+		"GO_API_DB_MAX_CONNS":         "7",
+		"GO_API_REDIS_ADDR":           "cache:1234",
+		"GO_API_AI_SERVICE_URL":       "https://ai.example:9999",
+		"GO_API_AI_SERVICE_TOKEN":     "tok-123~!",
+		"GO_API_MESSAGE_DEADLINE":     "30s",
+		"GO_API_DEADLINE_MARGIN":      "500ms",
+		"GO_API_SESSION_TTL":          "2h",
+		"GO_API_HISTORY_MAX_MESSAGES": "0",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +59,16 @@ func TestLoadOverrides(t *testing.T) {
 		HTTPAddr:        "127.0.0.1:9000",
 		ShutdownTimeout: 2500 * time.Millisecond,
 		LogLevel:        slog.LevelDebug,
+
+		DatabaseURL:        "postgres://app_service@db:5432/x?sslmode=disable",
+		DBMaxConns:         7,
+		RedisAddr:          "cache:1234",
+		AIServiceURL:       "https://ai.example:9999",
+		AIServiceToken:     "tok-123~!",
+		MessageDeadline:    30 * time.Second,
+		DeadlineMargin:     500 * time.Millisecond,
+		SessionTTL:         2 * time.Hour,
+		HistoryMaxMessages: 0,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -56,6 +84,30 @@ func TestLoadInvalid(t *testing.T) {
 		"level offset up":   {"GO_API_LOG_LEVEL": "ERROR+1"},
 		"level offset down": {"GO_API_LOG_LEVEL": "info-4"},
 		"numeric level":     {"GO_API_LOG_LEVEL": "8"},
+
+		"database url":            {"GO_API_DATABASE_URL": "postgres://u@h:bad-port/db"},
+		"pool zero":               {"GO_API_DB_MAX_CONNS": "0"},
+		"pool too big":            {"GO_API_DB_MAX_CONNS": "101"},
+		"pool not a number":       {"GO_API_DB_MAX_CONNS": "many"},
+		"ai url without scheme":   {"GO_API_AI_SERVICE_URL": "ai-service:8000"},
+		"ai url other scheme":     {"GO_API_AI_SERVICE_URL": "ftp://ai-service"},
+		"ai url without host":     {"GO_API_AI_SERVICE_URL": "http://"},
+		"token with space":        {"GO_API_AI_SERVICE_TOKEN": "a b"},
+		"token with newline":      {"GO_API_AI_SERVICE_TOKEN": "abc\n"},
+		"token not ascii":         {"GO_API_AI_SERVICE_TOKEN": "tokén"},
+		"deadline too short":      {"GO_API_MESSAGE_DEADLINE": "4999ms"},
+		"deadline too long":       {"GO_API_MESSAGE_DEADLINE": "5m1s"},
+		"deadline not a duration": {"GO_API_MESSAGE_DEADLINE": "60"},
+		"negative margin":         {"GO_API_DEADLINE_MARGIN": "-1s"},
+		"margin not a duration":   {"GO_API_DEADLINE_MARGIN": "x"},
+		"margin equal to deadline": {
+			"GO_API_DEADLINE_MARGIN": "10s", "GO_API_MESSAGE_DEADLINE": "10s",
+		},
+		"margin above the default deadline": {"GO_API_DEADLINE_MARGIN": "61s"},
+		"ttl too short":                     {"GO_API_SESSION_TTL": "59s"},
+		"ttl too long":                      {"GO_API_SESSION_TTL": "721h"},
+		"history negative":                  {"GO_API_HISTORY_MAX_MESSAGES": "-1"},
+		"history too big":                   {"GO_API_HISTORY_MAX_MESSAGES": "21"},
 	}
 	for name, vars := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -70,6 +122,65 @@ func TestLoadInvalid(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadBoundsAreValid(t *testing.T) {
+	cases := map[string]map[string]string{
+		"lowest": {
+			"GO_API_DB_MAX_CONNS": "1", "GO_API_MESSAGE_DEADLINE": "5s", "GO_API_DEADLINE_MARGIN": "0s",
+			"GO_API_SESSION_TTL": "1m", "GO_API_HISTORY_MAX_MESSAGES": "0",
+		},
+		"highest": {
+			"GO_API_DB_MAX_CONNS": "100", "GO_API_MESSAGE_DEADLINE": "5m", "GO_API_DEADLINE_MARGIN": "4m59s",
+			"GO_API_SESSION_TTL": "720h", "GO_API_HISTORY_MAX_MESSAGES": "20",
+		},
+	}
+	for name, vars := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := config.Load(env(vars)); err != nil {
+				t.Errorf("Load() error = %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadErrorsAndStringHideSecrets(t *testing.T) {
+	const secret = "s3cretmarker"
+	t.Run("errors", func(t *testing.T) {
+		for name, vars := range map[string]map[string]string{
+			"database url": {"GO_API_DATABASE_URL": "postgres://u:" + secret + "@h:bad-port/db"},
+			"ai url":       {"GO_API_AI_SERVICE_URL": "ftp://u:" + secret + "@h"},
+			"token":        {"GO_API_AI_SERVICE_TOKEN": secret + " x"},
+		} {
+			_, err := config.Load(env(vars))
+			if err == nil {
+				t.Fatalf("%s: Load() error = nil", name)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s: the error quotes the secret: %v", name, err)
+			}
+		}
+	})
+	t.Run("printing", func(t *testing.T) {
+		cfg, err := config.Load(env(map[string]string{
+			"GO_API_DATABASE_URL":     "postgres://u:" + secret + "@h:5432/db",
+			"GO_API_AI_SERVICE_URL":   "http://u:" + secret + "@h",
+			"GO_API_AI_SERVICE_TOKEN": secret,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf strings.Builder
+		slog.New(slog.NewJSONHandler(&buf, nil)).Info("config", "config", cfg, "pointer", &cfg)
+		for _, out := range []string{
+			cfg.String(), fmt.Sprintf("%v", cfg), fmt.Sprintf("%+v", cfg), fmt.Sprintf("%#v", cfg),
+			fmt.Sprintf("%v", &cfg), buf.String(),
+		} {
+			if strings.Contains(out, secret) {
+				t.Errorf("output holds the secret: %s", out)
+			}
+		}
+	})
 }
 
 func TestLoadReportsAllErrors(t *testing.T) {
