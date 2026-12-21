@@ -21,6 +21,7 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	want := config.Config{
 		HTTPAddr:           ":8090",
+		InternalAddr:       ":8092",
 		ShutdownTimeout:    15 * time.Second,
 		LogLevel:           slog.LevelInfo,
 		DBMaxConns:         20,
@@ -39,6 +40,7 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadOverrides(t *testing.T) {
 	cfg, err := config.Load(env(map[string]string{
 		"GO_API_HTTP_ADDR":        "127.0.0.1:9000",
+		"GO_API_INTERNAL_ADDR":    "127.0.0.1:9001",
 		"GO_API_SHUTDOWN_TIMEOUT": "2500ms",
 		"GO_API_LOG_LEVEL":        "DEBUG",
 
@@ -57,6 +59,7 @@ func TestLoadOverrides(t *testing.T) {
 	}
 	want := config.Config{
 		HTTPAddr:        "127.0.0.1:9000",
+		InternalAddr:    "127.0.0.1:9001",
 		ShutdownTimeout: 2500 * time.Millisecond,
 		LogLevel:        slog.LevelDebug,
 
@@ -72,6 +75,32 @@ func TestLoadOverrides(t *testing.T) {
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
+	}
+}
+
+func TestInternalAddr(t *testing.T) {
+	cases := []struct {
+		name string
+		vars map[string]string
+		want string
+	}{
+		{"unset", nil, ":8092"},
+		{"empty", map[string]string{"GO_API_INTERNAL_ADDR": ""}, ":8092"},
+		{"override", map[string]string{"GO_API_INTERNAL_ADDR": "127.0.0.1:1"}, "127.0.0.1:1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.Load(env(tc.vars))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.InternalAddr != tc.want || cfg.HTTPAddr != ":8090" {
+				t.Errorf("addresses = %q, %q; want %q, :8090", cfg.InternalAddr, cfg.HTTPAddr, tc.want)
+			}
+			if want := "internal_addr=" + tc.want; !strings.Contains(cfg.String(), want) {
+				t.Errorf("String() = %s, want %s", cfg.String(), want)
+			}
+		})
 	}
 }
 

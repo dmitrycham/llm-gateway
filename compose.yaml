@@ -4,7 +4,8 @@
 #   observability: otel-collector, tempo, prometheus, grafana (ADR-011). Start it with
 #                  `make up-obs`: the apps export traces only when OTEL_EXPORTER_OTLP_ENDPOINT
 #                  is set, and a profile cannot set another service's environment.
-#                  Prometheus scrapes the gateway's /metrics on :8081 either way.
+#                  Prometheus scrapes /metrics of the gateway (:8081), go-api (:8092) and
+#                  ai-service (:8000) either way.
 #   events:        kafka, webhook-dispatcher, usage-consumer (ADR-010), not defined yet.
 #   docs:          api-docs, a dev-only Swagger UI for api/openapi/public.yaml.
 #
@@ -238,6 +239,9 @@ services:
       <<: *otel-env
       OTEL_SERVICE_NAME: go-api
       GO_API_HTTP_ADDR: :8090
+      # /metrics (ADR-011), for Prometheus on the Compose network. Not published: do not add
+      # it to `ports`.
+      GO_API_INTERNAL_ADDR: :8092
       GO_API_LOG_LEVEL: ${GO_API_LOG_LEVEL:-info}
       GO_API_SHUTDOWN_TIMEOUT: ${GO_API_SHUTDOWN_TIMEOUT:-15s}
       # No password in the URL: pgx reads PGPASSWORD (as lib/pq does in migrate).
@@ -298,7 +302,8 @@ services:
     tmpfs:
       - /var/tempo:uid=10001,gid=10001
 
-  # Scrapes the gateway's internal /metrics (infra/observability/prometheus.yaml).
+  # Scrapes the internal /metrics of the gateway, go-api and ai-service
+  # (infra/observability/prometheus.yaml).
   prometheus:
     image: prom/prometheus:v3.16.0
     profiles: [observability]
@@ -313,6 +318,8 @@ services:
       - /prometheus:uid=65534,gid=65534
     depends_on:
       - gateway
+      - go-api
+      - ai-service
 
   grafana:
     image: grafana/grafana:13.3.2

@@ -16,5 +16,5 @@ FROM alpine:3.24.4 AS runtime
 RUN apk upgrade --no-cache && adduser -D -H -u 10001 app
 COPY --from=build /out/go-api /usr/local/bin/go-api
 USER 10001
-EXPOSE 8090
+EXPOSE 8090 8092
 ENTRYPOINT ["/usr/local/bin/go-api"]

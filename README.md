@@ -655,15 +655,30 @@ Grafana: `http://127.0.0.1:3000` (`GRAFANA_HOST_PORT`), anonymous read-only; ope
 Explore → Tempo and search a trace ID. Tempo, Prometheus and the Collector have no host
 ports, and traces and metrics are lost when their container stops.
 
-Metrics: the gateway serves Prometheus `/metrics` on its internal listener `:8081` only,
-never on the public `:8080`. Prometheus scrapes it every 15s. In Grafana, open
-Dashboards → **Gateway** (requests, latency, provider attempts, time to first chunk), or
-Explore → Prometheus and query a metric such as `gateway_upstream_attempts_total`. The raw
-output, also without the profile:
+Metrics: each HTTP service has a Prometheus `/metrics` endpoint, without a token, on a port that
+is not published. Prometheus scrapes all three every 15s.
+
+| Service      | Listener                                    | Metrics                                    |
+|--------------|---------------------------------------------|--------------------------------------------|
+| `gateway`    | internal `:8081`, never the public `:8080`  | `gateway_*`: requests, provider attempts, time to first chunk, circuit breakers |
+| `go-api`     | internal `:8092`, never the public `:8090`  | `go_api_http_*`: requests by route and status, duration, in flight |
+| `ai-service` | `:8000`, which is internal as a whole       | `ai_service_http_*`: the same              |
+
+In Grafana, open Dashboards → **Gateway**, or Explore → Prometheus and query a metric such as
+`gateway_upstream_attempts_total` or `go_api_http_requests_total`. go-api and ai-service have no
+dashboard yet. The raw output, also without the profile:
 
 ```sh
 docker compose exec gateway wget -q -O - http://127.0.0.1:8081/metrics
+docker compose exec go-api wget -q -O - http://127.0.0.1:8092/metrics
+docker compose exec ai-service python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode())"
 ```
+
+In go-api and ai-service, `route` is the method and the pattern of a registered route, or
+`unmatched` for a `404` or `405` of the router. The status `499` means that the client left, or the
+request was cancelled, before a response started. Health probes and `/metrics` itself are not
+counted.
 
 `make up-obs` runs
 `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile observability up --build -d`.

@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/health"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 )
@@ -40,7 +41,7 @@ func TestHandlerLinksClientTraceInsteadOfJoining(t *testing.T) {
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/nope", http.NoBody)
 	req.Header.Set("traceparent", clientTraceparen)
 	rec := httptest.NewRecorder()
-	server.NewHandler(discard).ServeHTTP(rec, req)
+	server.NewHandler(discard, metrics.New()).ServeHTTP(rec, req)
 
 	ended := spans.Ended()
 	if len(ended) != 1 {
@@ -83,7 +84,7 @@ func TestHandlerDoesNotTraceHealth(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, http.NoBody)
 			req.Header.Set("traceparent", clientTraceparen)
 			rec := httptest.NewRecorder()
-			server.NewHandler(discard, health.Routes(nil, nil)).ServeHTTP(rec, req)
+			server.NewHandler(discard, metrics.New(), health.Routes(nil, nil)).ServeHTTP(rec, req)
 
 			if rec.Code != tc.code {
 				t.Errorf("status = %d, want %d", rec.Code, tc.code)

@@ -60,6 +60,27 @@ Every `/internal/v1/*` call needs `Authorization: Bearer <AI_SERVICE_INTERNAL_AP
 before any byte of the body is read. The deadline covers the whole request, the reading of the
 body included; when it ends, the answer is `504 timeout`.
 
+## Metrics
+
+`GET /metrics` (Prometheus, ADR-011) is on the same port and needs no token, like the health
+probes: the whole listener is internal. It is not in `internal-ai.yaml`. ai-worker has no metrics
+yet.
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `ai_service_http_requests_total` | counter | `route`, `status` |
+| `ai_service_http_request_duration_seconds` | histogram | `route` |
+| `ai_service_http_requests_in_flight` | gauge | none |
+
+- The Python and process metrics of the library (`python_*`, `process_*`) are there too. The
+  process ones exist only on Linux.
+- `route` is the method and the full path template, for example
+  `POST /internal/v1/workspaces/{workspace_id}/documents`, or `unmatched` when the router answers
+  `404` or `405`. IDs and unknown methods never become a label.
+- `status` is the HTTP status. `499` means that the client left, or the request was cancelled,
+  before a response started.
+- Health probes and `/metrics` itself are not counted, and `/metrics` is never traced.
+
 ## Uploading documents
 
 `POST /internal/v1/workspaces/{workspace_id}/documents` takes `multipart/form-data` with `file`,

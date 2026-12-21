@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 )
 
@@ -29,6 +30,10 @@ const (
 	// extend their own deadline with http.ResponseController.SetReadDeadline.
 	readTimeout = 15 * time.Second
 	idleTimeout = 120 * time.Second
+	// internalShutdownTimeout bounds the end of a running scrape, after the public listener has
+	// drained. It is part of the 5 s that the chart's grace period (goApiGracePeriodSeconds)
+	// adds to GO_API_SHUTDOWN_TIMEOUT.
+	internalShutdownTimeout = 2 * time.Second
 )
 
 // NewRouter returns the router with the common middleware, the liveness probe and the given
@@ -45,19 +50,29 @@ func NewRouter(logger *slog.Logger, routes ...func(chi.Router)) *chi.Mux {
 	return r
 }
 
-// NewHandler returns the router wrapped in OpenTelemetry server spans.
+// NewHandler returns the public handler: the router, counted by m and wrapped in OpenTelemetry
+// server spans. It does not serve /metrics (NewInternalHandler does).
 //
 // go-api is the public entry point, so an incoming traceparent is linked, not joined: a
 // client must not pick the trace ID or the sampling decision of our traces (the same
 // reason as for X-Request-ID, ADR-001). Health probes are not traced: Compose polls them
 // every few seconds, and those traces would bury the real ones.
-func NewHandler(logger *slog.Logger, routes ...func(chi.Router)) http.Handler {
-	return otelhttp.NewHandler(NewRouter(logger, routes...), "go-api",
+func NewHandler(logger *slog.Logger, m *metrics.Metrics, routes ...func(chi.Router)) http.Handler {
+	router := NewRouter(logger, routes...)
+	return otelhttp.NewHandler(m.Middleware(metrics.Routes(router), router), "go-api",
 		otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }),
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			return !strings.HasPrefix(r.URL.Path, "/health/")
 		}),
 	)
+}
+
+// NewInternalHandler returns the handler of the internal listener: GET /metrics and nothing
+// else (ADR-011). Scrapes are neither traced nor logged: they come every few seconds.
+func NewInternalHandler(m *metrics.Metrics) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m.Handler())
+	return mux
 }
 
 // live is the liveness probe (spec §7.1): it answers while the process can serve HTTP. The
@@ -107,4 +122,35 @@ func Run(ctx context.Context, srv *http.Server, ln net.Listener, timeout time.Du
 		return fmt.Errorf("serve: %w", err)
 	}
 	return nil
+}
+
+// RunWithInternal serves the public and the internal server until ctx is done, or until one of
+// them fails, which stops the other one too. The public listener drains first, for up to
+// timeout, and the internal one stops after it, so /metrics answers during the drain. An error
+// names its listener.
+func RunWithInternal(ctx context.Context, public *http.Server, publicLn net.Listener,
+	internal *http.Server, internalLn net.Listener, timeout time.Duration,
+) error {
+	publicCtx, stopPublic := context.WithCancel(ctx)
+	defer stopPublic()
+	// Not cancelled by ctx: only the end of the public server stops the internal one.
+	internalCtx, stopInternal := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopInternal()
+
+	internalErr := make(chan error, 1)
+	go func() {
+		err := Run(internalCtx, internal, internalLn, internalShutdownTimeout)
+		stopPublic() // a failed internal listener stops the service; otherwise a no-op
+		if err != nil {
+			err = fmt.Errorf("internal listener: %w", err)
+		}
+		internalErr <- err
+	}()
+
+	err := Run(publicCtx, public, publicLn, timeout)
+	stopInternal()
+	if err != nil {
+		err = fmt.Errorf("public listener: %w", err)
+	}
+	return errors.Join(err, <-internalErr)
 }

@@ -24,10 +24,12 @@ response was cut off).
 
 The whole request, body included, must arrive within 15 seconds (`ReadTimeout`).
 
-On SIGTERM or Ctrl-C the listener closes at once, so new connections are refused, and
+On SIGTERM or Ctrl-C the public listener closes at once, so new connections are refused, and
 in-flight requests get `GO_API_SHUTDOWN_TIMEOUT` to finish. After that the remaining
-connections are closed and the process exits with code 1. A second signal kills the
-process at once.
+connections are closed and the process exits with code 1. The internal listener stops after
+the public one, within 2 seconds, so `/metrics` answers during the drain. A second signal
+kills the process at once. If one of the two listeners fails, the other one stops too, and
+the process exits with code 1.
 
 ## Endpoints
 
@@ -46,6 +48,24 @@ SHA-256 of the token.
 
 The site has to exist: `make seed` creates the demo workspace and the site `demo` and prints
 their IDs. A second run creates nothing.
+
+### Metrics
+
+`GET /metrics` (Prometheus, ADR-011) is on a listener of its own, `GO_API_INTERNAL_ADDR`, which
+must never be published. On the public listener it is `404`.
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `go_api_http_requests_total` | counter | `route`, `status` |
+| `go_api_http_request_duration_seconds` | histogram | `route` |
+| `go_api_http_requests_in_flight` | gauge | none |
+
+- The Go runtime and process metrics of the library (`go_*`, `process_*`) are there too.
+- `route` is the method and the pattern, for example `GET /embed/{site_key}`, or `unmatched` when
+  the router answers `404` or `405`. Site keys, IDs and unknown methods never become a label.
+- `status` is the HTTP status. `499` means that the client left, or the handler aborted, before a
+  response started.
+- Health probes are not counted.
 
 ### Widget
 
@@ -130,7 +150,8 @@ Settings come from environment variables only:
 
 | Variable                      | Default                  | Meaning                                               |
 |-------------------------------|--------------------------|-------------------------------------------------------|
-| `GO_API_HTTP_ADDR`            | `:8090`                  | Listen address                                        |
+| `GO_API_HTTP_ADDR`            | `:8090`                  | Public listen address                                 |
+| `GO_API_INTERNAL_ADDR`        | `:8092`                  | Listen address of `/metrics`. Never publish it        |
 | `GO_API_SHUTDOWN_TIMEOUT`     | `15s`                    | Wait for in-flight requests on shutdown (Go duration) |
 | `GO_API_LOG_LEVEL`            | `info`                   | `debug`, `info`, `warn` or `error`                    |
 | `GO_API_DATABASE_URL`         | unset                    | PostgreSQL connection string. Leave the password out: it comes from `PGPASSWORD` |
