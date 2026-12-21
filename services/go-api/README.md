@@ -35,6 +35,7 @@ process at once.
 |----------|------|
 | `GET /health/live` | Liveness (spec §7.1): `200` while the process serves HTTP |
 | `GET /health/ready` | Readiness: `200` when PostgreSQL answers, else `503`. Redis is optional: when it is down, `degraded` is `true`. Both checks take at most 2 s |
+| `GET /embed/{site_key}` | The page of the widget, for an iframe (ADR-006) |
 | `POST /api/v1/sites/{site_key}/sessions` | Creates a guest session and returns its token, once |
 | `POST /api/v1/sessions/{session_id}/messages` | Asks a question and waits for the answer. Needs `Idempotency-Key` |
 | `GET /api/v1/sessions/{session_id}/messages` | The history of the session, oldest first |
@@ -45,6 +46,36 @@ SHA-256 of the token.
 
 The site has to exist: `make seed` creates the demo workspace and the site `demo` and prints
 their IDs. A second run creates nothing.
+
+### Widget
+
+A site shows the chat in a frame:
+
+```html
+<iframe src="https://<go-api host>/embed/{site_key}" title="Chat"></iframe>
+```
+
+The browser shows the frame only on the origins in `app.sites.allowed_origins`, which go-api
+sends as `frame-ancestors`:
+
+- An entry is an exact origin: `http` or `https`, a lowercase host name or IPv4 address, and an
+  optional port, for example `https://shop.example.org`. No path, no `/` at the end, no wildcard.
+  An invalid entry is ignored, with a warning in the log.
+- An empty list, the default, means no site. Opening the address of the page directly always
+  works.
+- A change applies to the next load of the page.
+
+There is no admin API yet. To allow an origin for the demo site:
+
+```sh
+docker compose exec -T postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+UPDATE app.sites SET allowed_origins = '{http://localhost:3000}' WHERE site_key = 'demo';
+SQL
+```
+
+The page is in `internal/widget/page`: plain HTML, CSS and JavaScript, embedded in the binary and
+sent as one document. Its limits: a reload loses the conversation, there is no loader script yet
+(Stage 9), and sources are shown without links.
 
 ### Questions
 

@@ -141,7 +141,8 @@ paths:
       description: |
         Small HTML document loaded by the site's loader script in an iframe (ADR-006). The
         `Content-Security-Policy: frame-ancestors` header lists the site's `allowed_origins`,
-        so browsers refuse to show the widget on other sites. Static assets come from `web`.
+        so browsers refuse to show the widget on other sites. The script and the styles are
+        inline; they can move to `web` later (Stage 9).
       security: []
       responses:
         '200':

@@ -1,0 +1,147 @@
+:root {
+  color-scheme: light dark;
+  --background: #fff;
+  --text: #1c1e21;
+  --muted: #5c6370;
+  --bubble: #eef1f5;
+  --border: #868e99;
+  --accent: #1a5fb4;
+  --on-accent: #fff;
+  --error: #b3261e;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #1b1d21;
+    --text: #e8eaed;
+    --muted: #a8afba;
+    --bubble: #2b2f36;
+    --border: #7a828e;
+    --accent: #8ab8f5;
+    --on-accent: #10151c;
+    --error: #ffb4ab;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  background: var(--background);
+  color: var(--text);
+  font: 16px/1.5 system-ui, sans-serif;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+button:focus-visible {
+  outline-offset: 2px;
+}
+
+#log {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+#log p,
+#log ul {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+
+.question,
+.answer {
+  white-space: pre-wrap;
+}
+
+#log .question {
+  width: fit-content;
+  max-width: 85%;
+  margin-left: auto;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--bubble);
+}
+
+.reply {
+  margin-bottom: 20px;
+}
+
+.waiting,
+.mark,
+.sources {
+  color: var(--muted);
+}
+
+.mark,
+.sources {
+  font-size: 14px;
+}
+
+#log .sources-title {
+  margin: 0;
+}
+
+#log .sources ul {
+  padding-left: 20px;
+}
+
+.error,
+#notice {
+  color: var(--error);
+}
+
+form {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 8px;
+  padding: 12px;
+  border-top: 1px solid var(--border);
+}
+
+label,
+#notice {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 14px;
+}
+
+textarea {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--background);
+  color: inherit;
+  font: inherit;
+  resize: none;
+}
+
+button {
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

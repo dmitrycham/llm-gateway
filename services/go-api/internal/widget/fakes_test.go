@@ -58,12 +58,14 @@ type fakeStore struct {
 	// startState, when set, is what StartQuestion decides without looking at the questions.
 	startState store.StartState
 	created    []createdSession
+	// origins is app.sites.allowed_origins by site key: a key without an entry is no site.
+	origins map[string][]string
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
 		sessions: map[string]store.Session{}, counts: map[uuid.UUID]int64{}, max: 50,
-		fail: map[string]error{},
+		fail: map[string]error{}, origins: map[string][]string{"demo": {}},
 	}
 }
 
@@ -83,6 +85,25 @@ func (s *fakeStore) addSession(token string, expired bool) store.Session {
 	hash := sha256.Sum256([]byte(token))
 	s.sessions[string(hash[:])] = session
 	return session
+}
+
+func (s *fakeStore) setOrigins(siteKey string, origins ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.origins[siteKey] = origins
+}
+
+func (s *fakeStore) AllowedOrigins(_ context.Context, siteKey string) ([]string, error) {
+	done, err := s.enter("AllowedOrigins")
+	defer done()
+	if err != nil {
+		return nil, err
+	}
+	origins, ok := s.origins[siteKey]
+	if !ok {
+		return nil, store.ErrSiteNotFound
+	}
+	return slices.Clone(origins), nil
 }
 
 // add stores a question as if an earlier request had left it.
