@@ -234,6 +234,22 @@ type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+// deadlineAhead has a deadline whose timer never fires: the moment in which a network operation
+// has already failed on the deadline and Err is still nil.
+type deadlineAhead struct {
+	context.Context
+	at time.Time
+}
+
+func (c deadlineAhead) Deadline() (time.Time, bool) { return c.at, true }
+
+// dialTimeout returns the error that Go's dialer gives when its own time is up. The deadline of
+// the dialer is in the past, so it fails at once and without a network.
+func dialTimeout(ctx context.Context) (net.Conn, error) {
+	expired := &net.Dialer{Deadline: time.Unix(1, 0)}
+	return expired.DialContext(ctx, "tcp", "127.0.0.1:1")
+}
+
 func TestGenerateTransportFailures(t *testing.T) {
 	t.Run("no connection hides the URL", func(t *testing.T) {
 		c, err := aiservice.New("http://user:URLSECRET@ai-service", "tok", 0, &http.Client{
@@ -268,6 +284,58 @@ func TestGenerateTransportFailures(t *testing.T) {
 		})})
 		if _, err := c.Generate(ctx, aiservice.Request{}); !errors.Is(err, aiservice.ErrCanceled) {
 			t.Errorf("error = %v, want ErrCanceled", err)
+		}
+	})
+	// The error of the dialer matches context.DeadlineExceeded whatever the context says.
+	t.Run("the dialer times out like a deadline", func(t *testing.T) {
+		if _, err := dialTimeout(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("dial error = %v, want one that matches context.DeadlineExceeded", err)
+		}
+	})
+	t.Run("dial timeout with a live context", func(t *testing.T) {
+		var dials atomic.Int32
+		c := newClient(t, 0, &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				dials.Add(1)
+				return dialTimeout(ctx)
+			},
+		}})
+		_, err := generate(t, c, aiservice.Request{})
+		if !errors.Is(err, aiservice.ErrUnavailable) || errors.Is(err, aiservice.ErrDeadline) {
+			t.Errorf("error = %v, want ErrUnavailable", err)
+		}
+		if n := dials.Load(); n != 1 {
+			t.Errorf("%d dials, want 1", n)
+		}
+	})
+	t.Run("dial timeout after the client left", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		c := newClient(t, 0, &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			cancel()
+			_, err := dialTimeout(context.WithoutCancel(r.Context()))
+			return nil, err
+		})})
+		_, err := c.Generate(ctx, aiservice.Request{})
+		if !errors.Is(err, aiservice.ErrCanceled) || errors.Is(err, aiservice.ErrDeadline) {
+			t.Errorf("error = %v, want ErrCanceled", err)
+		}
+	})
+	t.Run("deadline passed before the context says so", func(t *testing.T) {
+		ctx := deadlineAhead{Context: t.Context(), at: time.Now().Add(200 * time.Millisecond)}
+		var calls atomic.Int32
+		c := newClient(t, 0, &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			<-time.After(time.Until(ctx.at))
+			_, err := dialTimeout(r.Context())
+			return nil, err
+		})})
+		_, err := c.Generate(ctx, aiservice.Request{})
+		if !errors.Is(err, aiservice.ErrDeadline) {
+			t.Errorf("error = %v, want ErrDeadline", err)
+		}
+		if calls.Load() != 1 || ctx.Err() != nil {
+			t.Errorf("calls = %d, context error = %v: not the case under test", calls.Load(), ctx.Err())
 		}
 	})
 }
