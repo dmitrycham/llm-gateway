@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-// Placeholder until the widget exists (Stage 9): proves the E2E runner reaches go-api.
+// Proves that the E2E runner reaches go-api. The widget has its own tests in widget.spec.ts.
 test("go-api liveness answers with a request ID", async ({ request }) => {
   const response = await request.get("/health/live");
 

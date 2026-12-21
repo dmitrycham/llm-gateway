@@ -60,7 +60,8 @@ sends as `frame-ancestors`:
 
 - An entry is an exact origin: `http` or `https`, a lowercase host name or IPv4 address, and an
   optional port, for example `https://shop.example.org`. No path, no `/` at the end, no wildcard.
-  An invalid entry is ignored, with a warning in the log.
+  An invalid entry is ignored, with a warning in the log. Browsers also accept the `https`
+  version of an `http` entry on the same host (CSP scheme matching).
 - An empty list, the default, means no site. Opening the address of the page directly always
   works.
 - A change applies to the next load of the page.

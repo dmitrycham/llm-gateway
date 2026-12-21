@@ -1,7 +1,7 @@
 {
   "name": "llm-gateway-web",
   "private": true,
-  "description": "Widget, admin UI and E2E tests (spec §12). Only the Playwright scaffold so far.",
+  "description": "Widget, admin UI and E2E tests (spec §12). Only the E2E tests so far.",
   "type": "module",
   "scripts": {
     "test:e2e": "playwright test"
