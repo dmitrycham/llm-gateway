@@ -37,6 +37,26 @@ type Session struct {
 	Expired     bool
 }
 
+// AllowedOrigins returns app.sites.allowed_origins of the site as stored, not validated. A NULL
+// entry comes back as an empty string, so one broken entry does not close the site.
+func (s *Store) AllowedOrigins(ctx context.Context, siteKey string) ([]string, error) {
+	var origins []string
+	err := s.pool.QueryRow(ctx, `
+		SELECT array_replace(s.allowed_origins, NULL, '')
+		FROM app.sites s
+		JOIN app.workspaces w ON w.id = s.workspace_id
+		WHERE s.site_key = $1 AND w.deleted_at IS NULL`,
+		siteKey,
+	).Scan(&origins)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrSiteNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: allowed origins: %w", err)
+	}
+	return origins, nil
+}
+
 // CreateSession creates a session of the site for ttl. The table gets only the hash of the
 // token. ip_hash stays NULL until there are rate limits by IP.
 func (s *Store) CreateSession(ctx context.Context, siteKey string, tokenHash []byte, ttl time.Duration,

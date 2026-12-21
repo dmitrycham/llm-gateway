@@ -146,6 +146,7 @@ func TestWithoutConfiguration(t *testing.T) {
 		{http.MethodPost, messages},
 		{http.MethodGet, messages},
 		{http.MethodGet, messages + "/" + session.ID.String()},
+		{http.MethodGet, "/embed/demo"},
 	}
 	cases := []struct {
 		name       string

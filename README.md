@@ -139,7 +139,8 @@ make smoke                    # scripts/smoke-test.sh
   document. Details: [answers](services/ai-service/README.md#answering-questions).
 - Ask a question through `go-api`, as the widget does: create a guest session, ask, read the
   history. The answer comes from the documents of the site's workspace (`make seed` prints its
-  ID), so upload one there first.
+  ID), so upload one there first. To ask in a browser instead, open
+  `http://127.0.0.1:8090/embed/demo` after `make seed` and the upload.
 
   ```sh
   make seed

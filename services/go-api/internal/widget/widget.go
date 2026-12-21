@@ -1,5 +1,5 @@
-// Package widget serves the guest API of the widget (public.yaml, tag widget): sessions,
-// questions and the history (spec §4.4, FR-01, ADR-004, ADR-009).
+// Package widget serves the page of the widget and its guest API (public.yaml, tag widget):
+// sessions, questions and the history (spec §4.4, FR-01, ADR-004, ADR-006, ADR-009).
 //
 // Nothing here logs a question, an answer, a document title, a session token or an
 // idempotency key.
@@ -41,6 +41,7 @@ var (
 // Store is the database of the handlers; *store.Store in production. Every method uses a
 // connection only until it returns.
 type Store interface {
+	AllowedOrigins(ctx context.Context, siteKey string) ([]string, error)
 	CreateSession(ctx context.Context, siteKey string, tokenHash []byte, ttl time.Duration) (store.NewSession, error)
 	SessionByTokenHash(ctx context.Context, tokenHash []byte) (store.Session, error)
 	StartQuestion(ctx context.Context, q store.NewQuestion) (store.Start, error)
@@ -81,6 +82,7 @@ func New(db Store, ai Answerer, cfg Config, logger *slog.Logger) *Handler {
 
 // Routes registers the widget routes.
 func (h *Handler) Routes(r chi.Router) {
+	r.Get("/embed/{site_key}", h.embed)
 	r.Post("/api/v1/sites/{site_key}/sessions", h.createSession)
 	r.Get("/api/v1/sessions/{session_id}/messages", h.listMessages)
 	r.Post("/api/v1/sessions/{session_id}/messages", h.sendMessage)

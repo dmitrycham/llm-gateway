@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -203,6 +204,47 @@ func TestSessionLimitsAndSites(t *testing.T) {
 		execSQL(t, f.conn, `UPDATE app.workspaces SET deleted_at = now() WHERE id = $1`, f.workspace)
 		_, err = f.db.CreateSession(t.Context(), f.siteKey, random32(), time.Hour)
 		if !errors.Is(err, store.ErrSiteNotFound) {
+			t.Errorf("deleted workspace: %v", err)
+		}
+	})
+}
+
+func TestAllowedOrigins(t *testing.T) {
+	cases := []struct {
+		name string
+		// value is the SQL value of the column; empty keeps the default.
+		value string
+		want  []string
+	}{
+		{"default", "", nil},
+		{
+			"several in their order",
+			`'{https://z.example,http://a.example:8080,https://m.example}'`,
+			[]string{"https://z.example", "http://a.example:8080", "https://m.example"},
+		},
+		// Not validated here: the handler leaves invalid entries out.
+		{"as stored", `ARRAY['https://a.example; script-src *', '*']`, []string{"https://a.example; script-src *", "*"}},
+		{"NULL entry", `ARRAY[NULL, 'https://a.example']`, []string{"", "https://a.example"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, `{}`)
+			if tc.value != "" {
+				execSQL(t, f.conn, `UPDATE app.sites SET allowed_origins = `+tc.value+` WHERE id = $1`, f.site)
+			}
+			got, err := f.db.AllowedOrigins(t.Context(), f.siteKey)
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Errorf("AllowedOrigins = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+	t.Run("unknown and deleted", func(t *testing.T) {
+		f := newFixture(t, `{}`)
+		if _, err := f.db.AllowedOrigins(t.Context(), "no-such-site-key"); !errors.Is(err, store.ErrSiteNotFound) {
+			t.Errorf("unknown site: %v", err)
+		}
+		execSQL(t, f.conn, `UPDATE app.workspaces SET deleted_at = now() WHERE id = $1`, f.workspace)
+		if _, err := f.db.AllowedOrigins(t.Context(), f.siteKey); !errors.Is(err, store.ErrSiteNotFound) {
 			t.Errorf("deleted workspace: %v", err)
 		}
 	})

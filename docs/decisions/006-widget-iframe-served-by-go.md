@@ -22,6 +22,9 @@ The widget runs in an iframe whose document is served by the Go API.
 
 - The site adds a small loader script. The loader creates an iframe with
   `src = <go-api-origin>/embed/{site_key}`. Static widget assets come from `web`.
+  Until Stage 9 the document is plain HTML with an inline script and inline styles, embedded
+  in go-api and allowed by CSP hashes (LGW-73): the minimal widget does not justify a
+  frontend build and one more container.
 - `GET /embed/{site_key}` returns a small HTML document with the header
   `Content-Security-Policy: frame-ancestors <allowed_origins>`, built from
   `app.sites.allowed_origins`. The browser refuses to show the iframe on any other site.

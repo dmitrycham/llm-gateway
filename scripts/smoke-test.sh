@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Smoke test of the local Compose stack: migrations applied, every service healthy,
 # health endpoints answer, and (with LLM_PROVIDER=mock) ai-service takes an upload, the worker
-# indexes it through the gateway, ai-service answers a question about it, go-api answers one in
-# a guest session, and the internal chat route answers. With SMOKE_CLAUDE=mock, the claude alias
-# answers through the Claude adapter and the mock Claude API (compose profile mock-claude).
+# indexes it through the gateway, ai-service answers a question about it, go-api serves the
+# widget page and answers a question in a guest session, and the internal chat route answers.
+# With SMOKE_CLAUDE=mock, the claude alias answers through the Claude adapter and the mock
+# Claude API (compose profile mock-claude).
 # Run after `docker compose up --build -d`.
 #
 # Env: SMOKE_TIMEOUT_S (180); SMOKE_CLAUDE (mock, or empty to skip the claude step). The
@@ -391,22 +392,35 @@ go_api() {
   curl -sS --max-time 70 -w '\n%{http_code}' "$@"
 }
 
-# 7. The widget path: go-api creates a guest session on a site of the workspace of step 5, and
-#    answers a question in it through ai-service. The same request again gets the stored answer.
-#    Only with the mock provider, as above.
+# 7. The widget path: go-api serves the page of a site of the workspace of step 5, creates a
+#    guest session on the site, and answers a question in it through ai-service. The same request
+#    again gets the stored answer. Only with the mock provider, as above.
 widget_question() {
   local question='{"message":"What is in the smoke test document?"}'
-  local first history key messages recorded second session_id site site_key source_pattern
-  local step_deadline url
+  local first history key messages page_status recorded second session_id site site_key
+  local source_pattern step_deadline url
 
   site_key="smoke-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
   site="$(
     psql_admin -v workspace="$workspace_id" -v site_key="$site_key" <<'SQL'
 INSERT INTO app.workspaces (id, name) VALUES (:'workspace', 'Smoke test');
-INSERT INTO app.sites (id, workspace_id, site_key)
-VALUES (uuidv7(), :'workspace', :'site_key') RETURNING id;
+INSERT INTO app.sites (id, workspace_id, site_key, allowed_origins)
+VALUES (uuidv7(), :'workspace', :'site_key', '{https://smoke.example.org}') RETURNING id;
 SQL
   )" || fail "widget: could not create a site"
+
+  page_status="$(curl -sS --max-time 10 -o /dev/null -D "$headers" -w '%{http_code}' \
+    "$GO_API_URL/embed/$site_key")" ||
+    fail "widget: GET /embed/$site_key failed"
+  [[ "$page_status" == 200 ]] ||
+    fail "widget: want 200 for the page, got $page_status (docker compose logs go-api)"
+  grep -qi '^content-type: text/html' "$headers" ||
+    fail "widget: want text/html for the page, got $(<"$headers")"
+  # The origin ends the header, so no other one is allowed. [[:space:]] is the CR of the line.
+  grep -qi '^content-security-policy: .*frame-ancestors https://smoke\.example\.org[[:space:]]*$' \
+    "$headers" ||
+    fail "widget: want frame-ancestors https://smoke.example.org for the page, got $(<"$headers")"
+  ok "go-api served the widget page for the allowed origin of the site"
 
   widget_session="$(mktemp)"
   widget_auth="$(mktemp)"
