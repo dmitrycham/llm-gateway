@@ -19,6 +19,7 @@ from ai_service.api.documents import build_documents_router
 from ai_service.api.errors import install_error_handlers
 from ai_service.api.health import ReadinessChecks, build_health_router, checks_from_settings
 from ai_service.api.internal import build_internal_router
+from ai_service.api.metrics import Metrics, MetricsMiddleware, build_metrics_router
 from ai_service.api.request_id import RequestIdMiddleware
 from ai_service.api.settings import Settings
 from ai_service.documents.storage import DocumentStorage
@@ -141,8 +142,12 @@ def create_app(
         openapi_url=None,
         lifespan=lifespan,
     )
+    metrics = Metrics()
     app.add_middleware(RequestIdMiddleware)
+    # Added last, so it runs outside RequestIdMiddleware.
+    app.add_middleware(MetricsMiddleware, metrics=metrics)
     install_error_handlers(app)
+    app.include_router(build_metrics_router(metrics))
     app.include_router(
         build_health_router(
             checks or checks_from_settings(settings, http_clients[0], pool),
@@ -166,12 +171,13 @@ def create_app(
     )
     app.include_router(internal)
     # Wraps the whole middleware stack, so RequestIdMiddleware runs inside the server span.
-    # /live is never traced; untraced /ready probes are dropped by the sampler. The ASGI
-    # send/receive spans add nothing for these endpoints and would lack request_id.
+    # /live and /metrics are never traced; untraced /ready probes are dropped by the sampler.
+    # The ASGI send/receive spans add nothing for these endpoints and would lack request_id.
     FastAPIInstrumentor.instrument_app(
         app,
         tracer_provider=provider,
-        excluded_urls="/internal/health/live",
+        # A comma-separated list of regular expressions.
+        excluded_urls="/internal/health/live,/metrics$",
         exclude_spans=["receive", "send"],
     )
     return app

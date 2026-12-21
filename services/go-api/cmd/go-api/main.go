@@ -19,6 +19,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/health"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/telemetry"
@@ -91,13 +92,22 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 		}
 	}()
 
-	ln, err := listen(ctx, cfg.HTTPAddr)
+	// Both listeners open before anything is served, so a taken port stops the start.
+	publicLn, err := listen(ctx, cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	logger.Info("listening", "addr", ln.Addr().String())
+	internalLn, err := listen(ctx, cfg.InternalAddr)
+	if err != nil {
+		_ = publicLn.Close()
+		return fmt.Errorf("listen internal: %w", err)
+	}
+	logger.Info("listening", "addr", publicLn.Addr().String(), "internal_addr", internalLn.Addr().String())
 
-	if err := server.Run(ctx, server.New(server.NewHandler(logger, routes...), logger), ln, cfg.ShutdownTimeout); err != nil {
+	m := metrics.New()
+	public := server.New(server.NewHandler(logger, m, routes...), logger)
+	internal := server.New(server.NewInternalHandler(m), logger)
+	if err := server.RunWithInternal(ctx, public, publicLn, internal, internalLn, cfg.ShutdownTimeout); err != nil {
 		return fmt.Errorf("server: %w", err)
 	}
 	logger.Info("stopped")

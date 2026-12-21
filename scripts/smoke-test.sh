@@ -159,6 +159,42 @@ grep -q '^gateway_http_requests_total{.*status="401"' <<<"$body" ||
   fail "gateway: no gateway_http_requests_total sample with status=\"401\" on /metrics"
 ok "gateway /metrics: the 401 is counted"
 
+# Passes when the /metrics text has a sample with both labels, in any order.
+has_sample() { # /metrics text, metric, route, status
+  grep "^$2{" <<<"$1" | grep -F "route=\"$3\"" | grep -F "status=\"$4\"" >/dev/null
+}
+
+# go-api serves /metrics on its internal listener only, so the public one answers 404. That
+# 404 is counted.
+status_code="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$GO_API_URL/metrics")" ||
+  fail "go-api: GET $GO_API_URL/metrics failed"
+[[ "$status_code" == 404 ]] ||
+  fail "go-api: want 404 for /metrics on the public listener, got $status_code"
+body="$(docker compose exec -T go-api wget -q -O - http://127.0.0.1:8092/metrics)" ||
+  fail "go-api: GET :8092/metrics failed"
+has_sample "$body" go_api_http_requests_total unmatched 404 ||
+  fail "go-api: no go_api_http_requests_total sample with route=\"unmatched\" and status=\"404\" on /metrics"
+ok "go-api /metrics: internal only, and the 404 is counted"
+
+# ai-service: a call without a token is 401, and it is counted with the full path of its route.
+# The image has no wget.
+status_code="$(docker compose exec -T ai-service python -c '
+import urllib.error, urllib.request
+
+url = "http://127.0.0.1:8000/internal/v1/chat/generate"
+try:
+    print(urllib.request.urlopen(url, data=b"{}", timeout=5).status)
+except urllib.error.HTTPError as error:
+    print(error.code)
+')" || fail "ai-service: POST /internal/v1/chat/generate failed"
+[[ "$status_code" == 401 ]] || fail "ai-service: want 401 without a token, got $status_code"
+body="$(docker compose exec -T ai-service python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics', timeout=5).read().decode())")" ||
+  fail "ai-service: GET :8000/metrics failed"
+has_sample "$body" ai_service_http_requests_total "POST /internal/v1/chat/generate" 401 ||
+  fail "ai-service: no ai_service_http_requests_total sample for the 401 of chat/generate on /metrics"
+ok "ai-service /metrics: the 401 is counted"
+
 body="$(docker compose exec -T ai-service python -c \
   "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/internal/health/ready', timeout=2).read().decode())")" ||
   fail "ai-service: /internal/health/ready failed"

@@ -16,9 +16,11 @@ import (
 // Prefix is the prefix of every go-api environment variable.
 const Prefix = "GO_API_"
 
-// Defaults. Port 8090: 8080/8081 belong to the gateway and 8000 to ai-service.
+// Defaults. Ports 8090 and 8092: 8080/8081 belong to the gateway, 8000 to ai-service, and 8091
+// is the host port of the API docs.
 const (
 	DefaultHTTPAddr        = ":8090"
+	DefaultInternalAddr    = ":8092"
 	DefaultShutdownTimeout = 15 * time.Second
 	// DefaultDBMaxConns is the pool size of one replica (spec §10).
 	DefaultDBMaxConns = 20
@@ -55,8 +57,10 @@ var logLevels = map[string]slog.Level{
 // Config holds the go-api settings. Its String, GoString and LogValue leave out the token and
 // the URLs, which may hold credentials.
 type Config struct {
-	// HTTPAddr is the listen address (GO_API_HTTP_ADDR).
+	// HTTPAddr is the public listen address (GO_API_HTTP_ADDR).
 	HTTPAddr string
+	// InternalAddr is the listen address of /metrics (GO_API_INTERNAL_ADDR). Never publish it.
+	InternalAddr string
 	// ShutdownTimeout bounds the wait for in-flight requests after SIGTERM
 	// (GO_API_SHUTDOWN_TIMEOUT, a Go duration such as "15s"). Keep it below the
 	// orchestrator's kill grace period (30 s by default in Kubernetes).
@@ -103,6 +107,7 @@ func (c Config) GoString() string {
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("http_addr", c.HTTPAddr),
+		slog.String("internal_addr", c.InternalAddr),
 		slog.Duration("shutdown_timeout", c.ShutdownTimeout),
 		slog.String("log_level", c.LogLevel.String()),
 		slog.Bool("database_url_set", c.DatabaseURL != ""),
@@ -121,6 +126,7 @@ func (c Config) LogValue() slog.Value {
 func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		HTTPAddr:        DefaultHTTPAddr,
+		InternalAddr:    DefaultInternalAddr,
 		ShutdownTimeout: DefaultShutdownTimeout,
 		LogLevel:        slog.LevelInfo,
 	}
@@ -128,6 +134,9 @@ func Load(getenv func(string) string) (Config, error) {
 
 	if v := getenv(Prefix + "HTTP_ADDR"); v != "" {
 		cfg.HTTPAddr = v
+	}
+	if v := getenv(Prefix + "INTERNAL_ADDR"); v != "" {
+		cfg.InternalAddr = v
 	}
 	if v := getenv(Prefix + "SHUTDOWN_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)
