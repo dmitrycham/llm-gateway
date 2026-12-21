@@ -4,13 +4,14 @@ import asyncio
 import logging
 import sys
 
-from opentelemetry.trace import NoOpTracerProvider
+from opentelemetry.trace import TracerProvider
 from pydantic import ValidationError
 
 from ai_service.gateway.embeddings import HttpEmbeddingClient
 from ai_service.gateway.http import new_http_client
 from ai_service.indexing.handler import IndexingHandler
 from ai_service.indexing.source import FilesystemSourceReader
+from ai_service.telemetry import configure_tracing, flush
 from ai_service.worker.handler import describe_exception
 from ai_service.worker.runner import serve
 from ai_service.worker.settings import WorkerSettings
@@ -19,6 +20,19 @@ logger = logging.getLogger("ai_service.worker")
 
 
 async def run(settings: WorkerSettings) -> None:
+    """Serve until the shutdown, then export the spans that are left."""
+    tracer_provider = configure_tracing(default_service_name="ai-worker")
+    try:
+        await _serve(settings, tracer_provider)
+    finally:
+        # The last job has ended and its row is written. With an unreachable collector this
+        # can take longer than the margin of the grace period (stop_grace_period in
+        # compose.yaml). That is accepted: the worker can be killed here only when it also
+        # needed its whole shutdown budget, and then only spans are lost.
+        flush(tracer_provider)
+
+
+async def _serve(settings: WorkerSettings, tracer_provider: TracerProvider) -> None:
     """Serve with the indexing handler, or without any if there is no documents directory."""
     directory = settings.documents_dir
     token = settings.gateway_service_token
@@ -28,8 +42,7 @@ async def run(settings: WorkerSettings) -> None:
         # Claiming without a handler would fail real jobs: the worker then only reaps.
         await serve(settings, None)
         return
-    # No tracing in the worker yet.
-    async with new_http_client(settings.embedding_timeout_s, NoOpTracerProvider()) as client:
+    async with new_http_client(settings.embedding_timeout_s, tracer_provider) as client:
         handler = IndexingHandler(
             FilesystemSourceReader(directory),
             HttpEmbeddingClient(client, base_url=settings.gateway_url, token=token),

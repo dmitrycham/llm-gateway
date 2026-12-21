@@ -12,6 +12,7 @@ from pathlib import Path
 
 import psycopg
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
 
 from ai_service.documents.storage import (
     DocumentStorage,
@@ -26,6 +27,7 @@ from ai_service.documents.upload import (
     TooManyJobsError,
     UploadResult,
 )
+from ai_service.request_context import request_id_var
 
 from .fakes import FakeDb
 
@@ -33,6 +35,8 @@ WORKSPACE = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
 OTHER_WORKSPACE = uuid.UUID("00000000-0000-0000-0000-0000000000bb")
 TEXT = b"# Hello\n\nsome text"
 LIMIT = 3
+REQUEST_ID = "0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a"
+OTHER_REQUEST_ID = "01JDQ8Z6M3K4Y5W6V7T8S9R0QP"
 
 
 def digest(data: bytes) -> bytes:
@@ -519,3 +523,60 @@ async def test_an_unavailable_volume_is_reported_and_takes_no_connection(
         await put(uploader)
 
     assert db.connections == 0
+
+
+# --- The context that goes with the job (LGW-76) ---------------------------------------
+
+
+async def test_the_job_gets_the_current_trace_and_request_id(db: FakeDb, root: Path) -> None:
+    tracer = TracerProvider().get_tracer("test")
+    token = request_id_var.set(REQUEST_ID)
+    try:
+        with tracer.start_as_current_span("upload") as span:
+            await put(make_uploader(db, root))
+    finally:
+        request_id_var.reset(token)
+
+    ids = span.get_span_context()
+    (job,) = db.jobs
+    assert job.traceparent == f"00-{ids.trace_id:032x}-{ids.span_id:016x}-{ids.trace_flags:02x}"
+    assert job.request_id == REQUEST_ID
+
+
+async def test_an_upload_without_a_context_stores_none(db: FakeDb, root: Path) -> None:
+    await put(make_uploader(db, root))
+
+    (job,) = db.jobs
+    assert (job.traceparent, job.request_id) == (None, None)
+
+
+async def test_a_deduplicated_upload_keeps_the_context_of_the_first_one(
+    db: FakeDb, root: Path
+) -> None:
+    uploader = make_uploader(db, root)
+    token = request_id_var.set(REQUEST_ID)
+    try:
+        await put(uploader)
+        request_id_var.set(OTHER_REQUEST_ID)
+        again = await put(uploader)
+    finally:
+        request_id_var.reset(token)
+
+    assert again.deduplicated
+    assert [job.request_id for job in db.jobs] == [REQUEST_ID]
+
+
+async def test_a_restarted_failed_version_gets_a_job_with_the_new_context(
+    db: FakeDb, root: Path
+) -> None:
+    document_id = db.add_document(WORKSPACE)
+    db.add_version(document_id, digest(TEXT), state="failed", job_status="failed")
+
+    token = request_id_var.set(REQUEST_ID)
+    try:
+        result = await put(make_uploader(db, root), document_id=document_id)
+    finally:
+        request_id_var.reset(token)
+
+    assert not result.deduplicated
+    assert [job.request_id for job in db.jobs] == [None, REQUEST_ID]

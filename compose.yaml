@@ -16,6 +16,7 @@ name: llm-gateway
 
 # Tracing settings for every app service (ADR-011). An empty endpoint means no export:
 # spans are not recorded, but trace IDs still reach logs and outgoing traceparent headers.
+# ai-worker repeats these lines instead of using the anchor: change them there too.
 x-otel-env: &otel-env
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
   OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
@@ -205,6 +206,11 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
+      # The values of x-otel-env, written out: the Helm chart test parses this service's lines
+      # alone (deploy/k8s/llm-gateway.test.rb), where the anchor does not exist.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
+      OTEL_SERVICE_NAME: ai-worker
       # No password in the URL: libpq reads PGPASSWORD.
       AI_SERVICE_DATABASE_URL: postgres://ai_worker@postgres:5432/${POSTGRES_DB:-llm_gateway}?sslmode=disable&connect_timeout=3
       PGPASSWORD: ${AI_WORKER_PASSWORD:?set it in .env}
@@ -221,6 +227,8 @@ services:
     # (AI_SERVICE_WORKER_SHUTDOWN_TIMEOUT_S, 20s), its cancellation (10s) and the write of
     # its end (10s): 50s. A worker without a job stops at once. The budget is for a database
     # that answers; if its queries hang, the worker may be killed and the reaper takes the job.
+    # The trace flush comes last. With an unreachable collector it can take longer than the 5s
+    # that are left, and then only spans are lost.
     stop_grace_period: 55s
     healthcheck:
       # ready: the last reaper pass reached the database (ai_service/worker/health.py).

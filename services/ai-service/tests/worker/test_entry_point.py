@@ -16,7 +16,7 @@ from typing import cast
 
 import httpx
 import pytest
-from opentelemetry.trace import TracerProvider
+from opentelemetry.trace import NoOpTracerProvider, TracerProvider
 
 from ai_service.gateway.http import new_http_client
 from ai_service.queue import Job
@@ -256,3 +256,49 @@ def test_main_serves_with_a_handler_that_reads_the_directory_and_calls_the_gatew
     # httpx logs a line per request at INFO: the handler has its own.
     assert "HTTP Request" not in caplog.text
     assert SECRET not in caplog.text
+
+
+# --- Tracing of the process (LGW-76) ---------------------------------------------------
+
+
+@pytest.mark.parametrize("crashes", [False, True], ids=["ends", "serve-raises"])
+@pytest.mark.parametrize("with_handler", [False, True], ids=["no-handler", "handler"])
+def test_run_traces_as_ai_worker_and_flushes_after_serve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_handler: bool, crashes: bool
+) -> None:
+    monkeypatch.setenv("AI_SERVICE_DATABASE_URL", "postgres://ai_worker@db.test/llm")
+    if with_handler:
+        monkeypatch.setenv("AI_SERVICE_DOCUMENTS_DIR", str(tmp_path))
+        monkeypatch.setenv("AI_SERVICE_GATEWAY_SERVICE_TOKEN", SECRET)
+        monkeypatch.setenv("AI_SERVICE_EMBEDDING_PROVIDER", "mock")
+    provider = NoOpTracerProvider()
+    events: list[object] = []
+
+    def configure(*, default_service_name: str) -> TracerProvider:
+        events.append(("configure", default_service_name))
+        return provider
+
+    def client(timeout_s: float, tracer_provider: TracerProvider) -> httpx.AsyncClient:
+        assert tracer_provider is provider
+        events.append("client")
+        return new_http_client(timeout_s, tracer_provider)
+
+    async def serving(_: WorkerSettings, handler: JobHandler | None) -> None:
+        assert (handler is not None) is with_handler
+        events.append("serve")
+        if crashes:
+            raise ValueError(SECRET)
+
+    monkeypatch.setattr(entry_point, "configure_tracing", configure)
+    monkeypatch.setattr(entry_point, "new_http_client", client)
+    monkeypatch.setattr(entry_point, "serve", serving)
+    monkeypatch.setattr(entry_point, "flush", lambda tp: events.append(("flush", tp)))
+
+    assert entry_point.main() == (1 if crashes else 0)
+
+    assert events == [
+        ("configure", "ai-worker"),
+        *(["client"] if with_handler else []),
+        "serve",
+        ("flush", provider),
+    ]

@@ -19,11 +19,15 @@ from contextlib import asynccontextmanager, suppress
 from typing import Any, Final
 
 import psycopg
+from opentelemetry import trace
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode, TracerProvider
 from psycopg import AsyncConnection
 
 from ai_service import queue
 from ai_service.db import workspace_transaction
 from ai_service.queue import Job
+from ai_service.request_context import is_valid_request_id, new_request_id, request_id_var
+from ai_service.telemetry import context_from_traceparent
 from ai_service.worker.handler import (
     Activate,
     Conn,
@@ -53,6 +57,14 @@ BACKOFF_MAX_S: Final = 30.0
 # What an unreachable or restarting database raises. OSError includes TimeoutError.
 DB_ERRORS: Final = (psycopg.Error, OSError)
 
+SPAN_NAME: Final = "index job"
+# The span attribute with the outcome of an attempt: the new status of the job row, or one of
+# the two below.
+JOB_STATUS_ATTRIBUTE: Final = "job.status"
+STATUS_LEASE_LOST: Final = "lease_lost"
+# The end could not be written, so the reaper decides.
+STATUS_UNKNOWN: Final = "unknown"
+
 
 class _LeaseLostError(Exception):
     """Rolls back the ending transaction: the job belongs to another claim."""
@@ -81,12 +93,15 @@ class Worker:
         *,
         stop: asyncio.Event,
         health: HealthFiles,
+        tracer_provider: TracerProvider | None = None,
     ) -> None:
+        """Without a ``tracer_provider``, the spans go to the global one."""
         self._settings = settings
         self._queue_config = settings.queue_config
         self._handler = handler
         self._stop = stop
         self._health = health
+        self._tracer = trace.get_tracer(__name__, tracer_provider=tracer_provider)
         self._worker_id = f"{socket.gethostname()}:{os.getpid()}"
         # A cancelled handler that does not end holds the claim loop, and only a restart
         # helps: the alive file is then left to go stale.
@@ -199,14 +214,49 @@ class Worker:
     # --- One job -----------------------------------------------------------------------
 
     async def _run_job(self, handler: JobHandler, job: Job, claimed_at: float) -> None:
+        """Run one attempt in the context of the upload: its trace and its request ID.
+
+        Both are set before the attempt creates its tasks, because a task copies the context
+        when it is created.
+        """
+        request_id = job.request_id
+        if request_id is None or not is_valid_request_id(request_id):
+            request_id = new_request_id()
+        token = request_id_var.set(request_id)
+        try:
+            with self._tracer.start_as_current_span(
+                SPAN_NAME,
+                context=context_from_traceparent(job.traceparent),
+                kind=SpanKind.CONSUMER,
+                attributes={
+                    "job.id": str(job.id),
+                    "job.attempt": job.attempts,
+                    "workspace_id": str(job.workspace_id),
+                    "document_id": str(job.document_id),
+                    "version_id": str(job.version_id),
+                },
+                # By default the span stores an exception's message and stack trace, and a
+                # message can quote the document (ai_service.worker.handler).
+                record_exception=False,
+                set_status_on_exception=False,
+            ) as span:
+                await self._run_attempt(handler, job, claimed_at, request_id, span)
+        finally:
+            request_id_var.reset(token)
+
+    async def _run_attempt(
+        self, handler: JobHandler, job: Job, claimed_at: float, request_id: str, span: Span
+    ) -> None:
         """Run the handler while the lease holds, then write the result.
 
         Handler exceptions never leave this method: the claim loop logs the message of a
         database error, and the message of a handler error must not reach the log.
         """
         logger.info(
-            "job %s: started: workspace %s, version %s, attempt %d of %d",
+            "job %s: started: request %s, trace %s, workspace %s, version %s, attempt %d of %d",
             job.id,
+            request_id,
+            _trace_id(span),
             job.workspace_id,
             job.version_id,
             job.attempts,
@@ -240,6 +290,7 @@ class Worker:
             # Raises if the heartbeat task failed on a bug rather than lost the lease.
             lease.result()
             logger.warning("job %s: lease lost, its result is dropped", job.id)
+            _set_outcome(span, STATUS_LEASE_LOST, STATUS_LEASE_LOST)
             if work in still_running:
                 await self._wait_for_stuck_handler(work)
             return
@@ -248,7 +299,7 @@ class Worker:
         if work in still_running:
             # Only on shutdown. Give the job back without waiting: the handler ends with the
             # process, at the latest when the grace period is over.
-            await self._record_error(job, TimeoutError(), fallback)
+            await self._record_error(job, TimeoutError(), fallback, span)
             return
         try:
             activate = work.result()
@@ -257,9 +308,9 @@ class Worker:
         except BaseException as exc:
             # CancelledError (ours or the handler's own), and errors outside Exception, such
             # as the panic of a Rust extension.
-            await self._record_error(job, exc, fallback)
+            await self._record_error(job, exc, fallback, span)
         else:
-            await self._complete(job, activate)
+            await self._complete(job, activate, span)
 
     async def _wait_for_stuck_handler(self, work: asyncio.Task[Activate]) -> None:
         """Claim nothing while the old handler runs, and let the liveness probe fail."""
@@ -306,7 +357,7 @@ class Worker:
         ):
             yield conn
 
-    async def _complete(self, job: Job, activate: Activate) -> None:
+    async def _complete(self, job: Job, activate: Activate, span: Span) -> None:
         try:
             async with self._ending(job) as conn:
                 # First, before any write of activate: the lock order of ai_service.queue.
@@ -315,6 +366,7 @@ class Worker:
                 await activate(conn)
         except _LeaseLostError:
             logger.warning("job %s: lease lost, result rolled back", job.id)
+            _set_outcome(span, STATUS_LEASE_LOST, STATUS_LEASE_LOST)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
@@ -323,11 +375,14 @@ class Worker:
             # Like the handler, activate may raise anything, its own CancelledError included.
             # If the commit did reach the database before the connection broke, the job is
             # no longer processing, and this changes nothing.
-            await self._record_error(job, exc, JobErrorCode.INTERNAL_ERROR)
+            await self._record_error(job, exc, JobErrorCode.INTERNAL_ERROR, span)
         else:
             logger.info("job %s: completed", job.id)
+            _set_outcome(span, "completed")
 
-    async def _record_error(self, job: Job, exc: BaseException, fallback: JobErrorCode) -> None:
+    async def _record_error(
+        self, job: Job, exc: BaseException, fallback: JobErrorCode, span: Span
+    ) -> None:
         code = exc.code if isinstance(exc, JobError) else fallback
         logger.warning("job %s: %s: %s", job.id, code, describe_exception(exc))
         status: str | None
@@ -350,11 +405,26 @@ class Worker:
                 job.id,
                 _db_error(db_exc),
             )
+            _set_outcome(span, STATUS_UNKNOWN, code)
             return
         if status is None:
             logger.warning("job %s: lease lost, error not recorded", job.id)
+            _set_outcome(span, STATUS_LEASE_LOST, STATUS_LEASE_LOST)
         else:
             logger.info("job %s: %s", job.id, status)
+            _set_outcome(span, status, code)
+
+
+def _set_outcome(span: Span, status: str, error: str | None = None) -> None:
+    """``error`` is a ``JobErrorCode`` or ``lease_lost``, never the text of an exception."""
+    span.set_attribute(JOB_STATUS_ATTRIBUTE, status)
+    if error is not None:
+        span.set_status(Status(StatusCode.ERROR, str(error)))
+
+
+def _trace_id(span: Span) -> str:
+    context = span.get_span_context()
+    return trace.format_trace_id(context.trace_id) if context.is_valid else "-"
 
 
 async def _cancel(*tasks: asyncio.Task[Any]) -> set[asyncio.Task[Any]]:

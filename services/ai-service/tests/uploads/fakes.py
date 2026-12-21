@@ -53,6 +53,8 @@ class Job:
     document_id: uuid.UUID
     version_id: uuid.UUID
     status: str = "queued"
+    traceparent: str | None = None
+    request_id: str | None = None
 
 
 @dataclass
@@ -175,13 +177,22 @@ class FakeDb:
         document_id: uuid.UUID,
         version_id: uuid.UUID,
         config: object,
+        traceparent: str | None = None,
+        request_id: str | None = None,
     ) -> uuid.UUID:
         del conn, config
         if self.enqueue_hangs:
             await asyncio.Event().wait()
         if self.enqueue_error is not None:
             raise self.enqueue_error
-        job = Job(uuid.uuid4(), workspace_id, document_id, version_id)
+        job = Job(
+            uuid.uuid4(),
+            workspace_id,
+            document_id,
+            version_id,
+            traceparent=traceparent,
+            request_id=request_id,
+        )
         self.jobs.append(job)
         return job.id
 

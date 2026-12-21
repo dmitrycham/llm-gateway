@@ -5,6 +5,7 @@ from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from opentelemetry.trace import TracerProvider
 
 from ai_service.request_context import current_request_id
+from ai_service.telemetry import without_exception_text
 
 HEADER_REQUEST_ID = "X-Request-ID"
 
@@ -34,5 +35,7 @@ def new_http_client(
         event_hooks={"request": [_forward_request_id]},
     )
     # Instruments this client only, not every httpx client in the process.
-    HTTPXClientInstrumentor.instrument_client(client, tracer_provider=tracer_provider)
+    HTTPXClientInstrumentor.instrument_client(
+        client, tracer_provider=without_exception_text(tracer_provider)
+    )
     return client

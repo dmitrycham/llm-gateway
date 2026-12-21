@@ -18,8 +18,9 @@ baggage could carry user data from one service to the next.
 import logging
 import os
 import re
-from collections.abc import Mapping, Sequence
-from typing import TextIO
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Any, TextIO
 
 from opentelemetry import trace
 from opentelemetry.context import Context
@@ -35,7 +36,7 @@ from opentelemetry.sdk.trace.sampling import (
     Sampler,
     SamplingResult,
 )
-from opentelemetry.trace import Link, SpanKind
+from opentelemetry.trace import Link, SpanContext, SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from opentelemetry.trace.span import TraceState
 from opentelemetry.util.types import Attributes
@@ -55,10 +56,15 @@ HEALTH_PATH_PREFIX = "/internal/health/"
 
 # uvicorn configures only its own loggers, so a line on ai_service.* below WARNING is not
 # shown. Until ai-service has JSON logging (ADR-011 logging work), the start-up line goes
-# through uvicorn's general logger, next to "Started server process".
+# through uvicorn's general logger, next to "Started server process". In ai-worker, which runs
+# no uvicorn, that logger passes the line on to the root handler.
 logger = logging.getLogger("uvicorn.error")
 
 _configured: trace.TracerProvider | None = None
+
+# For the traceparent in a table row. Not the global propagator: the format of the row must not
+# depend on what the process has configured.
+_TRACE_CONTEXT = TraceContextTextMapPropagator()
 
 # A URL in log text, up to whitespace or a quote, and the value of a "url:" / "url="
 # field: urllib3 prints "Max retries exceeded with url: /path" without the scheme.
@@ -139,7 +145,7 @@ def _is_health_probe(attributes: Attributes) -> bool:
 
 
 class RequestIdSpanProcessor(SpanProcessor):
-    """Puts ``request_id`` on every span started while a request is served.
+    """Puts ``request_id`` on every span started while a request is served or a job runs.
 
     The HTTP server span starts before ``RequestIdMiddleware`` knows the ID, so the
     middleware sets it on that span itself.
@@ -151,14 +157,141 @@ class RequestIdSpanProcessor(SpanProcessor):
             span.set_attribute(REQUEST_ID_ATTRIBUTE, request_id)
 
 
-def build_tracer_provider(environ: Mapping[str, str] | None = None) -> trace.TracerProvider:
-    """Return the tracer provider for the environment (see the module docstring)."""
+def current_traceparent() -> str | None:
+    """The current span as a ``traceparent`` value, to store with work for another process.
+
+    ``None`` without a valid span. ``tracestate`` is not kept (ADR-011).
+    """
+    carrier: dict[str, str] = {}
+    _TRACE_CONTEXT.inject(carrier)
+    return carrier.get("traceparent")
+
+
+def context_from_traceparent(value: str | None) -> Context:
+    """The context to start a span from a stored ``traceparent``.
+
+    Never depends on the current context. A missing or invalid value gives an empty context,
+    so the span starts a new trace.
+    """
+    carrier = {} if value is None else {"traceparent": value}
+    return _TRACE_CONTEXT.extract(carrier, context=Context())
+
+
+class _NoExceptionTextSpan(trace.Span):
+    """Keeps the message and the stack trace of an exception off the span it wraps.
+
+    The status description of a failed span is the type of the last recorded exception, or
+    nothing without one. A given description is dropped: the instrumentations and
+    ``trace.use_span`` put the message there.
+    """
+
+    def __init__(self, span: trace.Span) -> None:
+        self._span = span
+        self._exception_type: str | None = None
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401 - passed through
+        # What only the SDK's span has: the ASGI instrumentation reads ``kind``.
+        return getattr(self._span, name)
+
+    def record_exception(
+        self,
+        exception: BaseException,
+        attributes: Attributes = None,
+        timestamp: int | None = None,
+        escaped: bool = False,
+    ) -> None:
+        self._exception_type = type(exception).__name__
+
+    def set_status(self, status: Status | StatusCode, description: str | None = None) -> None:
+        code = status.status_code if isinstance(status, Status) else status
+        text = self._exception_type if code is StatusCode.ERROR else None
+        self._span.set_status(Status(code, text))
+
+    # The base class defines the methods below, so __getattr__ is not asked for them.
+
+    def end(self, end_time: int | None = None) -> None:
+        self._span.end(end_time)
+
+    def get_span_context(self) -> SpanContext:
+        return self._span.get_span_context()
+
+    def set_attributes(self, attributes: Mapping[str, Any]) -> None:
+        self._span.set_attributes(attributes)
+
+    def set_attribute(self, key: str, value: Any) -> None:  # noqa: ANN401 - passed through
+        self._span.set_attribute(key, value)
+
+    def add_event(
+        self, name: str, attributes: Attributes = None, timestamp: int | None = None
+    ) -> None:
+        self._span.add_event(name, attributes, timestamp)
+
+    def add_link(self, context: SpanContext, attributes: Attributes = None) -> None:
+        self._span.add_link(context, attributes)
+
+    def update_name(self, name: str) -> None:
+        self._span.update_name(name)
+
+    def is_recording(self) -> bool:
+        return self._span.is_recording()
+
+
+class _NoExceptionTextTracer(trace.Tracer):
+    def __init__(self, tracer: trace.Tracer) -> None:
+        self._tracer = tracer
+
+    def start_span(self, *args: Any, **kwargs: Any) -> trace.Span:  # noqa: ANN401 - passed through
+        span = self._tracer.start_span(*args, **kwargs)
+        # A span that records nothing cannot leak. It stays as it is, because OpenTelemetry
+        # compares spans with INVALID_SPAN by identity.
+        return _NoExceptionTextSpan(span) if span.is_recording() else span
+
+    # The base class returns a private context manager type of OpenTelemetry.
+    @contextmanager
+    def start_as_current_span(  # type: ignore[override]
+        self,
+        *args: Any,  # noqa: ANN401 - passed through
+        end_on_exit: bool = True,
+        **kwargs: Any,  # noqa: ANN401 - passed through
+    ) -> Iterator[trace.Span]:
+        # Not the method of the wrapped tracer: that one would make the inner span current.
+        with trace.use_span(self.start_span(*args, **kwargs), end_on_exit=end_on_exit) as span:
+            yield span
+
+
+class _NoExceptionTextTracerProvider(trace.TracerProvider):
+    def __init__(self, provider: trace.TracerProvider) -> None:
+        self._provider = provider
+
+    def get_tracer(self, *args: Any, **kwargs: Any) -> trace.Tracer:  # noqa: ANN401 - passed through
+        return _NoExceptionTextTracer(self._provider.get_tracer(*args, **kwargs))
+
+
+def without_exception_text(provider: trace.TracerProvider) -> trace.TracerProvider:
+    """A provider for an instrumentation library whose spans never hold an exception message.
+
+    A message can quote a document, a title or a path, and the FastAPI and httpx
+    instrumentations have no option to leave it out. A failed span still gets the status
+    ``ERROR``, with only the exception's type.
+    """
+    return _NoExceptionTextTracerProvider(provider)
+
+
+def build_tracer_provider(
+    environ: Mapping[str, str] | None = None,
+    *,
+    default_service_name: str = DEFAULT_SERVICE_NAME,
+) -> trace.TracerProvider:
+    """Return the tracer provider for the environment (see the module docstring).
+
+    ``OTEL_SERVICE_NAME`` wins over ``default_service_name``.
+    """
     env = os.environ if environ is None else environ
     if env.get(ENV_SDK_DISABLED, "").strip().lower() == "true":
         logger.info("tracing disabled (%s)", ENV_SDK_DISABLED)
         return trace.NoOpTracerProvider()
 
-    service_name = env.get(ENV_SERVICE_NAME, "").strip() or DEFAULT_SERVICE_NAME
+    service_name = env.get(ENV_SERVICE_NAME, "").strip() or default_service_name
     resource = Resource.create({SERVICE_NAME: service_name})
     endpoint = env.get(ENV_TRACES_ENDPOINT, "").strip() or env.get(ENV_ENDPOINT, "").strip()
     if not endpoint:
@@ -175,7 +308,7 @@ def build_tracer_provider(environ: Mapping[str, str] | None = None) -> trace.Tra
     return provider
 
 
-def configure_tracing() -> trace.TracerProvider:
+def configure_tracing(*, default_service_name: str = DEFAULT_SERVICE_NAME) -> trace.TracerProvider:
     """Install the global provider and propagator once per process and return the provider.
 
     OpenTelemetry refuses to replace a global provider, so later calls (another
@@ -185,7 +318,7 @@ def configure_tracing() -> trace.TracerProvider:
     if _configured is None:
         install_log_redaction()
         set_global_textmap(TraceContextTextMapPropagator())
-        _configured = build_tracer_provider()
+        _configured = build_tracer_provider(default_service_name=default_service_name)
         trace.set_tracer_provider(_configured)
     return _configured
 

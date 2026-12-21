@@ -1,7 +1,5 @@
 """``X-Request-ID`` handling: reuse a valid incoming ID or create one, echo it back."""
 
-import re
-import uuid
 from typing import Final
 
 from opentelemetry import trace
@@ -10,28 +8,23 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from ai_service.request_context import request_id_var
+from ai_service.request_context import (
+    ULID_PATTERN,
+    UUID_PATTERN,
+    is_valid_request_id,
+    new_request_id,
+    request_id_var,
+)
 from ai_service.telemetry import REQUEST_ID_ATTRIBUTE
 
 HEADER_REQUEST_ID = "X-Request-ID"
 _STATE_KEY = "request_id"
 
-# Same patterns as `RequestId` in internal-ai.yaml: UUID or ULID.
-_UUID = re.compile(r"[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
-_ULID = re.compile(r"[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}")
-
-# The same rule for the exported schema, which the drift check compares with the contract.
+# The rule of is_valid_request_id for the exported schema, which the drift check compares with
+# the contract.
 REQUEST_ID_JSON_SCHEMA: Final[dict[str, JsonValue]] = {
-    "anyOf": [{"pattern": f"^{_UUID.pattern}$"}, {"pattern": f"^{_ULID.pattern}$"}]
+    "anyOf": [{"pattern": f"^{UUID_PATTERN.pattern}$"}, {"pattern": f"^{ULID_PATTERN.pattern}$"}]
 }
-
-
-def is_valid_request_id(value: str) -> bool:
-    return bool(_UUID.fullmatch(value) or _ULID.fullmatch(value))
-
-
-def new_request_id() -> str:
-    return str(uuid.uuid4())
 
 
 def get_request_id(request: Request) -> str:

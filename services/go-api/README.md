@@ -63,8 +63,9 @@ must never be published. On the public listener it is `404`.
 - The Go runtime and process metrics of the library (`go_*`, `process_*`) are there too.
 - `route` is the method and the pattern, for example `GET /embed/{site_key}`, or `unmatched` when
   the router answers `404` or `405`. Site keys, IDs and unknown methods never become a label.
-- `status` is the HTTP status. `499` means that the client left, or the handler aborted, before a
-  response started.
+- `status` is the HTTP status. `499` is used only when the handler produced no response,
+  because the client left or the handler aborted. A disconnect that the handler answers keeps that
+  status: `504` for a question.
 - Health probes are not counted.
 
 ### Widget

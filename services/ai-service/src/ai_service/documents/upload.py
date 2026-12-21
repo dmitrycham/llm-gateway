@@ -28,6 +28,8 @@ from ai_service.documents.storage import (
 )
 from ai_service.documents.store import Version
 from ai_service.queue import QueueConfig
+from ai_service.request_context import current_request_id
+from ai_service.telemetry import current_traceparent
 from ai_service.worker.handler import Conn
 
 logger = logging.getLogger(__name__)
@@ -212,6 +214,8 @@ class DocumentUploader:
             document_id=document_id,
             version_id=version_id,
             config=_QUEUE_CONFIG,
+            traceparent=current_traceparent(),
+            request_id=current_request_id(),
         )
         return UploadResult(document_id, version_id, job_id, deduplicated=False)
 

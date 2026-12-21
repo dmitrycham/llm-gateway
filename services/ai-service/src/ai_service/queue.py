@@ -96,7 +96,7 @@ SET status = 'processing',
 FROM next
 WHERE j.id = next.id
 RETURNING j.id, j.workspace_id, j.document_id, j.version_id, j.kind, j.attempts,
-          j.max_attempts, j.lease_token
+          j.max_attempts, j.lease_token, j.traceparent, j.request_id
 """
 
 # The heartbeat locks its row first (_HEARTBEAT_LOCK), then extends the lease from
@@ -274,6 +274,9 @@ class Job:
     attempts: int
     max_attempts: int
     lease_token: uuid.UUID
+    # From the transaction that created the job (ADR-011), as stored: maybe missing or invalid.
+    traceparent: str | None = None
+    request_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -297,17 +300,31 @@ async def enqueue[Row](
     document_id: uuid.UUID,
     version_id: uuid.UUID,
     config: QueueConfig,
+    traceparent: str | None = None,
+    request_id: str | None = None,
 ) -> uuid.UUID:
-    """Add an index job for the version in the caller's transaction; return its id."""
+    """Add an index job for the version in the caller's transaction; return its id.
+
+    ``traceparent`` and ``request_id`` are the caller's context. Every attempt of the job
+    continues it.
+    """
     _require_transaction(conn, "enqueue")
     # uuid4, not the UUIDv7 the spec recommends: uuid.uuid7 needs Python 3.14, and the
     # claim orders by created_at, not by id.
     job_id = uuid.uuid4()
     await conn.execute(
         "INSERT INTO ai.ingestion_jobs"
-        " (id, workspace_id, document_id, version_id, max_attempts)"
-        " VALUES (%s, %s, %s, %s, %s)",
-        (job_id, workspace_id, document_id, version_id, config.max_attempts),
+        " (id, workspace_id, document_id, version_id, max_attempts, traceparent, request_id)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (
+            job_id,
+            workspace_id,
+            document_id,
+            version_id,
+            config.max_attempts,
+            traceparent,
+            request_id,
+        ),
     )
     return job_id
 

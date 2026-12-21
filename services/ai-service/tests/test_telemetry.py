@@ -4,22 +4,36 @@ from collections.abc import Iterator
 
 import pytest
 from opentelemetry import context, trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.sampling import Decision, ParentBased
-from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
+from opentelemetry.sdk.resources import SERVICE_NAME
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, Decision, ParentBased
+from opentelemetry.trace import (
+    NonRecordingSpan,
+    SpanContext,
+    SpanKind,
+    Status,
+    StatusCode,
+    TraceFlags,
+)
 
 from ai_service import telemetry
 from ai_service.request_context import request_id_var
 from ai_service.telemetry import (
     ENV_ENDPOINT,
     ENV_SDK_DISABLED,
+    ENV_SERVICE_NAME,
     ENV_TRACES_ENDPOINT,
     REQUEST_ID_ATTRIBUTE,
     DropHealthProbes,
     build_tracer_provider,
     configure_tracing,
+    context_from_traceparent,
+    current_traceparent,
     flush,
     install_log_redaction,
+    without_exception_text,
 )
 
 PARENT_TRACE_ID = 0x4BF92F3577B34DA6A3CE929D0E0E4736
@@ -192,3 +206,226 @@ def test_failed_export_is_logged_without_endpoint(
     out = otel_log.getvalue()
     assert "Failed to export spans batch" in out
     assert MARKER not in out
+
+
+# --- A traceparent stored with work for another process (LGW-76) -----------------------
+
+TRACEPARENT = f"00-{PARENT_TRACE_ID:032x}-00f067aa0ba902b7-01"
+
+
+def test_current_traceparent_is_the_current_span() -> None:
+    tracer = TracerProvider().get_tracer("test")
+    with tracer.start_as_current_span("upload") as span:
+        value = current_traceparent()
+
+    ids = span.get_span_context()
+    assert value == f"00-{ids.trace_id:032x}-{ids.span_id:016x}-{ids.trace_flags:02x}"
+    assert ids.trace_flags.sampled
+
+
+def test_current_traceparent_without_a_span_is_none() -> None:
+    assert current_traceparent() is None
+
+
+def test_context_from_a_valid_traceparent_is_its_remote_parent() -> None:
+    parent = trace.get_current_span(context_from_traceparent(TRACEPARENT)).get_span_context()
+
+    assert (parent.trace_id, parent.span_id) == (PARENT_TRACE_ID, 0x00F067AA0BA902B7)
+    assert parent.is_remote
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "",
+        "garbage",
+        "00-zz",
+        "\x00\r\n",
+        f"00-{'0' * 32}-00f067aa0ba902b7-01",
+        f"00-{PARENT_TRACE_ID:032x}-{'0' * 16}-01",
+        f"ff-{PARENT_TRACE_ID:032x}-00f067aa0ba902b7-01",
+    ],
+)
+def test_context_from_an_unusable_traceparent_never_uses_the_current_span(
+    value: str | None,
+) -> None:
+    tracer = TracerProvider().get_tracer("test")
+    with tracer.start_as_current_span("unrelated") as current:
+        span = tracer.start_span("job", context=context_from_traceparent(value))
+
+    ids = span.get_span_context()
+    assert ids.is_valid
+    assert ids.trace_id != current.get_span_context().trace_id
+    assert span.parent is None  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("environ", "name"),
+    [
+        ({}, "ai-worker"),
+        ({ENV_SERVICE_NAME: "  "}, "ai-worker"),
+        ({ENV_SERVICE_NAME: "renamed"}, "renamed"),
+        ({ENV_ENDPOINT: "http://collector:4318"}, "ai-worker"),
+        ({ENV_ENDPOINT: "http://collector:4318", ENV_SERVICE_NAME: "renamed"}, "renamed"),
+    ],
+    ids=["default", "blank-name", "own-name", "exporting", "exporting-own-name"],
+)
+def test_service_name_of_the_provider(
+    environ: dict[str, str], name: str, sdk_provider: list[TracerProvider]
+) -> None:
+    tp = build_tracer_provider(environ, default_service_name="ai-worker")
+    assert isinstance(tp, TracerProvider)
+    sdk_provider.append(tp)
+
+    assert tp.resource.attributes[SERVICE_NAME] == name
+
+
+def test_configure_tracing_passes_the_default_service_name(
+    monkeypatch: pytest.MonkeyPatch, sdk_provider: list[TracerProvider]
+) -> None:
+    for variable in (ENV_SERVICE_NAME, ENV_SDK_DISABLED, ENV_ENDPOINT, ENV_TRACES_ENDPOINT):
+        monkeypatch.delenv(variable, raising=False)
+    # As in a new process; the global provider of the test process stays as it is.
+    monkeypatch.setattr(telemetry, "_configured", None)
+    monkeypatch.setattr(telemetry, "install_log_redaction", lambda: None)
+    monkeypatch.setattr(telemetry, "set_global_textmap", lambda _: None)
+    monkeypatch.setattr(trace, "set_tracer_provider", lambda _: None)
+
+    tp = configure_tracing(default_service_name="ai-worker")
+
+    assert isinstance(tp, TracerProvider)
+    sdk_provider.append(tp)
+    assert tp.resource.attributes[SERVICE_NAME] == "ai-worker"
+
+
+# --- Spans of an instrumentation library (LGW-76) --------------------------------------
+
+
+@pytest.fixture
+def spans() -> InMemorySpanExporter:
+    return InMemorySpanExporter()
+
+
+@pytest.fixture
+def wrapped(spans: InMemorySpanExporter) -> trace.Tracer:
+    tp = TracerProvider()
+    tp.add_span_processor(SimpleSpanProcessor(spans))
+    return without_exception_text(tp).get_tracer("test")
+
+
+def only_span(spans: InMemorySpanExporter) -> ReadableSpan:
+    (span,) = spans.get_finished_spans()
+    return span
+
+
+@pytest.mark.parametrize(
+    "status",
+    [StatusCode.ERROR, Status(StatusCode.ERROR, MARKER)],
+    ids=["code", "status-object"],
+)
+@pytest.mark.parametrize("recorded", [True, False], ids=["after-an-exception", "alone"])
+def test_a_wrapped_span_names_only_the_exception_type_in_its_error_status(
+    wrapped: trace.Tracer,
+    spans: InMemorySpanExporter,
+    status: StatusCode | Status,
+    recorded: bool,
+) -> None:
+    span = wrapped.start_span("work")
+    if recorded:
+        span.record_exception(ValueError(MARKER), attributes={"detail": MARKER}, escaped=True)
+    if isinstance(status, Status):
+        span.set_status(status)
+    else:
+        span.set_status(status, MARKER)
+    span.end()
+
+    finished = only_span(spans)
+    assert finished.status.status_code is StatusCode.ERROR
+    assert finished.status.description == ("ValueError" if recorded else None)
+    assert not finished.events
+    assert MARKER not in finished.to_json()
+
+
+def test_a_wrapped_span_keeps_an_ok_status(
+    wrapped: trace.Tracer, spans: InMemorySpanExporter
+) -> None:
+    span = wrapped.start_span("work")
+    span.record_exception(ValueError(MARKER))
+    span.set_status(StatusCode.OK)
+    span.end()
+
+    assert only_span(spans).status.status_code is StatusCode.OK
+    assert only_span(spans).status.description is None
+
+
+def test_a_wrapped_span_passes_everything_else_on(
+    wrapped: trace.Tracer, spans: InMemorySpanExporter
+) -> None:
+    linked = trace.get_current_span(sampled_parent()).get_span_context()
+    span = wrapped.start_span("work", kind=SpanKind.SERVER)
+    assert span.is_recording()
+    # The ASGI instrumentation reads the kind, which only the SDK's span has.
+    assert span.kind is SpanKind.SERVER  # type: ignore[attr-defined]
+    span.set_attribute("one", 1)
+    span.set_attributes({"two": 2})
+    span.add_event("seen", {"three": 3})
+    span.add_link(linked)
+    span.update_name("renamed")
+    context_of_span = span.get_span_context()
+    span.end(end_time=2**62)
+
+    finished = only_span(spans)
+    assert finished.name == "renamed"
+    assert finished.context == context_of_span
+    assert dict(finished.attributes or {}) == {"one": 1, "two": 2}
+    assert [(e.name, dict(e.attributes or {})) for e in finished.events] == [("seen", {"three": 3})]
+    assert [link.context for link in finished.links] == [linked]
+    assert finished.end_time == 2**62
+    assert not span.is_recording()
+
+
+def test_an_exception_through_a_current_wrapped_span_leaves_only_its_type(
+    wrapped: trace.Tracer, spans: InMemorySpanExporter
+) -> None:
+    error = ValueError(MARKER)
+    with (
+        pytest.raises(ValueError, match=MARKER) as raised,
+        wrapped.start_as_current_span("outer") as outer,
+    ):
+        assert trace.get_current_span() is outer
+        raise error
+
+    assert raised.value is error
+    finished = only_span(spans)
+    assert finished.status.description == "ValueError"
+    assert not finished.events
+    assert MARKER not in finished.to_json()
+
+
+def test_a_current_wrapped_span_is_the_parent_and_can_outlive_its_block(
+    wrapped: trace.Tracer, spans: InMemorySpanExporter
+) -> None:
+    with wrapped.start_as_current_span("outer", end_on_exit=False) as outer:
+        wrapped.start_span("inner").end()
+
+    assert not trace.get_current_span().get_span_context().is_valid
+    assert outer.is_recording()
+    outer.end()
+
+    inner, finished = spans.get_finished_spans()
+    assert inner.parent is not None
+    assert finished.context is not None
+    assert inner.parent.span_id == finished.context.span_id
+
+
+def test_a_span_that_records_nothing_is_not_wrapped() -> None:
+    # OpenTelemetry compares with INVALID_SPAN by identity.
+    disabled = without_exception_text(trace.NoOpTracerProvider()).get_tracer("test")
+    assert disabled.start_span("work") is trace.INVALID_SPAN
+
+    off = without_exception_text(TracerProvider(sampler=ALWAYS_OFF)).get_tracer("test")
+    with off.start_as_current_span("work", context=sampled_parent()) as span:
+        assert isinstance(span, NonRecordingSpan)
+        # The trace still goes on, so an outgoing traceparent keeps the caller's ID.
+        assert span.get_span_context().trace_id == PARENT_TRACE_ID
