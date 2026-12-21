@@ -7,14 +7,22 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/go-chi/chi/v5"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/config"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/health"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/telemetry"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/widget"
 )
 
 // listenFunc opens the listener; tests pass one that needs no port.
@@ -57,6 +65,13 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 			logger.Warn("tracing shutdown", "error", err)
 		}
 	}()
+	routes, closeStore, err := buildRoutes(ctx, cfg, logger)
+	if err != nil {
+		return err
+	}
+	// After the server has stopped, so no request loses its connection.
+	defer closeStore()
+
 	// signal.Notify instead of signal.NotifyContext: the goroutine must tell a signal
 	// from a normal return of run, and it logs which signal arrived. Registered before
 	// the listener opens, so a signal can never hit the default handler while serving.
@@ -82,9 +97,63 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 	}
 	logger.Info("listening", "addr", ln.Addr().String())
 
-	if err := server.Run(ctx, server.New(server.NewHandler(logger), logger), ln, cfg.ShutdownTimeout); err != nil {
+	if err := server.Run(ctx, server.New(server.NewHandler(logger, routes...), logger), ln, cfg.ShutdownTimeout); err != nil {
 		return fmt.Errorf("server: %w", err)
 	}
 	logger.Info("stopped")
 	return nil
+}
+
+// buildRoutes connects the routes to PostgreSQL, Redis and ai-service. Without the settings of
+// one of them go-api still starts, and the widget routes answer 503 (the Helm chart sets
+// neither yet). closeStore is never nil without an error.
+func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
+) (routes []func(chi.Router), closeStore func(), err error) {
+	// Interfaces, set only when configured: a nil pointer in an interface is not nil.
+	var (
+		db       widget.Store
+		ai       widget.Answerer
+		postgres health.Check
+	)
+	closeStore = func() {}
+
+	if cfg.AIServiceToken != "" {
+		client, err := aiservice.New(cfg.AIServiceURL, cfg.AIServiceToken, cfg.DeadlineMargin, newAIServiceHTTPClient())
+		if err != nil {
+			return nil, nil, fmt.Errorf("ai-service: %w", err)
+		}
+		ai = client
+	} else {
+		logger.Warn("GO_API_AI_SERVICE_TOKEN is not set: the widget routes answer 503")
+	}
+	if cfg.DatabaseURL != "" {
+		pool, err := store.Open(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
+		if err != nil {
+			return nil, nil, fmt.Errorf("database: %w", err)
+		}
+		db, closeStore = pool, pool.Close
+		postgres = func(ctx context.Context) bool { return pool.Ping(ctx) == nil }
+	} else {
+		logger.Warn("GO_API_DATABASE_URL is not set: the widget routes answer 503")
+	}
+
+	redis := health.TCPCheck(cfg.RedisAddr, new(net.Dialer).DialContext)
+	handler := widget.New(db, ai, widget.Config{
+		MessageDeadline:    cfg.MessageDeadline,
+		SessionTTL:         cfg.SessionTTL,
+		HistoryMaxMessages: cfg.HistoryMaxMessages,
+	}, logger)
+	return []func(chi.Router){health.Routes(postgres, redis), handler.Routes}, closeStore, nil
+}
+
+// newAIServiceHTTPClient has no timeout: the deadline of a call is the one of its context. The
+// transport sends traceparent (spec §4.2). A redirect is not followed: it would send the
+// question a second time.
+func newAIServiceHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: otelhttp.NewTransport(http.DefaultTransport),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }

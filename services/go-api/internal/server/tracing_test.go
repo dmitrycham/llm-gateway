@@ -10,6 +10,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/health"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 )
@@ -68,16 +69,28 @@ func TestHandlerLinksClientTraceInsteadOfJoining(t *testing.T) {
 }
 
 func TestHandlerDoesNotTraceHealth(t *testing.T) {
-	spans := recordSpans(t)
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health/live", http.NoBody)
-	req.Header.Set("traceparent", clientTraceparen)
-	rec := httptest.NewRecorder()
-	server.NewHandler(discard).ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200", rec.Code)
+	cases := []struct {
+		path string
+		code int
+	}{
+		{"/health/live", http.StatusOK},
+		// No dependency is configured.
+		{"/health/ready", http.StatusServiceUnavailable},
 	}
-	if n := len(spans.Ended()); n != 0 {
-		t.Errorf("got %d spans for /health/live, want 0", n)
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			spans := recordSpans(t)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, http.NoBody)
+			req.Header.Set("traceparent", clientTraceparen)
+			rec := httptest.NewRecorder()
+			server.NewHandler(discard, health.Routes(nil, nil)).ServeHTTP(rec, req)
+
+			if rec.Code != tc.code {
+				t.Errorf("status = %d, want %d", rec.Code, tc.code)
+			}
+			if n := len(spans.Ended()); n != 0 {
+				t.Errorf("got %d spans for %s, want 0", n, tc.path)
+			}
+		})
 	}
 }
