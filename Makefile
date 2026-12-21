@@ -101,8 +101,13 @@ budget-set: ## Set a budget: monthly, or daily for a site (SCOPE=workspace|site|
 budget-show: ## Show a budget: limits, current period, reserved and spent (SCOPE=workspace|site|indexing, SCOPE_ID=<workspace uuid, or site uuid for site>)
 	docker compose exec -T gateway gateway budget show --scope "$(or $(SCOPE),workspace)" --scope-id "$(SCOPE_ID)"
 
+# Installs the headless Chromium first; does nothing when it is already there. --with-deps also
+# installs system packages with apt and sudo: right for the Linux runner, not for a developer's
+# machine, so only when CI is set (GitHub sets it).
 e2e: ## Run the Playwright tests against the running Compose stack
-	cd web && npm ci --no-audit --no-fund && npx playwright test
+	cd web && npm ci --no-audit --no-fund && \
+		npx playwright install $(if $(CI),--with-deps) --only-shell chromium && \
+		npx playwright test
 
 # Env: GATEWAY_API_KEY (without it the spec is skipped, and fails in CI), GATEWAY_BASE_URL,
 # GATEWAY_PROVIDER (mock or ollama); README "OpenAI SDK contract test". `make e2e` runs the

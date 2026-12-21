@@ -597,11 +597,15 @@ workflow does not build it.
 Playwright lives in `web/` (tests in `web/e2e`). It runs against the running stack:
 
 ```sh
-make e2e   # npm ci + playwright test; E2E_BASE_URL overrides http://127.0.0.1:8090
+LLM_PROVIDER=mock docker compose up --build -d
+make e2e   # npm ci + headless Chromium + playwright test; E2E_BASE_URL overrides http://127.0.0.1:8090
 ```
 
-So far there are only API tests (go-api `/health/live` and the OpenAI SDK test below) and
-no browser; Stage 9 adds browser tests for the widget.
+`make e2e` downloads the headless Chromium on the first run. The widget tests
+(`web/e2e/widget.spec.ts`) open `/embed/{site_key}` in it. They need the Compose stack on the
+same machine with `LLM_PROVIDER=mock`, because they upload a document and create a site through
+`docker compose exec`; they delete both afterwards. With another provider they are skipped (they
+fail in CI). The other tests need no browser: go-api `/health/live` and the OpenAI SDK test below.
 
 #### OpenAI SDK contract test
 

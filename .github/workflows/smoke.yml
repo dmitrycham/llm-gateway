@@ -65,7 +65,7 @@ jobs:
           echo "::add-mask::$key"
           echo "GATEWAY_API_KEY=$key" >> "$GITHUB_ENV"
 
-      # API tests only for now, so no browser download (web/playwright.config.ts).
+      # `make e2e` installs the headless Chromium and its system packages itself.
       - name: E2E tests
         run: make e2e
         env:
