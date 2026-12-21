@@ -116,3 +116,23 @@ async def test_crash_exits_1_and_hides_the_message(
     assert f"worker crashed: {described}" in worker.output
     assert SECRET not in worker.output
     assert "Traceback" not in worker.output
+
+
+async def test_worker_with_an_unreachable_collector_starts_and_stops_with_exit_0(
+    tmp_path: Path,
+) -> None:
+    env = clean_environment(
+        AI_SERVICE_DATABASE_URL=UNREACHABLE_URL,
+        OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:1",
+        OTEL_EXPORTER_OTLP_TIMEOUT="1",
+        OTEL_SDK_DISABLED="false",
+        **{ENV_DIR: str(tmp_path)},
+    )
+
+    async with python_process("-m", "ai_service.worker", env=env) as worker:
+        await worker.wait_for_line("trace export on")
+        await worker.wait_for_line("no job handler")
+        worker.send(signal.SIGTERM)
+        assert await worker.wait_for_exit() == 0, worker.output
+
+    assert "Traceback" not in worker.output

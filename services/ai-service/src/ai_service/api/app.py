@@ -27,7 +27,7 @@ from ai_service.documents.upload import DocumentUploader
 from ai_service.gateway.chat import HttpGatewayClient
 from ai_service.gateway.client import GatewayClient
 from ai_service.gateway.http import new_http_client
-from ai_service.telemetry import configure_tracing, flush
+from ai_service.telemetry import configure_tracing, flush, without_exception_text
 from ai_service.worker.handler import Conn
 
 logger = logging.getLogger(__name__)
@@ -175,7 +175,8 @@ def create_app(
     # The ASGI send/receive spans add nothing for these endpoints and would lack request_id.
     FastAPIInstrumentor.instrument_app(
         app,
-        tracer_provider=provider,
+        # An unhandled exception reaches the server span only as its type.
+        tracer_provider=without_exception_text(provider),
         # A comma-separated list of regular expressions.
         excluded_urls="/internal/health/live,/metrics$",
         exclude_spans=["receive", "send"],

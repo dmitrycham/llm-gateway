@@ -648,7 +648,7 @@ GATEWAY_API_KEY=$(make -s dev-key NAME=sdk) GATEWAY_PROVIDER=ollama make sdk-tes
 
 ```sh
 make up-obs        # stack + otel-collector, tempo, prometheus, grafana, with trace export on
-make trace-check   # one traced request: ai-service -> gateway, found in Tempo
+make trace-check   # a traced request and a traced upload, both found in Tempo (see below)
 ```
 
 Grafana: `http://127.0.0.1:3000` (`GRAFANA_HOST_PORT`), anonymous read-only; open
@@ -676,9 +676,10 @@ docker compose exec ai-service python -c \
 ```
 
 In go-api and ai-service, `route` is the method and the pattern of a registered route, or
-`unmatched` for a `404` or `405` of the router. The status `499` means that the client left, or the
-request was cancelled, before a response started. Health probes and `/metrics` itself are not
-counted.
+`unmatched` for a `404` or `405` of the router. The status `499` is used only when the
+handler produced no response. A disconnect that the handler answers keeps that status: `504` in
+go-api for a question, and in ai-service usually `200`, or `400` while the body is being read.
+Health probes and `/metrics` itself are not counted.
 
 `make up-obs` runs
 `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 docker compose --profile observability up --build -d`.
@@ -705,6 +706,13 @@ Tracing modes (standard OpenTelemetry variables, same in Go and Python):
 - `traceparent` is W3C Trace Context only (no baggage). go-api is the public entry
   point: it starts a new trace and links the client's one. ai-service and the gateway's
   `:8081` join the caller's trace.
+- ai-worker joins the trace of the upload through the job row, which stores `traceparent` and
+  the request ID. Each attempt of a job is one span `index job`, also after a retry or a restart
+  of the worker.
+- `make trace-check` finds two traces in Tempo: a readiness request with spans of ai-service and
+  the gateway, and the upload of a small document with spans of ai-service, ai-worker and the
+  gateway. It works without Ollama, because a failed attempt is traced too. It deletes the
+  document at the end.
 - Health probes are traced only when the request carries `traceparent`; `/live` never.
 - Every span carries `request_id`; go-api log lines carry `trace_id`.
 

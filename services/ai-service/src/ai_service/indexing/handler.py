@@ -22,6 +22,7 @@ from ai_service.indexing.chunker import Chunk, chunk_text
 from ai_service.indexing.source import SourceReader, decode_source
 from ai_service.indexing.store import EmbeddingProfile, SourceVersion, StoredChunk
 from ai_service.queue import Job
+from ai_service.request_context import current_request_id
 from ai_service.worker.handler import (
     Activate,
     Conn,
@@ -114,7 +115,9 @@ class IndexingHandler:
     async def _embed(
         self, conn: Conn, job: Job, profile: EmbeddingProfile, batch: Sequence[StoredChunk]
     ) -> None:
-        request_id = str(uuid.uuid4())
+        # The job's ID, shared by all its batches (ADR-001). The HTTP client sends that one
+        # anyway: a new ID per batch would be in this log but never reach the gateway.
+        request_id = current_request_id() or str(uuid.uuid4())
         request = EmbedRequest(
             context=CallContext.with_timeout(
                 job.workspace_id, request_id, self._embedding_timeout_s

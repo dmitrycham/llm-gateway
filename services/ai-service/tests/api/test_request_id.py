@@ -9,8 +9,8 @@ from ai_service.api.request_id import (
     HEADER_REQUEST_ID,
     RequestIdMiddleware,
     get_request_id,
-    is_valid_request_id,
 )
+from ai_service.request_context import is_valid_request_id
 
 UUID_ID = "0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a"
 ULID_ID = "01JDQ8Z6M3K4Y5W6V7T8S9R0QP"

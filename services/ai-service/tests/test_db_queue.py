@@ -54,6 +54,7 @@ pytestmark = [pytest.mark.db, pytest.mark.usefixtures("empty_queue")]
 
 CONFIG = JOB_CONFIG
 WORKER_ID = "test-worker"
+TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 ERROR_CODE = "test_error"
 ERROR_MESSAGE = "something went wrong"
 # Slack for "about now() + delta": the statements of one test run within it.
@@ -336,6 +337,54 @@ async def test_enqueue_rolls_back_with_its_transaction(
     cur = await db.execute("SELECT count(*) FROM ai.ingestion_jobs WHERE id = %s", (job_id,))
     assert await cur.fetchone() == (0,)
     assert await queue.claim(worker, worker_id=WORKER_ID, config=CONFIG) is None
+
+
+@pytest.mark.parametrize(
+    ("traceparent", "request_id"),
+    [
+        (TRACEPARENT, "0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a"),
+        (None, None),
+        # The reader tolerates every value, so the table does too.
+        ("garbage", "not-an-id"),
+    ],
+    ids=["values", "none", "invalid"],
+)
+async def test_the_context_of_a_job_survives_a_retry_and_a_reaper_pass(
+    service: Conn, worker: Conn, db: Conn, traceparent: str | None, request_id: str | None
+) -> None:
+    v = await seed_version(service)
+    async with workspace_transaction(service, v.workspace_id):
+        job_id = await queue.enqueue(
+            service,
+            workspace_id=v.workspace_id,
+            document_id=v.document_id,
+            version_id=v.version_id,
+            config=CONFIG,
+            traceparent=traceparent,
+            request_id=request_id,
+        )
+    expected = (traceparent, request_id)
+
+    first = await claim(worker)
+    assert (first.traceparent, first.request_id) == expected
+    assert await retry(worker, first) == "retry_wait"
+    await make_due(db, job_id)
+
+    second = await claim(worker)
+    assert (second.traceparent, second.request_id) == expected
+    await expire_lease(db, job_id)
+    assert (await queue.reap(worker, config=CONFIG)).retried == 1
+    await make_due(db, job_id)
+
+    third = await claim(worker)
+    assert (third.traceparent, third.request_id) == expected
+
+
+async def test_enqueue_without_a_context_stores_null(service: Conn, db: Conn) -> None:
+    _, job_id = await seed_job(service)
+
+    row = await job_row(db, job_id)
+    assert (row["traceparent"], row["request_id"]) == (None, None)
 
 
 # --- claim -----------------------------------------------------------------------------

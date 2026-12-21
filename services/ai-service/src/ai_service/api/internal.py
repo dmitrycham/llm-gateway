@@ -12,11 +12,8 @@ from pydantic.json_schema import SkipJsonSchema
 
 from ai_service.api.auth import require_service_token
 from ai_service.api.errors import ApiError, Error
-from ai_service.api.request_id import (
-    HEADER_REQUEST_ID,
-    REQUEST_ID_JSON_SCHEMA,
-    is_valid_request_id,
-)
+from ai_service.api.request_id import HEADER_REQUEST_ID, REQUEST_ID_JSON_SCHEMA
+from ai_service.request_context import is_valid_request_id
 
 HEADER_DEADLINE_MS = "X-Request-Deadline-Ms"
 

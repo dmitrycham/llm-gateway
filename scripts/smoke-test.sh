@@ -220,25 +220,33 @@ SQL
   fail "postgres: want schemas ai,app,gateway and 0 dirty migrations, got: $schemas"
 ok "postgres schemas ai, app, gateway; no dirty migrations"
 
-# Uploads the smoke document to ai-service as the workspace in $1, and prints
+# Prints a new "<trace id> <request id>".
+new_trace_context() {
+  docker compose exec -T ai-service python -c \
+    'import secrets, uuid; print(secrets.token_hex(16), uuid.uuid4())'
+}
+
+# Uploads the smoke document to ai-service, in the given trace, and prints
 # "<document id> <version id> <job id> <deduplicated>". The request runs inside the ai-service
 # container, which has the token in its environment, so the token is in no command line and no
 # output.
-upload_document() {
+upload_document() { # workspace id, trace id, request id
   docker compose exec -T ai-service python -c '
-import os, sys, uuid
+import os, secrets, sys
 
 import httpx
 
+workspace_id, trace_id, request_id = sys.argv[1:]
 # About 1200 estimated tokens, so more than one chunk of at most 500.
 lines = ["Paragraph %d of the smoke test document, long enough for several chunks." % n for n in range(66)]
 text = "# Smoke test\n\n" + "\n\n".join(lines) + "\n"
 response = httpx.post(
-    "http://127.0.0.1:8000/internal/v1/workspaces/%s/documents" % sys.argv[1],
+    "http://127.0.0.1:8000/internal/v1/workspaces/%s/documents" % workspace_id,
     headers={
         "Authorization": "Bearer " + os.environ["AI_SERVICE_INTERNAL_API_TOKEN"],
-        "X-Request-ID": str(uuid.uuid4()),
+        "X-Request-ID": request_id,
         "X-Request-Deadline-Ms": "10000",
+        "traceparent": "00-%s-%s-01" % (trace_id, secrets.token_hex(8)),
     },
     data={"title": "Smoke test"},
     files={"file": ("smoke.md", text.encode(), "text/markdown")},
@@ -248,21 +256,24 @@ if response.status_code != 202:
     sys.exit("status %d: %s" % (response.status_code, response.text))
 body = response.json()
 print(body["document_id"], body["version_id"], body["job_id"], body["deduplicated"])
-' "$1"
+' "$1" "$2" "$3"
 }
 
 # 5. ai-service takes an upload, and the worker indexes it: file -> chunks -> embeddings from
-#    the gateway -> active version. Only with the mock provider: Ollama may not run or may not
+#    the gateway -> active version. The upload's trace ID and request ID reach the job row and
+#    the worker's log (ADR-011). Only with the mock provider: Ollama may not run or may not
 #    have the model.
 index_document() {
   local uploaded repeated version_id job_id deduplicated row state error_code active chunks
-  local embedded usage step_deadline
+  local embedded usage step_deadline context trace_id request_id started worker_log
 
   # From here on, cleanup deletes the files and the rows.
   workspace_id="$(docker compose exec -T ai-service python -c 'import uuid; print(uuid.uuid4())')" ||
     fail "indexing: could not create a workspace id"
 
-  uploaded="$(upload_document "$workspace_id")" ||
+  context="$(new_trace_context)" || fail "indexing: could not create a trace id"
+  read -r trace_id request_id <<<"$context"
+  uploaded="$(upload_document "$workspace_id" "$trace_id" "$request_id")" ||
     fail "indexing: the upload failed (docker compose logs ai-service)"
   read -r smoke_document version_id job_id deduplicated <<<"$uploaded"
   smoke_version="$version_id"
@@ -309,8 +320,23 @@ SQL
     fail "indexing: $embedded of $chunks chunks have exactly one embedding of 768 dimensions"
   ok "ai-worker indexed a document: $chunks chunks, each with an embedding"
 
-  # The same content again: the same three ids, and nothing new to index.
-  repeated="$(upload_document "$workspace_id")" ||
+  row="$(psql_admin -v job="$job_id" \
+    <<<"SELECT request_id, traceparent FROM ai.ingestion_jobs WHERE id = :'job';")" ||
+    fail "indexing: could not read the trace context of the job"
+  [[ "$row" == "$request_id|00-$trace_id-"* ]] ||
+    fail "indexing: want request $request_id and trace $trace_id in the job row, got '$row'"
+  # Into a variable first: with pipefail, grep -q could end docker compose with SIGPIPE.
+  worker_log="$(docker compose logs --no-log-prefix ai-worker)" ||
+    fail "indexing: could not read the log of ai-worker"
+  started="job $job_id: started: request $request_id, trace $trace_id,"
+  grep -qF "$started" <<<"$worker_log" ||
+    fail "indexing: the log of ai-worker has no line with '$started'"
+  ok "ai-worker continued the trace and the request ID of the upload"
+
+  # The same content again, in another trace: the same three ids, and nothing new to index.
+  context="$(new_trace_context)" || fail "indexing: could not create a trace id"
+  read -r trace_id request_id <<<"$context"
+  repeated="$(upload_document "$workspace_id" "$trace_id" "$request_id")" ||
     fail "indexing: the repeated upload failed (docker compose logs ai-service)"
   [[ "$repeated" == "${uploaded% *} True" ]] ||
     fail "indexing: want '${uploaded% *} True' from the repeated upload, got '$repeated'"

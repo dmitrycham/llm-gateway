@@ -18,6 +18,7 @@ from typing import Any, Final
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from opentelemetry.sdk.trace import TracerProvider
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from pydantic import SecretStr
@@ -748,3 +749,53 @@ async def test_the_endpoint_accepts_an_upload_and_repeats_it_safely(
     assert again.status_code == 202
     assert again.json() == {**first.json(), "deduplicated": True}
     assert len(await versions_of(service, ws)) == 1
+
+
+# --- The context of the upload (LGW-76) ------------------------------------------------
+
+
+async def test_an_upload_through_the_app_stores_its_trace_and_request_id_in_the_job(
+    pool: AsyncConnectionPool[Conn],
+    database_settings: DatabaseSettings,
+    db: Conn,
+    root: Path,
+    ws: uuid.UUID,
+) -> None:
+    token = "db-test-token"  # noqa: S105
+
+    async def passing() -> bool:
+        return True
+
+    settings = Settings(
+        database_url=database_settings.url, documents_dir=root, internal_api_token=SecretStr(token)
+    )
+    app = create_app(
+        settings,
+        ReadinessChecks(postgres=passing, gateway=passing),
+        TracerProvider(),
+        pool=pool,
+    )
+    trace_id = uuid.uuid4().hex
+    request_id = str(uuid.uuid4())
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            f"/internal/v1/workspaces/{ws}/documents",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Request-ID": request_id,
+                "X-Request-Deadline-Ms": "20000",
+                "traceparent": f"00-{trace_id}-00f067aa0ba902b7-01",
+            },
+            files={"file": ("notes.md", TEXT, "text/markdown")},
+            data={"title": "Notes"},
+        )
+
+    assert response.status_code == 202, response.text
+    cur = await db.execute(
+        "SELECT traceparent, request_id FROM ai.ingestion_jobs WHERE workspace_id = %s", (ws,)
+    )
+    ((traceparent, stored_request_id),) = await cur.fetchall()
+    assert traceparent.startswith(f"00-{trace_id}-")
+    assert stored_request_id == request_id

@@ -77,8 +77,9 @@ yet.
 - `route` is the method and the full path template, for example
   `POST /internal/v1/workspaces/{workspace_id}/documents`, or `unmatched` when the router answers
   `404` or `405`. IDs and unknown methods never become a label.
-- `status` is the HTTP status. `499` means that the client left, or the request was cancelled,
-  before a response started.
+- `status` is the HTTP status. `499` is used only when the handler produced no response,
+  because the client left or the request was cancelled. A disconnect that the handler answers keeps
+  that status: usually `200`, or `400` while the body is being read.
 - Health probes and `/metrics` itself are not counted, and `/metrics` is never traced.
 
 ## Uploading documents
@@ -265,6 +266,11 @@ an expired lease sends it to `retry_wait` with an exponential backoff and then b
 that is still `pending` or `indexing`). At most one job per version is active at a time,
 so a failed version is retried by enqueueing a new job.
 
+The columns `traceparent` and `request_id` hold the context of the transaction that created the
+job ([ADR-011](../../docs/decisions/011-observability-otel-prometheus-grafana.md)). An upload
+writes both. A retry and the reaper keep them, so every attempt continues the upload's trace. They
+are `NULL` for jobs from before migration 000005.
+
 The table is not under RLS: a worker claims the next job of any workspace, then works on
 the search tables in `workspace_transaction(conn, job.workspace_id)`.
 
@@ -335,6 +341,17 @@ completes the job, after `complete`, so a handler cannot get the lock order wron
 **Errors.** An exception message can quote the document, so it never reaches
 `error_message` or the log. A job error is a `JobErrorCode` with a fixed text, and the log
 gets only the exception types and code positions (`describe_exception`).
+
+**Tracing.** Each attempt of a job is one span `index job` of the service `ai-worker`, a child of
+the upload's span; the gateway calls are its children. Without a valid stored `traceparent` the
+attempt starts a new trace, and without a valid `request_id` it gets a new UUID. All gateway
+calls of a job share its request ID, which is also on every span of the job and, next to the
+trace ID, in the "started" log line. `job.status` on the span is the new status of the job,
+`lease_lost`, or `unknown` when the end could not be written; the span's error description is an
+error code. The span of a failed gateway call, and in ai-service the server span of a request with
+an unhandled exception, has only the exception's type, never its message.
+Claims, heartbeats and the reaper create no spans. The `OTEL_*` variables work as in ai-service
+(root README, "Observability").
 
 **Health.** The worker has no HTTP listener. `python -m ai_service.worker.health live`
 passes while the event loop runs, and `... ready` while the last reaper pass reached the
