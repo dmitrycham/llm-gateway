@@ -153,12 +153,19 @@ func (c *Client) Generate(ctx context.Context, q Request) (Answer, error) {
 }
 
 // callError maps a failed exchange: the deadline, a gone client, or no usable answer.
+// The context decides, not err: the dialer's own timeout matches context.DeadlineExceeded too.
 func callError(ctx context.Context, err error) error {
+	// Read once: a deadline that fires between two reads would look like a canceled request.
+	ctxErr := ctx.Err()
 	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(ctxErr, context.DeadlineExceeded):
 		return ErrDeadline
-	case ctx.Err() != nil:
+	case ctxErr != nil:
 		return ErrCanceled
+	}
+	// A network operation with the same deadline can fail just before the context's timer fires.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return ErrDeadline
 	}
 	var transport *url.Error
 	if errors.As(err, &transport) {

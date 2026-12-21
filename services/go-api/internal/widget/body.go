@@ -17,7 +17,9 @@ import (
 // Limits of the bodies.
 const (
 	maxSessionBody = 8 << 10
-	maxMessageBody = 16 << 10
+	// maxMessageBody leaves room for a client that escapes every code point: a surrogate pair
+	// (\ud83d\ude00) takes 12 bytes, so maxMessageLength code points need about 24 KB.
+	maxMessageBody = 32 << 10
 	// maxMessageLength is in Unicode code points (spec §9.2).
 	maxMessageLength = 2000
 	maxHumanToken    = 4096

@@ -7,16 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
@@ -279,6 +282,11 @@ func TestAskQuestionLimit(t *testing.T) {
 
 func TestAskValidation(t *testing.T) {
 	long := strings.Repeat("é", 2000)
+	// padded is a short valid message followed by white space, size bytes in all.
+	padded := func(size int) string {
+		body := `{"message":"a"}`
+		return body + strings.Repeat(" ", size-len(body))
+	}
 	cases := []struct {
 		name, body string
 		status     int
@@ -300,7 +308,10 @@ func TestAskValidation(t *testing.T) {
 		{"2000 multi-byte characters", `{"message":"` + long + `"}`, 200, "", ""},
 		{"2000 four-byte characters", `{"message":"` + strings.Repeat("\U0001F600", 2000) + `"}`, 200, "", ""},
 		{"2001 characters", `{"message":"` + long + `a"}`, 413, "message_too_long", ""},
-		{"body over 16 KiB", `{"message":"a"}` + strings.Repeat(" ", 16<<10), 413, "message_too_long", ""},
+		{"2000 escaped surrogate pairs", `{"message":"` + escapedEmoji(2000) + `"}`, 200, "", ""},
+		{"2001 escaped surrogate pairs", `{"message":"` + escapedEmoji(2001) + `"}`, 413, "message_too_long", ""},
+		{"body of 32 KiB", padded(32 << 10), 200, "", ""},
+		{"body over 32 KiB", padded(32<<10 + 1), 413, "message_too_long", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -308,6 +319,9 @@ func TestAskValidation(t *testing.T) {
 			rep := do(t.Context(), t, h.handler, http.MethodPost, h.messagesPath(), askHeader(key), tc.body)
 			if rep.code != tc.status || rep.errorCode() != tc.code {
 				t.Fatalf("got %d %s, want %d %q", rep.code, rep.raw, tc.status, tc.code)
+			}
+			if tc.code == "message_too_long" && rep.details()["max_length"] != float64(2000) {
+				t.Errorf("details = %v, want max_length 2000", rep.details())
 			}
 			if tc.path != "" {
 				fields, _ := rep.details()["fields"].([]any)
@@ -325,6 +339,32 @@ func TestAskValidation(t *testing.T) {
 				t.Error("the answer echoes a field name of the client")
 			}
 		})
+	}
+}
+
+// escapedEmoji is n emoji as a client that escapes non-ASCII text sends them: 12 bytes each.
+func escapedEmoji(n int) string {
+	return strings.Repeat(`\ud83d\ude00`, n)
+}
+
+// The longest message of the contract in its longest encoding reaches ai-service decoded.
+func TestAskAcceptsAFullyEscapedMessage(t *testing.T) {
+	body := `{"message":"` + escapedEmoji(2000) + `"}`
+	if len(body) != 24014 {
+		t.Fatalf("body has %d bytes, want 24014", len(body))
+	}
+	h := newHarness(t, defaultConfig)
+	rep := do(t.Context(), t, h.handler, http.MethodPost, h.messagesPath(), askHeader(key), body)
+	if rep.code != 200 {
+		t.Fatalf("got %d %s", rep.code, rep.raw)
+	}
+	want := strings.Repeat("\U0001F600", 2000)
+	calls := h.ai.requests()
+	if len(calls) != 1 || calls[0].body["message"] != want {
+		t.Fatalf("ai-service did not get the 2000 decoded emoji in one call: %d calls", len(calls))
+	}
+	if h.only().content != want {
+		t.Error("the stored message is not the decoded one")
 	}
 }
 
@@ -638,6 +678,56 @@ func TestAskStoresAnswerAfterClientLeft(t *testing.T) {
 	if len(all) != 1 || all[0].q.Status != store.StatusCompleted || all[0].q.Answer == nil {
 		t.Errorf("stored %+v", all)
 	}
+}
+
+// A connection that times out is not the deadline of the question, although the error of the
+// dialer matches context.DeadlineExceeded.
+func TestAskDialTimeout(t *testing.T) {
+	// The deadline of this dialer is in the past: it times out at once, without a network.
+	expired := &net.Dialer{Deadline: time.Unix(1, 0)}
+	var dials atomic.Int32
+	ai, err := aiservice.New("http://ai-service:8000", "ai-token", 50*time.Millisecond, &http.Client{
+		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			dials.Add(1)
+			conn, err := expired.DialContext(ctx, "tcp", "127.0.0.1:1")
+			if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				t.Errorf("dial error = %v, context error = %v: not the case under test", err, ctx.Err())
+			}
+			return conn, err
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, logs := newFakeStore(), &syncBuffer{}
+	session := db.addSession(testToken, false)
+	logger := logging.New(logs, slog.LevelDebug)
+	router := server.NewRouter(logger, widget.New(db, ai, defaultConfig, logger).Routes)
+	path := "/api/v1/sessions/" + session.ID.String() + "/messages"
+
+	rep := do(t.Context(), t, router, http.MethodPost, path, askHeader(key), messageBody(question))
+	if rep.code != 503 || rep.errorCode() != "dependency_unavailable" || rep.errorObject()["retryable"] != true ||
+		rep.details()["dependency"] != "ai-service" {
+		t.Fatalf("got %d %s", rep.code, rep.raw)
+	}
+	if _, ok := rep.details()["message_id"]; ok {
+		t.Errorf("details = %v, want no message_id", rep.details())
+	}
+	if n := dials.Load(); n != 1 {
+		t.Errorf("%d dials, want 1", n)
+	}
+	all := db.snapshot()
+	if len(all) != 1 {
+		t.Fatalf("%d questions stored, want 1", len(all))
+	}
+	want := store.Failure{Code: "dependency_unavailable", Retryable: true, Status: 503}
+	if q := all[0].q; q.Status != store.StatusFailed || q.Failure == nil || *q.Failure != want {
+		t.Errorf("stored %+v", q)
+	}
+	if !strings.Contains(logs.String(), `"outcome":"dependency_unavailable"`) {
+		t.Errorf("log lacks the outcome: %s", logs.String())
+	}
+	assertNoMarkers(t, logs.String())
 }
 
 func TestAskHoldsNoConnectionDuringTheCall(t *testing.T) {

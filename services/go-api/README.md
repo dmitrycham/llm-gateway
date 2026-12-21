@@ -74,7 +74,7 @@ succeed; the messages of `ai-service` are never passed on.
 | `503 provider_unavailable` | `503`, its `retryable` and `Retry-After` | failed, its `retryable` |
 | `503 dependency_unavailable` | `503`, its `retryable` and `Retry-After`, `details.dependency: ai-service` | failed, its `retryable` |
 | `504 timeout`, or our own deadline | `504` with `details.message_id` | failed, `timeout`, retryable |
-| No connection, or an unreadable answer | `503 dependency_unavailable`, `details.dependency: ai-service`, retryable | failed, retryable |
+| No connection (a connection timeout included), or an unreadable answer | `503 dependency_unavailable`, `details.dependency: ai-service`, retryable | failed, retryable |
 | Anything else (`400`, `401`, `413`, `422 validation_failed`, `500`) | `500 internal_error`, not retryable, logged as an error | failed, final |
 
 ### Limits of this version
