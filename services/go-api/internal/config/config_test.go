@@ -32,6 +32,8 @@ func TestLoadDefaults(t *testing.T) {
 		SessionTTL:         24 * time.Hour,
 		HistoryMaxMessages: 6,
 		AdminSessionTTL:    8 * time.Hour,
+		UploadMaxBytes:     10485760,
+		UploadDeadline:     60 * time.Second,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -56,6 +58,8 @@ func TestLoadOverrides(t *testing.T) {
 		"GO_API_HISTORY_MAX_MESSAGES": "0",
 		"GO_API_ADMIN_SESSION_TTL":    "90m",
 		"GO_API_ADMIN_UI_ORIGIN":      "https://admin.example.org",
+		"GO_API_UPLOAD_MAX_BYTES":     "2048",
+		"GO_API_UPLOAD_DEADLINE":      "90s",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -77,6 +81,8 @@ func TestLoadOverrides(t *testing.T) {
 		HistoryMaxMessages: 0,
 		AdminSessionTTL:    90 * time.Minute,
 		AdminUIOrigin:      "https://admin.example.org",
+		UploadMaxBytes:     2048,
+		UploadDeadline:     90 * time.Second,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -160,6 +166,21 @@ func TestLoadInvalid(t *testing.T) {
 		"origin with an empty port":   {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org:"},
 		"origin with port 0":          {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org:0"},
 		"origin with port over 65535": {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org:65536"},
+		"origin with the https port":  {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org:443"},
+		"origin with the http port":   {"GO_API_ADMIN_UI_ORIGIN": "http://admin.example.org:80"},
+		"origin with port 0443":       {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org:0443"},
+		"origin with port 08080":      {"GO_API_ADMIN_UI_ORIGIN": "http://admin.example.org:08080"},
+
+		"upload size zero":          {"GO_API_UPLOAD_MAX_BYTES": "0"},
+		"upload size negative":      {"GO_API_UPLOAD_MAX_BYTES": "-1"},
+		"upload size too big":       {"GO_API_UPLOAD_MAX_BYTES": "104857601"},
+		"upload size with a unit":   {"GO_API_UPLOAD_MAX_BYTES": "10MB"},
+		"upload deadline too short": {"GO_API_UPLOAD_DEADLINE": "4999ms"},
+		"upload deadline too long":  {"GO_API_UPLOAD_DEADLINE": "5m1s"},
+		"upload deadline no unit":   {"GO_API_UPLOAD_DEADLINE": "60"},
+		"margin equal to the upload deadline": {
+			"GO_API_DEADLINE_MARGIN": "10s", "GO_API_UPLOAD_DEADLINE": "10s",
+		},
 	}
 	for name, vars := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -181,10 +202,12 @@ func TestLoadBoundsAreValid(t *testing.T) {
 		"lowest": {
 			"GO_API_DB_MAX_CONNS": "1", "GO_API_MESSAGE_DEADLINE": "5s", "GO_API_DEADLINE_MARGIN": "0s",
 			"GO_API_SESSION_TTL": "1m", "GO_API_HISTORY_MAX_MESSAGES": "0", "GO_API_ADMIN_SESSION_TTL": "5m",
+			"GO_API_UPLOAD_MAX_BYTES": "1", "GO_API_UPLOAD_DEADLINE": "5s",
 		},
 		"highest": {
 			"GO_API_DB_MAX_CONNS": "100", "GO_API_MESSAGE_DEADLINE": "5m", "GO_API_DEADLINE_MARGIN": "4m59s",
 			"GO_API_SESSION_TTL": "720h", "GO_API_HISTORY_MAX_MESSAGES": "20", "GO_API_ADMIN_SESSION_TTL": "168h",
+			"GO_API_UPLOAD_MAX_BYTES": "104857600", "GO_API_UPLOAD_DEADLINE": "5m",
 		},
 	}
 	for name, vars := range cases {
@@ -199,6 +222,7 @@ func TestLoadBoundsAreValid(t *testing.T) {
 func TestAdminUIOrigin(t *testing.T) {
 	for _, origin := range []string{
 		"", "https://admin.example.org", "http://localhost:5173", "http://127.0.0.1:8091", "http://admin:65535",
+		"http://admin.example.org:443", "https://admin.example.org:80", "https://admin.example.org:8443",
 	} {
 		t.Run(origin, func(t *testing.T) {
 			cfg, err := config.Load(env(map[string]string{"GO_API_ADMIN_UI_ORIGIN": origin}))

@@ -45,6 +45,22 @@ func TestWrite(t *testing.T) {
 			"origin", apierror.New(403, apierror.CodeOriginNotAllowed, false),
 			403, "origin_not_allowed", "Requests from this origin are not allowed", "",
 		},
+		{
+			"forbidden", apierror.New(403, apierror.CodeForbidden, false),
+			403, "forbidden", "Your role does not allow this operation", "",
+		},
+		{
+			"file too large", apierror.New(413, apierror.CodeFileTooLarge, false),
+			413, "file_too_large", "The file exceeds the maximum size", "",
+		},
+		{
+			"file type", apierror.New(422, apierror.CodeUnsupportedFileType, false),
+			422, "unsupported_file_type", "This file type is not supported", "",
+		},
+		{
+			"jobs", apierror.New(429, apierror.CodeTooManyJobs, true),
+			429, "too_many_jobs", "The workspace has too many active indexing jobs", "",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

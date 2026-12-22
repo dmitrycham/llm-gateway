@@ -33,7 +33,7 @@ func randomEmail() string {
 func (f *fixture) admin(t *testing.T) (id uuid.UUID, email string) {
 	t.Helper()
 	email = randomEmail()
-	id, err := f.db.CreateAdmin(t.Context(), email, "hash-"+email, f.workspace)
+	id, err := f.db.CreateAdmin(t.Context(), email, "hash-"+email, f.workspace, store.RoleOwner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestCreateAdmin(t *testing.T) {
 	}
 
 	t.Run("taken email", func(t *testing.T) {
-		other, err := f.db.CreateAdmin(ctx, email, "h", f.workspace)
+		other, err := f.db.CreateAdmin(ctx, email, "h", f.workspace, store.RoleOwner)
 		if !errors.Is(err, store.ErrEmailTaken) || other != uuid.Nil {
 			t.Fatalf("CreateAdmin() = %v, %v; want ErrEmailTaken", other, err)
 		}
@@ -116,7 +116,7 @@ func TestCreateAdmin(t *testing.T) {
 	for name, workspace := range map[string]uuid.UUID{"unknown": uuid.New(), "deleted": deleted} {
 		t.Run(name+" workspace", func(t *testing.T) {
 			newEmail := randomEmail()
-			if _, err := f.db.CreateAdmin(ctx, newEmail, "h", workspace); !errors.Is(err, store.ErrWorkspaceNotFound) {
+			if _, err := f.db.CreateAdmin(ctx, newEmail, "h", workspace, store.RoleOwner); !errors.Is(err, store.ErrWorkspaceNotFound) {
 				t.Fatalf("CreateAdmin() = %v, want ErrWorkspaceNotFound", err)
 			}
 			if n := f.rows(t, `SELECT count(*) FROM app.users WHERE email = $1`, newEmail); n != 0 {
@@ -225,7 +225,7 @@ func TestDisabledAdmin(t *testing.T) {
 	if _, err := f.db.AdminSessionByTokenHash(ctx, hash); !errors.Is(err, store.ErrAdminSessionNotFound) {
 		t.Errorf("AdminSessionByTokenHash() = %v", err)
 	}
-	if _, err := f.db.CreateAdmin(ctx, email, "h", f.workspace); !errors.Is(err, store.ErrEmailTaken) {
+	if _, err := f.db.CreateAdmin(ctx, email, "h", f.workspace, store.RoleOwner); !errors.Is(err, store.ErrEmailTaken) {
 		t.Errorf("the email of a disabled user is free: %v", err)
 	}
 }

@@ -22,7 +22,8 @@ in the request context and added as `request_id` to every log line written with 
 context. Logs are JSON on stdout, one access-log line per request (`aborted: true` when a
 response was cut off).
 
-The whole request, body included, must arrive within 15 seconds (`ReadTimeout`).
+The whole request, body included, must arrive within 15 seconds (`ReadTimeout`). Only a document
+upload has longer: `GO_API_UPLOAD_DEADLINE`.
 
 On SIGTERM or Ctrl-C the public listener closes at once, so new connections are refused, and
 in-flight requests get `GO_API_SHUTDOWN_TIMEOUT` to finish. After that the remaining
@@ -45,6 +46,7 @@ the process exits with code 1.
 | `POST /api/v1/auth/login` | Logs an administrator in: sets the `admin_session` cookie and returns the CSRF token |
 | `GET /api/v1/auth/session` | The current admin session, with the same CSRF token |
 | `POST /api/v1/auth/logout` | Ends the admin session. Needs `X-CSRF-Token` |
+| `POST /api/v1/workspaces/{workspace_id}/documents` | Uploads a document and queues its indexing. Needs the admin session, `X-CSRF-Token` and the role `owner` or `editor` |
 
 The guest session routes need `Authorization: Bearer <session token>`. The database keeps only the
 SHA-256 of the token.
@@ -139,13 +141,23 @@ Create one in a workspace that exists (`make seed` prints the ID of the demo one
 the repository:
 
 ```sh
-make create-admin EMAIL=admin@example.org WORKSPACE_ID=<uuid>
+make create-admin EMAIL=admin@example.org WORKSPACE_ID=<uuid>               # an owner
+make create-admin EMAIL=editor@example.org WORKSPACE_ID=<uuid> ROLE=editor
 ```
 
-It runs `go-api create-admin` in the container. The new user is `owner` of the workspace. The
-password is generated and goes to stdout alone, once: a typed one would stay in the shell history.
-An email that is taken, or a workspace that is unknown or deleted, is an error, and nothing is
-stored.
+It runs `go-api create-admin` in the container. `--role` is `owner` (the default) or `editor`; see
+"Roles" below. The password is generated and goes to stdout alone, once: a typed one would stay in
+the shell history. An email that is taken, or a workspace that is unknown or deleted, is an error,
+and nothing is stored.
+
+When the password could not be printed, the administrator exists all the same, and the error gives
+the `user_id`. Delete that user, then create it again:
+
+```sh
+docker compose exec -T postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+DELETE FROM app.users WHERE id = '<user_id>';
+SQL
+```
 
 - **Password**: the database keeps a PBKDF2-HMAC-SHA256 hash with 600,000 iterations. The stored
   text names both, so they can change later without breaking old hashes.
@@ -178,6 +190,98 @@ Limits of the login in this version:
 - There is no password change or reset, and no command to disable a user.
 - There are no CORS headers, so an admin UI on another origin cannot read the answers.
 - To try the login in Swagger UI (`api-docs`), set `GO_API_ADMIN_UI_ORIGIN=http://127.0.0.1:8091`.
+
+#### Roles
+
+The role belongs to the membership, so a user can have different ones in different workspaces. The
+matrix of spec FR-02 is in `internal/permission`. Only uploading has a route yet.
+
+| Operation | `owner` | `editor` |
+|-----------|---------|----------|
+| See documents | yes | yes |
+| Upload and reindex documents | yes | yes |
+| Delete documents | yes | no |
+| See usage and budgets | yes | no |
+| Change the budgets and limits of the sites | yes | no |
+| Change the embedding profile | yes | no |
+| Manage members and sites | yes | no |
+| Manage webhooks | yes | no |
+
+A route of a workspace checks the session (`401`), the CSRF token (`403 csrf_failed`), the form of
+the workspace ID (`400`), the membership (`404`) and the role (`403 forbidden`), in this order and
+before it reads the body. A workspace of somebody else, an unknown one and a deleted one give the
+same `404`. The memberships are read from the database for every request, so a removed member loses
+access at once.
+
+#### Audit log
+
+`app.audit_log` has one row per operation: the workspace, the user, the action, its target and the
+request ID. It holds only IDs, never an email, a title or a file name.
+
+| Action | Target | When |
+|--------|--------|------|
+| `document.uploaded` | `document` | Every `202` of an upload, also a deduplicated one |
+| `admin.created` | `user` | `create-admin`, in the same transaction. Without a user and a request ID |
+
+- The table is append-only: `app_service` may only add and read rows, and triggers stop the owner of
+  the table too, except with DDL.
+- It has no foreign keys, so its rows outlive the users and workspaces that they name.
+- No endpoint reads it yet.
+
+### Documents
+
+`POST /api/v1/workspaces/{workspace_id}/documents` takes `multipart/form-data`:
+
+| Field | |
+|-------|---|
+| `file` | Required. One UTF-8 text file (Markdown, plain text) of at most `GO_API_UPLOAD_MAX_BYTES` |
+| `title` | 1 to 200 characters, not blank. Without it, the file name without its directories, cut to 200 characters |
+| `document_id` | The document that gets a new version. Without it, a new document is created |
+
+The answer is `202` with `document_id`, `version_id`, `job_id` and `deduplicated`; the indexing runs
+later. The same content again gives the same IDs with `deduplicated: true`, so repeating an upload is
+safe ([details](../ai-service/README.md#uploading-documents)). A `curl` example is in the root README.
+
+go-api refuses a form with these answers. A `422` names all broken fields in `details.fields`, never
+their values.
+
+| Problem | Answer |
+|---------|--------|
+| `Idempotency-Key` is set | `400 invalid_request`, `details.header` |
+| Not multipart, incomplete, or not complete before the deadline | `400 invalid_request`, `details.parameter: body` |
+| The file, or the body as a whole, is too large | `413 file_too_large`, `details.limit: file` and `max_bytes` |
+| No file or several, an invalid `title` or `document_id`, a field that is unknown or sent twice | `422 validation_failed` |
+| The temporary file cannot be written | `500 internal_error` |
+
+Errors of `ai-service` become these answers:
+
+| ai-service | Answer |
+|------------|--------|
+| `404 not_found` | `404 not_found`: the workspace has no such `document_id` |
+| `413 file_too_large` | `413 file_too_large`, `details.limit: file`: its limit is lower than ours |
+| `422 unsupported_file_type` | `422 unsupported_file_type` |
+| `422 validation_failed` | `422 validation_failed` for `file`: it has no text |
+| `429 too_many_jobs` | `429 too_many_jobs`, retryable, its `Retry-After` |
+| `503`, `504`, our own deadline, no connection or an unreadable answer | `503 dependency_unavailable`, `details.dependency: ai-service`, retryable |
+| Anything else | `500 internal_error`, logged as an error |
+
+- The file is read completely before `ai-service` gets it. Up to 1 MiB of it stays in memory, and a
+  larger one goes to a temporary file, which is removed at the end.
+- From then on the upload goes on even when the client leaves.
+- The audit row is written after `ai-service` has accepted the file. If that fails, the answer is
+  `503`, `details.dependency: postgres`, retryable: a retry gets the same IDs and writes the row.
+- Each upload writes one log line (`document upload`) with its outcome, IDs, size and latency, never
+  the title, the file name or the content.
+
+Limits of the upload in this version:
+
+- `Idempotency-Key` is refused, although the contract has it as optional.
+- There is no storage limit of a workspace (200 MB) yet.
+- A PDF is `422 unsupported_file_type` until Stage 6.
+- If go-api dies after `ai-service` has accepted a file and before the audit row is written, the
+  upload has no row.
+- A file over 1 MiB needs a writable temporary directory. The Helm chart does not give go-api one yet
+  (`readOnlyRootFilesystem`).
 
 ### Limits of this version
 
@@ -214,17 +318,22 @@ Settings come from environment variables only:
 | `GO_API_SESSION_TTL`          | `24h`                    | Lifetime of a guest session, 1m to 720h               |
 | `GO_API_HISTORY_MAX_MESSAGES` | `6`                      | Previous messages sent to ai-service, 0 to 20         |
 | `GO_API_ADMIN_SESSION_TTL`    | `8h`                     | Lifetime of an admin session, 5m to 168h. It is not extended by use |
-| `GO_API_ADMIN_UI_ORIGIN`      | unset                    | The origin of the admin UI (`ADMIN_UI_ORIGIN` in `public.yaml`), for example `https://admin.example.org`. `http` or `https`, a lowercase host, an optional port, no path and no `/` at the end |
+| `GO_API_ADMIN_UI_ORIGIN`      | unset                    | The origin of the admin UI (`ADMIN_UI_ORIGIN` in `public.yaml`), for example `https://admin.example.org`. `http` or `https`, a lowercase host, no path and no `/` at the end. A port only if it is not the default one (`443`, `80`): browsers leave that out |
+| `GO_API_UPLOAD_MAX_BYTES`     | `10485760`               | Largest file of an upload, 1 to 104857600             |
+| `GO_API_UPLOAD_DEADLINE`      | `60s`                    | Handler deadline of an upload, reading the file included, 5s to 5m; above `GO_API_DEADLINE_MARGIN` |
 
 - An invalid value stops the service at startup with an error that names the variable. The
   errors never quote the database URL, the URL of ai-service or the token.
 - Without `GO_API_DATABASE_URL` or `GO_API_AI_SERVICE_TOKEN` go-api starts, and the widget routes
   answer `503 dependency_unavailable`. Without the database URL, the admin routes and
-  `/health/ready` are `503` too. The admin routes do not need ai-service.
+  `/health/ready` are `503` too. Of the admin routes, only the upload needs ai-service.
 - `GO_API_HISTORY_MAX_MESSAGES` must not exceed `AI_SERVICE_HISTORY_MAX_MESSAGES` of ai-service
   (default 6). ai-service refuses a longer history, so every follow-up question would fail.
 - In the same way, `GO_API_MESSAGE_DEADLINE` minus the margin must not exceed
-  `AI_SERVICE_MAX_DEADLINE_MS` (default 60 s), or ai-service refuses every question.
+  `AI_SERVICE_MAX_DEADLINE_MS` (default 60 s), or ai-service refuses every question. The same is
+  true for `GO_API_UPLOAD_DEADLINE` and uploads.
+- `GO_API_UPLOAD_MAX_BYTES` must not exceed `AI_SERVICE_UPLOAD_MAX_BYTES` (default 10 MiB), or
+  ai-service refuses the files between the two.
 
 ## Database
 

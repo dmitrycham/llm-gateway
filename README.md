@@ -81,7 +81,7 @@ make smoke                    # scripts/smoke-test.sh
 
 | Service      | Host address                        | Notes                                    |
 |--------------|-------------------------------------|------------------------------------------|
-| `go-api`     | `http://127.0.0.1:8090/health/ready` | Public API: guest sessions, questions, administrator login |
+| `go-api`     | `http://127.0.0.1:8090/health/ready` | Public API: guest sessions, questions, administrator login, document upload |
 | `postgres`   | `127.0.0.1:5432`                    | PostgreSQL 18 + pgvector                 |
 | `gateway`    | `http://127.0.0.1:8080`             | OpenAI-compatible API; needs an API key  |
 | `ai-service` | not published                       | Internal API (`internal-ai.yaml`): document uploads and answers with citations |
@@ -98,8 +98,8 @@ make smoke                    # scripts/smoke-test.sh
 - `make seed` creates the demo workspace and its site (`site_key` `demo`) and prints their IDs.
   A second run creates nothing and prints the same IDs.
 - `make create-admin EMAIL=<email> WORKSPACE_ID=<uuid>` creates an administrator as the owner of a
-  workspace, for example the one that `make seed` prints. The generated password is printed once;
-  only its hash is stored. Login, cookie and limits:
+  workspace, for example the one that `make seed` prints; with `ROLE=editor`, as an editor. The
+  generated password is printed once; only its hash is stored. Login, cookie, roles and limits:
   [administrators](services/go-api/README.md#administrators).
 - `make test-db` runs the DB tests of the gateway, `go-api` and `ai-service` against the
   running stack. It rolls the `app`, `gateway` and `ai` migrations down and up first, so it
@@ -142,13 +142,25 @@ make smoke                    # scripts/smoke-test.sh
   (`GATEWAY_GENERATE_MODEL`). With the `mock` provider, `make smoke` asks a question about its
   document. Details: [answers](services/ai-service/README.md#answering-questions).
 - Ask a question through `go-api`, as the widget does: create a guest session, ask, read the
-  history. The answer comes from the documents of the site's workspace (`make seed` prints its
-  ID), so upload one there first. To ask in a browser instead, open
-  `http://127.0.0.1:8090/embed/demo` after `make seed` and the upload.
+  history. The answer comes from the documents of the site's workspace, so an administrator uploads
+  one there first. To ask in a browser instead, open `http://127.0.0.1:8090/embed/demo` after the
+  upload.
 
   ```sh
-  make seed
   API=http://127.0.0.1:8090/api/v1
+  WORKSPACE=$(make -s seed | sed -n 's/^workspace_id=\([^ ]*\).*/\1/p')
+
+  # Upload a document. These variables hold secrets: do not print them.
+  EMAIL=admin@example.org
+  PASSWORD=$(make -s create-admin EMAIL="$EMAIL" WORKSPACE_ID="$WORKSPACE")
+  LOGIN=$(curl -sS -i "$API/auth/login" -H 'Content-Type: application/json' \
+    -d @- <<<"{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}")
+  COOKIE=$(sed -n 's/^[Ss]et-[Cc]ookie: \(admin_session=[^;]*\);.*/\1/p' <<<"$LOGIN")
+  CSRF=$(sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p' <<<"$LOGIN")
+  curl -sS "$API/workspaces/$WORKSPACE/documents" \
+    -H "Cookie: $COOKIE" -H "X-CSRF-Token: $CSRF" -F file=@returns.md
+
+  # Ask, once the document is indexed (a few seconds).
   SESSION=$(curl -sS -X POST "$API/sites/demo/sessions")   # holds the token: do not print it
   ID=$(sed -n 's/.*"session_id":"\([^"]*\)".*/\1/p' <<<"$SESSION")
   TOKEN=$(sed -n 's/.*"session_token":"\([^"]*\)".*/\1/p' <<<"$SESSION")

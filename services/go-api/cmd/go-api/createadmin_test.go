@@ -41,6 +41,9 @@ func TestCreateAdminRejectsBadArgs(t *testing.T) {
 		"extra argument":       {append(append([]string{}, both...), "SECRETMARKER"), "unexpected arguments"},
 		"password flag":        {[]string{"--password", "SECRETMARKER"}, "not defined"},
 		"flag without a value": {[]string{"--email"}, "needs an argument"},
+		"unknown role":         {append([]string{"--role", "admin"}, both...), `--role: want owner or editor, got "admin"`},
+		"empty role":           {append([]string{"--role", ""}, both...), "--role"},
+		"upper-case role":      {append([]string{"--role", "Editor"}, both...), "--role"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -102,15 +105,33 @@ func TestCreateAdminRejectsBadConfig(t *testing.T) {
 	}
 }
 
+// Each valid role, and none, gets past the argument checks to the database settings.
+func TestCreateAdminAcceptsRoles(t *testing.T) {
+	for name, role := range map[string][]string{
+		"default": nil, "owner": {"--role", "owner"}, "editor": {"--role", "editor"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			args := append([]string{"--email", adminEmail, "--workspace-id", adminWorkspace}, role...)
+			var stdout, stderr bytes.Buffer
+			err := createAdmin(t.Context(), args, func(string) string { return "" }, &stdout, &stderr)
+			if err == nil || !strings.Contains(err.Error(), "GO_API_DATABASE_URL is not set") {
+				t.Errorf("createAdmin(%q) = %v, want it to reach the database settings", args, err)
+			}
+		})
+	}
+}
+
 type fakeCreator struct {
 	id          uuid.UUID
 	err         error
 	email, hash string
 	workspace   uuid.UUID
+	role        string
 }
 
-func (f *fakeCreator) CreateAdmin(_ context.Context, email, hash string, workspace uuid.UUID) (uuid.UUID, error) {
-	f.email, f.hash, f.workspace = email, hash, workspace
+func (f *fakeCreator) CreateAdmin(_ context.Context, email, hash string, workspace uuid.UUID, role string,
+) (uuid.UUID, error) {
+	f.email, f.hash, f.workspace, f.role = email, hash, workspace, role
 	if f.err != nil {
 		return uuid.Nil, f.err
 	}
@@ -118,10 +139,17 @@ func (f *fakeCreator) CreateAdmin(_ context.Context, email, hash string, workspa
 }
 
 func TestAddAdmin(t *testing.T) {
+	for _, role := range []string{store.RoleOwner, store.RoleEditor} {
+		t.Run(role, func(t *testing.T) { checkAddAdmin(t, role) })
+	}
+}
+
+func checkAddAdmin(t *testing.T, role string) {
+	t.Helper()
 	f := &fakeCreator{id: uuid.New()}
 	workspace := uuid.New()
 	var stdout, stderr bytes.Buffer
-	if err := addAdmin(t.Context(), f, adminEmail, workspace, &stdout, &stderr); err != nil {
+	if err := addAdmin(t.Context(), f, adminEmail, workspace, role, &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	out := stdout.String()
@@ -132,12 +160,12 @@ func TestAddAdmin(t *testing.T) {
 	if ok, err := password.Verify(given, f.hash); err != nil || !ok {
 		t.Errorf("the printed password does not match the stored hash: %v, %v", ok, err)
 	}
-	if f.email != adminEmail || f.workspace != workspace {
-		t.Errorf("CreateAdmin(%q, %v)", f.email, f.workspace)
+	if f.email != adminEmail || f.workspace != workspace || f.role != role {
+		t.Errorf("CreateAdmin(%q, %v, %q)", f.email, f.workspace, f.role)
 	}
 	errOut := stderr.String()
 	for _, want := range []string{
-		"user_id=" + f.id.String(), "workspace_id=" + workspace.String(), "role=owner",
+		"user_id=" + f.id.String(), "workspace_id=" + workspace.String(), "role=" + role,
 		"The password is shown once and cannot be recovered:",
 	} {
 		if !strings.Contains(errOut, want) {
@@ -163,7 +191,7 @@ func TestAddAdminErrors(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			err := addAdmin(t.Context(), &fakeCreator{err: tc.err}, adminEmail, workspace, &stdout, &stderr)
+			err := addAdmin(t.Context(), &fakeCreator{err: tc.err}, adminEmail, workspace, "owner", &stdout, &stderr)
 			if err == nil || err.Error() != tc.want {
 				t.Errorf("addAdmin() = %v, want %q", err, tc.want)
 			}
@@ -178,11 +206,23 @@ type closedWriter struct{}
 
 func (closedWriter) Write([]byte) (int, error) { return 0, errors.New("closed pipe") }
 
+// The administrator is committed by then: the error must say so and name the user to delete.
 func TestAddAdminStdoutFailure(t *testing.T) {
 	var stderr bytes.Buffer
-	err := addAdmin(t.Context(), &fakeCreator{id: uuid.New()}, adminEmail, uuid.New(), closedWriter{}, &stderr)
-	if err == nil || !strings.Contains(err.Error(), "print password") {
-		t.Errorf("addAdmin() = %v, want the print error", err)
+	f := &fakeCreator{id: uuid.New()}
+	err := addAdmin(t.Context(), f, adminEmail, uuid.New(), "owner", closedWriter{}, &stderr)
+	if err == nil {
+		t.Fatal("addAdmin() = nil, want the print error")
+	}
+	for _, want := range []string{
+		"print password", "closed pipe", "the administrator exists", "user_id " + f.id.String(), "password is lost",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), adminEmail) || strings.Contains(err.Error(), f.hash) {
+		t.Errorf("the error holds the email or the hash: %v", err)
 	}
 }
 
@@ -238,9 +278,10 @@ func TestCreateAdminWithStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	getenv := func(k string) string { return map[string]string{"GO_API_DATABASE_URL": dsn}[k] }
-	run := func(email string, workspace uuid.UUID) (string, error) {
+	run := func(email string, workspace uuid.UUID, extra ...string) (string, error) {
 		var stdout, stderr bytes.Buffer
-		err := createAdmin(ctx, []string{"--email", email, "--workspace-id", workspace.String()}, getenv, &stdout, &stderr)
+		args := append([]string{"--email", email, "--workspace-id", workspace.String()}, extra...)
+		err := createAdmin(ctx, args, getenv, &stdout, &stderr)
 		return stdout.String(), err
 	}
 
@@ -259,6 +300,28 @@ func TestCreateAdminWithStore(t *testing.T) {
 		t.Errorf("the printed password does not match the stored hash: %v, %v", ok, err)
 	}
 
+	// --role editor, and one audit row per administrator. Audit rows stay: they cannot be deleted.
+	editor := "e-" + email
+	t.Cleanup(func() {
+		if _, err := conn.Exec(context.WithoutCancel(ctx), `DELETE FROM app.users WHERE email = $1`, editor); err != nil {
+			t.Error(err)
+		}
+	})
+	// This cleanup runs before the one that closes conn.
+	if _, err := run(editor, workspace, "--role", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	var editors, audited int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM app.users u
+		JOIN app.workspace_members m ON m.user_id = u.id AND m.role = 'editor'
+		WHERE u.email = $1 AND m.workspace_id = $2`, editor, workspace).Scan(&editors); err != nil || editors != 1 {
+		t.Errorf("%d editors, %v; want 1", editors, err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM app.audit_log
+		WHERE workspace_id = $1 AND action = 'admin.created'`, workspace).Scan(&audited); err != nil || audited != 2 {
+		t.Errorf("%d audit rows, %v; want 2", audited, err)
+	}
+
 	for name, tc := range map[string]struct {
 		email     string
 		workspace uuid.UUID
@@ -274,8 +337,8 @@ func TestCreateAdminWithStore(t *testing.T) {
 			}
 			var n int
 			if err := conn.QueryRow(ctx, `SELECT count(*) FROM app.users WHERE email LIKE '%' || $1`, email).
-				Scan(&n); err != nil || n != 1 {
-				t.Errorf("%d users, %v; want 1", n, err)
+				Scan(&n); err != nil || n != 2 {
+				t.Errorf("%d users, %v; want 2", n, err)
 			}
 		})
 	}

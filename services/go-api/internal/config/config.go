@@ -38,6 +38,10 @@ const (
 	DefaultHistoryMaxMessages = 6
 	// DefaultAdminSessionTTL is the lifetime of an admin session (spec §10).
 	DefaultAdminSessionTTL = 8 * time.Hour
+	// DefaultUploadMaxBytes is also the default maximum of ai-service
+	// (AI_SERVICE_UPLOAD_MAX_BYTES).
+	DefaultUploadMaxBytes = 10 << 20
+	DefaultUploadDeadline = 60 * time.Second
 )
 
 // Limits of the settings.
@@ -50,6 +54,9 @@ const (
 	maxHistoryMaxMessages = 20
 	minAdminSessionTTL    = 5 * time.Minute
 	maxAdminSessionTTL    = 168 * time.Hour
+	maxUploadMaxBytes     = 100 << 20
+	minUploadDeadline     = 5 * time.Second
+	maxUploadDeadline     = 5 * time.Minute
 )
 
 // originPattern is an http(s) origin as a browser sends it: a lowercase host name or IPv4
@@ -89,7 +96,7 @@ type Config struct {
 	AIServiceURL string
 	// AIServiceToken is the bearer token of ai-service's internal API
 	// (GO_API_AI_SERVICE_TOKEN). Empty means no ai-service: go-api starts, and the widget
-	// routes answer 503.
+	// routes and the document upload answer 503.
 	AIServiceToken string
 	// MessageDeadline is the handler deadline of a question (GO_API_MESSAGE_DEADLINE).
 	MessageDeadline time.Duration
@@ -107,6 +114,12 @@ type Config struct {
 	// AdminUIOrigin is the origin of the admin UI (GO_API_ADMIN_UI_ORIGIN, ADMIN_UI_ORIGIN of
 	// public.yaml). Empty means that only the origin of go-api itself may log in and out.
 	AdminUIOrigin string
+	// UploadMaxBytes is the size of the largest file (GO_API_UPLOAD_MAX_BYTES). ai-service refuses
+	// more than its own maximum.
+	UploadMaxBytes int64
+	// UploadDeadline is the handler deadline of an upload, reading the file included
+	// (GO_API_UPLOAD_DEADLINE).
+	UploadDeadline time.Duration
 }
 
 // String describes the settings without the secrets.
@@ -136,6 +149,8 @@ func (c Config) LogValue() slog.Value {
 		slog.Int("history_max_messages", c.HistoryMaxMessages),
 		slog.Duration("admin_session_ttl", c.AdminSessionTTL),
 		slog.String("admin_ui_origin", c.AdminUIOrigin),
+		slog.Int64("upload_max_bytes", c.UploadMaxBytes),
+		slog.Duration("upload_deadline", c.UploadDeadline),
 	)
 }
 
@@ -177,7 +192,7 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 	errs = append(errs, loadStorage(&cfg, getenv), loadAIService(&cfg, getenv), loadWidget(&cfg, getenv),
-		loadAdmin(&cfg, getenv))
+		loadAdmin(&cfg, getenv), loadUpload(&cfg, getenv))
 
 	if err := errors.Join(errs...); err != nil {
 		return Config{}, err
@@ -249,9 +264,25 @@ func loadAdmin(cfg *Config, getenv func(string) string) error {
 	cfg.AdminUIOrigin = getenv(Prefix + "ADMIN_UI_ORIGIN")
 	if cfg.AdminUIOrigin != "" && !validOrigin(cfg.AdminUIOrigin) {
 		originErr = errors.New(Prefix +
-			"ADMIN_UI_ORIGIN: want an origin such as https://admin.example.org: http or https, a lowercase host, an optional port, no path")
+			"ADMIN_UI_ORIGIN: want an origin such as https://admin.example.org: http or https, a lowercase host, a port only if it is not the default one, no path")
 	}
 	return errors.Join(ttlErr, originErr)
+}
+
+// loadUpload reads the settings of the document upload. It has to run after loadWidget, which reads
+// the margin.
+func loadUpload(cfg *Config, getenv func(string) string) error {
+	maxBytes, sizeErr := intBetween(getenv, "UPLOAD_MAX_BYTES", DefaultUploadMaxBytes, 1, maxUploadMaxBytes)
+	cfg.UploadMaxBytes = int64(maxBytes)
+	var deadlineErr, orderErr error
+	cfg.UploadDeadline, deadlineErr = durationBetween(getenv, "UPLOAD_DEADLINE",
+		DefaultUploadDeadline, minUploadDeadline, maxUploadDeadline)
+	// An invalid margin is 0 here, and has its own error.
+	if deadlineErr == nil && cfg.DeadlineMargin >= cfg.UploadDeadline {
+		orderErr = fmt.Errorf("%[1]sUPLOAD_DEADLINE: must be above %[1]sDEADLINE_MARGIN (%[2]s), got %[3]s",
+			Prefix, cfg.DeadlineMargin, cfg.UploadDeadline)
+	}
+	return errors.Join(sizeErr, deadlineErr, orderErr)
 }
 
 // intBetween reads an integer variable; name is without the prefix.
@@ -292,6 +323,8 @@ func absoluteHTTPURL(v string) bool {
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
+// validOrigin accepts only what a browser can send as Origin. It leaves out the default port of the
+// scheme and leading zeros, so a value with one would never match.
 func validOrigin(v string) bool {
 	if !originPattern.MatchString(v) {
 		return false
@@ -301,11 +334,17 @@ func validOrigin(v string) bool {
 	if err != nil {
 		return false
 	}
-	if u.Port() == "" {
+	port := u.Port()
+	switch {
+	case port == "":
 		return true
+	case strings.HasPrefix(port, "0"),
+		u.Scheme == "https" && port == "443",
+		u.Scheme == "http" && port == "80":
+		return false
 	}
-	port, err := strconv.ParseUint(u.Port(), 10, 16)
-	return err == nil && port > 0
+	_, err = strconv.ParseUint(port, 10, 16)
+	return err == nil
 }
 
 // headerSafe reports whether v is printable ASCII without spaces, or empty: it goes into a

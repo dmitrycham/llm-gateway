@@ -2,8 +2,8 @@
 # Smoke test of the local Compose stack: migrations applied, every service healthy,
 # health endpoints answer, and (with LLM_PROVIDER=mock) ai-service takes an upload, the worker
 # indexes it through the gateway, ai-service answers a question about it, go-api serves the
-# widget page and answers a question in a guest session, an administrator logs in and out, and
-# the internal chat route answers.
+# widget page and answers a question in a guest session, an administrator logs in, uploads a
+# document and logs out, and the internal chat route answers.
 # With SMOKE_CLAUDE=mock, the claude alias answers through the Claude adapter and the mock
 # Claude API (compose profile mock-claude).
 # Run after `docker compose up --build -d`.
@@ -66,7 +66,7 @@ admin_dir=""
 chat_workspace=""
 
 # Runs on every exit and keeps the exit code. The gateway's usage rows stay: audit events
-# reference them.
+# reference them. The rows of app.audit_log stay too: nobody can delete them.
 cleanup() {
   [[ -z "$headers" ]] || rm -f "$headers"
   [[ -z "$auth_header" ]] || rm -f "$auth_header"
@@ -267,12 +267,34 @@ print(body["document_id"], body["version_id"], body["job_id"], body["deduplicate
 ' "$1" "$2" "$3"
 }
 
+# Waits until ai-worker has completed the indexing job.
+wait_for_job() { # step name, job id
+  local error_code row state step_deadline
+
+  step_deadline=$((SECONDS + TIMEOUT_S))
+  while :; do
+    row="$(psql_admin -v job="$2" \
+      <<<"SELECT status, coalesce(error_code, '') FROM ai.ingestion_jobs WHERE id = :'job';")" ||
+      fail "$1: could not read the job"
+    IFS='|' read -r state error_code <<<"$row"
+    case "$state" in
+    completed) break ;;
+    failed | dead)
+      fail "$1: the job is $state with error_code $error_code (docker compose logs ai-worker)"
+      ;;
+    esac
+    ((SECONDS < step_deadline)) ||
+      fail "$1: the job is '${state:-missing}' (error_code '$error_code') after ${TIMEOUT_S}s"
+    sleep 1
+  done
+}
+
 # 5. ai-service takes an upload, and the worker indexes it: file -> chunks -> embeddings from
 #    the gateway -> active version. The upload's trace ID and request ID reach the job row and
 #    the worker's log (ADR-011). Only with the mock provider: Ollama may not run or may not
 #    have the model.
 index_document() {
-  local uploaded repeated version_id job_id deduplicated row state error_code active chunks
+  local uploaded repeated version_id job_id deduplicated row state active chunks
   local embedded usage step_deadline context trace_id request_id started worker_log
 
   # From here on, cleanup deletes the files and the rows.
@@ -288,23 +310,7 @@ index_document() {
   [[ "$deduplicated" == False ]] ||
     fail "indexing: want a new document from the first upload, got '$uploaded'"
   ok "ai-service accepted an upload"
-
-  step_deadline=$((SECONDS + TIMEOUT_S))
-  while :; do
-    row="$(psql_admin -v job="$job_id" \
-      <<<"SELECT status, coalesce(error_code, '') FROM ai.ingestion_jobs WHERE id = :'job';")" ||
-      fail "indexing: could not read the job"
-    IFS='|' read -r state error_code <<<"$row"
-    case "$state" in
-    completed) break ;;
-    failed | dead)
-      fail "indexing: the job is $state with error_code $error_code (docker compose logs ai-worker)"
-      ;;
-    esac
-    ((SECONDS < step_deadline)) ||
-      fail "indexing: the job is '${state:-missing}' (error_code '$error_code') after ${TIMEOUT_S}s"
-    sleep 1
-  done
+  wait_for_job indexing "$job_id"
 
   # embedded: the chunks with exactly one embedding, of 768 dimensions.
   row="$(
@@ -558,18 +564,70 @@ SQL
   ok "gateway recorded one generate call for the site"
 }
 
-# Sends a request to the auth API of go-api and prints the status. The answer goes to files and is
-# never printed: it may hold the cookie and the CSRF token. The other arguments go to curl.
-admin_request() { # path below /api/v1/auth, curl arguments
+# Sends a request to the admin API of go-api and prints the status. The answer goes to files, and
+# one of the auth API is never printed: it may hold the cookie and the CSRF token. The other
+# arguments go to curl.
+admin_request() { # path below /api/v1, curl arguments
   local path="$1"
   shift
   curl -sS --max-time 10 -o "$admin_dir/body" -D "$admin_dir/headers" -w '%{http_code}' "$@" \
-    "$GO_API_URL/api/v1/auth/$path"
+    "$GO_API_URL/api/v1/$path"
 }
 
-# 8. An administrator of the workspace of step 5: created with the command, then login, session and
-#    logout with the CSRF token. No curl cookie jar: the cookie is Secure and the address is plain
-#    HTTP, so curl would not send it.
+# The upload of step 8: only with the CSRF token and only into the administrator's own workspace.
+# The same file again gives the same IDs. Every accepted upload has its row in the audit log.
+admin_upload() {
+  local documents first got job_id other recorded
+
+  documents="workspaces/$workspace_id/documents"
+  # Not the content of step 5, which ai-service would recognize.
+  printf '# Admin upload\n\nThe administrator of the smoke test uploaded this paragraph.\n' \
+    >"$admin_dir/upload.md"
+
+  got="$(admin_request "$documents" -H @"$admin_dir/cookie" -F "file=@$admin_dir/upload.md")" ||
+    fail "admin: POST documents failed"
+  [[ "$got" == 403 ]] || fail "admin: want 403 for an upload without the CSRF token, got $got"
+
+  got="$(admin_request "$documents" --max-time 70 -H @"$admin_dir/cookie" -H @"$admin_dir/csrf" \
+    -F "file=@$admin_dir/upload.md")" || fail "admin: POST documents failed"
+  first="$(<"$admin_dir/body")"
+  [[ "$got" == 202 && "$first" == *'"deduplicated":false'* ]] ||
+    fail "admin: want 202 and a new document, got $got: $first (docker compose logs go-api ai-service)"
+  job_id="$(sed -n 's/.*"job_id":"\([0-9a-f-]*\)".*/\1/p' <<<"$first")"
+  [[ -n "$job_id" ]] || fail "admin: the upload has no job_id: $first"
+  ok "go-api accepted an upload of the administrator, only with the CSRF token"
+
+  got="$(admin_request "$documents" --max-time 70 -H @"$admin_dir/cookie" -H @"$admin_dir/csrf" \
+    -F "file=@$admin_dir/upload.md")" || fail "admin: the repeated POST documents failed"
+  [[ "$got" == 202 && "$(<"$admin_dir/body")" == "${first/false/true}" ]] ||
+    fail "admin: want 202 and ${first/false/true} for the same file, got $got: $(<"$admin_dir/body")"
+  ok "go-api returned the same IDs for the same file"
+
+  # Also before cleanup deletes the rows and the file of the job.
+  wait_for_job admin "$job_id"
+  ok "ai-worker indexed the upload of the administrator"
+
+  other="$(docker compose exec -T ai-service python -c 'import uuid; print(uuid.uuid4())')" ||
+    fail "admin: could not create a workspace id"
+  got="$(admin_request "workspaces/$other/documents" -H @"$admin_dir/cookie" -H @"$admin_dir/csrf" \
+    -F "file=@$admin_dir/upload.md")" || fail "admin: POST documents failed"
+  [[ "$got" == 404 ]] || fail "admin: want 404 for an upload to another workspace, got $got"
+  ok "go-api: 404 for an upload to another workspace"
+
+  recorded="$(
+    psql_admin -v workspace="$workspace_id" <<'SQL'
+SELECT action, count(*) FROM app.audit_log WHERE workspace_id = :'workspace'
+GROUP BY action ORDER BY action;
+SQL
+  )" || fail "admin: could not read app.audit_log"
+  [[ "$recorded" == $'admin.created|1\ndocument.uploaded|2' ]] ||
+    fail "admin: want 1 admin.created and 2 document.uploaded rows in app.audit_log, got: $recorded"
+  ok "go-api recorded the new administrator and both uploads in the audit log"
+}
+
+# 8. An administrator of the workspace of step 5: created with the command, then login, session,
+#    upload and logout with the CSRF token. No curl cookie jar: the cookie is Secure and the address
+#    is plain HTTP, so curl would not send it.
 admin_login() {
   local created email got
 
@@ -584,12 +642,12 @@ admin_login() {
   printf '{"email":"%s","password":"%s"}' "$email" "$(<"$admin_dir/password")" >"$admin_dir/login"
   ok "go-api created an administrator"
 
-  got="$(admin_request login -H 'Content-Type: application/json' \
+  got="$(admin_request auth/login -H 'Content-Type: application/json' \
     -d "{\"email\":\"$email\",\"password\":\"wrong\"}")" || fail "admin: POST login failed"
   [[ "$got" == 401 ]] || fail "admin: want 401 for a wrong password, got $got"
   ok "go-api: 401 for a wrong admin password"
 
-  got="$(admin_request login -H 'Content-Type: application/json' -d @"$admin_dir/login")" ||
+  got="$(admin_request auth/login -H 'Content-Type: application/json' -d @"$admin_dir/login")" ||
     fail "admin: POST login failed"
   [[ "$got" == 200 ]] || fail "admin: want 200 for the login, got $got (docker compose logs go-api)"
   grep -qF "\"workspace_id\":\"$workspace_id\"" "$admin_dir/body" ||
@@ -605,16 +663,18 @@ admin_login() {
     fail "admin: could not read the cookie or the csrf_token of the login"
   ok "go-api logged the administrator in"
 
-  got="$(admin_request session -H @"$admin_dir/cookie")" || fail "admin: GET session failed"
+  got="$(admin_request auth/session -H @"$admin_dir/cookie")" || fail "admin: GET session failed"
   [[ "$got" == 200 ]] || fail "admin: want 200 for the session, got $got"
   ok "go-api returned the admin session"
 
-  got="$(admin_request logout -X POST -H @"$admin_dir/cookie")" || fail "admin: POST logout failed"
+  admin_upload
+
+  got="$(admin_request auth/logout -X POST -H @"$admin_dir/cookie")" || fail "admin: POST logout failed"
   [[ "$got" == 403 ]] || fail "admin: want 403 for a logout without the CSRF token, got $got"
-  got="$(admin_request logout -X POST -H @"$admin_dir/cookie" -H @"$admin_dir/csrf")" ||
+  got="$(admin_request auth/logout -X POST -H @"$admin_dir/cookie" -H @"$admin_dir/csrf")" ||
     fail "admin: POST logout failed"
   [[ "$got" == 204 ]] || fail "admin: want 204 for the logout, got $got"
-  got="$(admin_request session -H @"$admin_dir/cookie")" || fail "admin: GET session failed"
+  got="$(admin_request auth/session -H @"$admin_dir/cookie")" || fail "admin: GET session failed"
   [[ "$got" == 401 ]] || fail "admin: want 401 after the logout, got $got"
   ok "go-api logged the administrator out, only with the CSRF token"
 }

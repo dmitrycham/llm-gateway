@@ -1,5 +1,6 @@
-// Package aiservice calls ai-service (internal-ai.yaml) for the answer to a question: a thin
-// wrapper over the generated client that adds the token, the deadline and typed errors.
+// Package aiservice calls ai-service (internal-ai.yaml) for the answer to a question and for the
+// upload of a document: a thin wrapper over the generated client that adds the token, the deadline
+// and typed errors.
 //
 // It never repeats a call: only the gateway retries paid work (spec §4.2).
 package aiservice
@@ -113,13 +114,9 @@ func New(baseURL, token string, margin time.Duration, httpClient *http.Client) (
 // Generate asks for an answer, once. ctx must have a deadline. A failure is an *Error,
 // ErrDeadline, ErrCanceled or ErrUnavailable, possibly wrapped.
 func (c *Client) Generate(ctx context.Context, q Request) (Answer, error) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return Answer{}, errors.New("aiservice: the context has no deadline")
-	}
-	budget := (time.Until(deadline) - c.margin).Milliseconds()
-	if budget < 1 {
-		return Answer{}, ErrDeadline
+	budget, err := c.budget(ctx)
+	if err != nil {
+		return Answer{}, err
 	}
 	history := make([]aiclient.HistoryMessage, len(q.History)) // [], not null
 	for i, turn := range q.History {
@@ -129,7 +126,7 @@ func (c *Client) Generate(ctx context.Context, q Request) (Answer, error) {
 	resp, err := c.api.GenerateChatAnswerWithResponse(ctx,
 		&aiclient.GenerateChatAnswerParams{
 			XRequestID:              q.RequestID,
-			XRequestDeadlineMs:      int(budget),
+			XRequestDeadlineMs:      budget,
 			XIdempotencyKeyHash:     q.KeyHash,
 			XIdempotencyRequestHash: q.RequestHash,
 		},
@@ -144,12 +141,26 @@ func (c *Client) Generate(ctx context.Context, q Request) (Answer, error) {
 		return Answer{}, callError(ctx, err)
 	}
 	if resp.StatusCode() != http.StatusOK {
-		return Answer{}, answerError(resp)
+		return Answer{}, answerError(resp.StatusCode(), resp.Body, resp.HTTPResponse.Header)
 	}
 	if resp.JSON200 == nil || !resp.JSON200.Grounding.Valid() {
 		return Answer{}, fmt.Errorf("%w: unreadable answer", ErrUnavailable)
 	}
 	return newAnswer(resp.JSON200), nil
+}
+
+// budget is the X-Request-Deadline-Ms of a call: the time left until the deadline of ctx, minus the
+// margin.
+func (c *Client) budget(ctx context.Context) (int, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0, errors.New("aiservice: the context has no deadline")
+	}
+	left := (time.Until(deadline) - c.margin).Milliseconds()
+	if left < 1 {
+		return 0, ErrDeadline
+	}
+	return int(left), nil
 }
 
 // callError maps a failed exchange: the deadline, a gone client, or no usable answer.
@@ -178,10 +189,10 @@ func callError(ctx context.Context, err error) error {
 
 // answerError reads an error answer. Without the error format, a status that a retry can cure
 // counts as no answer (a proxy, or a crashed ai-service); any other is an *Error without a code.
-func answerError(resp *aiclient.GenerateChatAnswerResponse) error {
-	status := resp.StatusCode()
+func answerError(status int, answer []byte, header http.Header) error {
+	// The error answers of both operations have this form.
 	var body aiclient.ErrorResponse
-	if err := json.Unmarshal(resp.Body, &body); err != nil || body.Error.Code == "" {
+	if err := json.Unmarshal(answer, &body); err != nil || body.Error.Code == "" {
 		if status == http.StatusConflict || status == http.StatusTooManyRequests || status >= http.StatusBadGateway {
 			return fmt.Errorf("%w: unreadable answer with status %d", ErrUnavailable, status)
 		}
@@ -191,7 +202,7 @@ func answerError(resp *aiclient.GenerateChatAnswerResponse) error {
 		Status:     status,
 		Code:       string(body.Error.Code),
 		Retryable:  body.Error.Retryable,
-		RetryAfter: retryAfter(resp.HTTPResponse.Header),
+		RetryAfter: retryAfter(header),
 	}
 }
 

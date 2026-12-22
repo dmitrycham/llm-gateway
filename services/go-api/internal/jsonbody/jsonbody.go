@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/apierror"
@@ -78,4 +80,12 @@ func DecodeString(raw json.RawMessage) (s string, ok bool) {
 		return "", false
 	}
 	return s, json.Unmarshal(raw, &s) == nil
+}
+
+// IsBlank reports whether s has nothing but the whitespace of ai-service (Python's str.strip),
+// which refuses a blank text too: Unicode white space and the separators U+001C to U+001F.
+func IsBlank(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool {
+		return !unicode.IsSpace(r) && (r < 0x1c || r > 0x1f)
+	})
 }

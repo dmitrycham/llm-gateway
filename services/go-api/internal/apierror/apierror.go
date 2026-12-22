@@ -17,12 +17,16 @@ const (
 	CodeSessionExpired        = "session_expired"
 	CodeCSRFFailed            = "csrf_failed"
 	CodeOriginNotAllowed      = "origin_not_allowed"
+	CodeForbidden             = "forbidden"
 	CodeNotFound              = "not_found"
 	CodeRequestInProgress     = "request_in_progress"
 	CodeMessageTooLong        = "message_too_long"
+	CodeFileTooLarge          = "file_too_large"
 	CodeValidationFailed      = "validation_failed"
+	CodeUnsupportedFileType   = "unsupported_file_type"
 	CodeIdempotencyKeyReuse   = "idempotency_key_reuse"
 	CodeRateLimited           = "rate_limited"
+	CodeTooManyJobs           = "too_many_jobs"
 	CodeBudgetExceeded        = "budget_exceeded"
 	CodeInternalError         = "internal_error"
 	CodeProviderError         = "provider_error"
@@ -38,12 +42,16 @@ var messages = map[string]string{
 	CodeSessionExpired:        "The session has expired",
 	CodeCSRFFailed:            "CSRF token is missing or invalid",
 	CodeOriginNotAllowed:      "Requests from this origin are not allowed",
+	CodeForbidden:             "Your role does not allow this operation",
 	CodeNotFound:              "Resource not found",
 	CodeRequestInProgress:     "A request with this idempotency key is still being processed",
 	CodeMessageTooLong:        "The message exceeds the maximum length",
+	CodeFileTooLarge:          "The file exceeds the maximum size",
 	CodeValidationFailed:      "Request body failed validation",
+	CodeUnsupportedFileType:   "This file type is not supported",
 	CodeIdempotencyKeyReuse:   "This idempotency key was already used with a different request",
 	CodeRateLimited:           "Too many requests, retry later",
+	CodeTooManyJobs:           "The workspace has too many active indexing jobs",
 	CodeBudgetExceeded:        "The question limit or the budget is exhausted",
 	CodeInternalError:         "Internal server error",
 	CodeProviderError:         "The model provider returned an error",
