@@ -470,7 +470,8 @@ go_api() {
 
 # 7. The widget path: go-api serves the page of a site of the workspace of step 5, creates a
 #    guest session on the site, and answers a question in it through ai-service. The same request
-#    again gets the stored answer. Only with the mock provider, as above.
+#    again gets the stored answer. At the end, too many new sessions are refused. Only with the
+#    mock provider, as above.
 widget_question() {
   local question='{"message":"What is in the smoke test document?"}'
   local first history key messages page_status recorded second session_id site site_key
@@ -562,6 +563,42 @@ SQL
     sleep 1
   done
   ok "gateway recorded one generate call for the site"
+
+  session_limit "$site_key"
+}
+
+# The rate limit of new sessions, counted in Redis. It needs the default limits of go-api
+# (GO_API_SESSIONS_PER_MINUTE=5): a higher one is not reached with 10 sessions. The limit is per
+# site, so only the site of this run is limited.
+session_limit() { # site key
+  local site_key="$1"
+  local got="" keys metrics
+
+  # The body goes to a file and is only printed for a 429: a new session has its token in it.
+  for _ in {1..10}; do
+    got="$(curl -sS --max-time 10 -o "$widget_session" -D "$headers" -w '%{http_code}' -X POST \
+      "$GO_API_URL/api/v1/sites/$site_key/sessions")" ||
+      fail "rate limit: POST sessions failed"
+    [[ "$got" == 201 ]] || break
+  done
+  [[ "$got" == 429 ]] ||
+    fail "rate limit: want 429 within 10 new sessions, got $got (are the limits of go-api the defaults?)"
+  [[ "$(<"$widget_session")" == *'"code":"rate_limited"'* ]] ||
+    fail "rate limit: want the code rate_limited, got $(<"$widget_session")"
+  grep -qiE '^retry-after: [1-9][0-9]*[[:space:]]*$' "$headers" ||
+    fail "rate limit: want a Retry-After of at least 1, got $(<"$headers")"
+  ok "go-api refused too many new sessions with a Retry-After"
+
+  keys="$(docker compose exec -T redis redis-cli --scan --pattern 'go-api:limit:*')" ||
+    fail "rate limit: could not list the keys in redis"
+  [[ "$keys" == *go-api:limit:session_minute:* ]] ||
+    fail "rate limit: want keys of go-api in redis, got: $keys"
+  [[ "$keys" != *"$site_key"* ]] || fail "rate limit: a key in redis holds the site key"
+  metrics="$(docker compose exec -T go-api wget -q -O - http://127.0.0.1:8092/metrics)" ||
+    fail "go-api: GET :8092/metrics failed"
+  grep -q '^go_api_rate_limiter_degraded 0$' <<<"$metrics" ||
+    fail "rate limit: want go_api_rate_limiter_degraded 0 on /metrics (docker compose logs go-api)"
+  ok "go-api counted the limits in redis, without a readable site key"
 }
 
 # Sends a request to the admin API of go-api and prints the status. The answer goes to files, and

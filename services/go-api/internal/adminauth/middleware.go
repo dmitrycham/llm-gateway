@@ -6,9 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
-	"net"
 	"net/http"
-	"net/netip"
 	"strings"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/apierror"
@@ -21,8 +19,6 @@ const (
 	csrfHeader = "X-CSRF-Token"
 	// csrfContext separates the CSRF token from any other value derived from the cookie later.
 	csrfContext = "admin-csrf-v1"
-	// ipv6SiteBits is the part of an IPv6 address that one client cannot change freely.
-	ipv6SiteBits = 64
 )
 
 type contextKey struct{}
@@ -149,27 +145,4 @@ func (h *Handler) originAllowed(r *http.Request) bool {
 	// else after the host makes it differ, and "null" has no scheme.
 	scheme, host, ok := strings.Cut(origins[0], "://")
 	return ok && (scheme == "http" || scheme == "https") && host != "" && strings.EqualFold(host, r.Host)
-}
-
-// clientIP is the key of the limit per client. X-Forwarded-For is ignored, because any client can
-// send it and there are no trusted proxies yet.
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return host
-	}
-	addr = addr.Unmap()
-	if addr.Is4() {
-		return addr.String()
-	}
-	// One client usually has a whole /64.
-	prefix, err := addr.Prefix(ipv6SiteBits)
-	if err != nil {
-		return host
-	}
-	return prefix.String()
 }

@@ -59,7 +59,7 @@ func TestFullRunWithDatabase(t *testing.T) {
 	}
 
 	logger := slog.New(slog.DiscardHandler)
-	router := server.NewRouter(logger, adminauth.New(db, adminauth.Config{SessionTTL: sessionTTL}, logger).Routes)
+	router := server.NewRouter(logger, newAdmin(db, adminauth.Config{SessionTTL: sessionTTL}, logger).Routes)
 
 	login := serve(ctx, t, router, request{method: http.MethodPost, path: loginPath, body: loginBody(email, given)})
 	c := login.cookie()

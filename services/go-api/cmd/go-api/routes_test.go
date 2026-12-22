@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/config"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 )
 
@@ -30,7 +31,7 @@ func TestBuildRoutesWithoutSettings(t *testing.T) {
 				t.Fatal(err)
 			}
 			logger := slog.New(slog.DiscardHandler)
-			routes, closeStore, err := buildRoutes(t.Context(), cfg, logger)
+			routes, closeStore, err := buildRoutes(t.Context(), cfg, metrics.New(), logger)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -126,7 +127,7 @@ func TestBuildRoutesAdmin(t *testing.T) {
 				t.Fatal(err)
 			}
 			logger := slog.New(slog.DiscardHandler)
-			routes, closeStore, err := buildRoutes(t.Context(), cfg, logger)
+			routes, closeStore, err := buildRoutes(t.Context(), cfg, metrics.New(), logger)
 			if err != nil {
 				t.Fatal(err)
 			}

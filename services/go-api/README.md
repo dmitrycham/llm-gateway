@@ -64,6 +64,7 @@ must never be published. On the public listener it is `404`.
 | `go_api_http_requests_total` | counter | `route`, `status` |
 | `go_api_http_request_duration_seconds` | histogram | `route` |
 | `go_api_http_requests_in_flight` | gauge | none |
+| `go_api_rate_limiter_degraded` | gauge | none |
 
 - The Go runtime and process metrics of the library (`go_*`, `process_*`) are there too.
 - `route` is the method and the pattern, for example `GET /embed/{site_key}`, or `unmatched` when
@@ -72,6 +73,9 @@ must never be published. On the public listener it is `404`.
   because the client left or the handler aborted. A disconnect that the handler answers keeps that
   status: `504` for a question.
 - Health probes are not counted.
+- `go_api_rate_limiter_degraded` is `1` while Redis does not answer and the replica counts the rate
+  limits in memory. Refused requests have no metric of their own: they are the `429`s of
+  `go_api_http_requests_total`.
 
 ### Widget
 
@@ -135,6 +139,54 @@ succeed; the messages of `ai-service` are never passed on.
 | No connection (a connection timeout included), or an unreadable answer | `503 dependency_unavailable`, `details.dependency: ai-service`, retryable | failed, retryable |
 | Anything else (`400`, `401`, `413`, `422 validation_failed`, `500`) | `500 internal_error`, not retryable, logged as an error | failed, final |
 
+### Rate limits
+
+The site key is public, so go-api limits what one client can do (spec §9.2). The replicas share the
+limits through Redis.
+
+| Limit | Name | Counted for | Setting |
+|-------|------|-------------|---------|
+| 5 new sessions per minute | `session_minute` | client IP and site | `GO_API_SESSIONS_PER_MINUTE` |
+| 30 new sessions per day | `session_day` | client IP and site | `GO_API_SESSIONS_PER_DAY` |
+| 10 questions per minute | `message_session` | session | `GO_API_MESSAGES_PER_MINUTE` |
+| 60 questions per hour | `message_ip` | client IP | `GO_API_MESSAGES_PER_HOUR` |
+| 20 login attempts per minute | `login_ip` | client IP | none |
+| 5 login attempts per minute | `login_account` | client IP and email | none |
+
+- An IPv6 address counts as its /64.
+- Above a limit the answer is `429 rate_limited`, `retryable: true`, with `Retry-After`. A refused
+  question is not stored and does not count toward the questions of the session. A repeated question
+  counts as a new one. The `GET` routes have no limit.
+- **Token bucket**: "30 per day" means 30 at once and then one more every 48 minutes, so the first day
+  can have more than 30. The two limits of a step are checked together: a request that one of them
+  refuses takes nothing from the other.
+- **Keys in Redis** are `go-api:limit:<name>:<hash>` and end by themselves when the bucket is full
+  again. The hash hides IPs and emails from a reader, but it is not anonymous: an IPv4 address can be
+  found by trying all of them.
+- **Without Redis** (spec §9.3) requests go on. Each replica then counts in memory, with half of each
+  limit (rounded down, at least 1), and starts with full buckets. A call of Redis takes at most
+  250 ms and is never repeated. After a failed one, the replica stays local for 5 s, and then one
+  request tries Redis again. The log has one line `rate_limiter_degraded` at the start and one
+  `rate_limiter_recovered` at the end, and the gauge `go_api_rate_limiter_degraded` is `1` in between.
+- In memory, a limit keeps at most 100,000 keys. When they are all in use, it refuses new clients.
+- A refused session or question writes one log line, `rate limited`, with the name of the limit and,
+  for a question, the `session_id`. No log line has the IP.
+
+**Trusted proxies.** The client is the address of the connection. Behind a proxy or load balancer, set
+`GO_API_TRUSTED_PROXIES` to its addresses. For a request from one of them, go-api reads
+`X-Forwarded-For` from the right and takes the first address that is not a trusted proxy. The part to
+the left of it can be forged and is ignored, like `Forwarded` and `X-Real-IP`. The proxy has to append
+the address of its client to the header, or replace the header with it.
+
+Limits of the rate limits in this version:
+
+- Behind a proxy or load balancer without `GO_API_TRUSTED_PROXIES`, all visitors share one IP and its
+  limits. The same is true in Compose, where every request from the host has the address of the Docker
+  network.
+- Visitors behind one office or mobile network share an IP too.
+- The Helm chart has no Redis yet, so go-api there runs with the local limits.
+- Redis has no password or TLS setting yet. It has to be a single Redis, not a cluster.
+
 ### Administrators
 
 Create one in a workspace that exists (`make seed` prints the ID of the demo one). From the root of
@@ -173,18 +225,18 @@ SQL
   `Host` header, so a proxy has to pass that on unchanged.
 - **Login limits**: 20 attempts per minute for a client IP (an IPv6 address counts as its /64), and 5
   per minute for an IP and email together. There is no limit for an email alone, because anybody
-  could then lock an administrator out. At most 4 password checks run at once, and a login waits up
-  to 2 s for its turn. Above a limit the answer is `429 rate_limited` with `Retry-After`.
+  could then lock an administrator out. The replicas share both; see "Rate limits" above. At most 4
+  password checks run at once in a replica, and a login waits up to 2 s for its turn. Above a limit
+  the answer is `429 rate_limited` with `Retry-After`.
 - A wrong password, an unknown email and a disabled user get the same `401`, each after one password
   check.
 - **Log lines**: `admin login` with the `outcome` (`ok`, `wrong_credentials` or `rate_limited`), and
-  `admin logout`. A successful login and a logout also have the `user_id`. The email is never logged,
-  also not for a failure: people type passwords into the email field.
+  `admin logout`. A successful login and a logout also have the `user_id`, and a `rate_limited` login
+  the `limit`: `login_ip`, `login_account` or `password_checks`. The email is never logged, also not
+  for a failure: people type passwords into the email field.
 
 Limits of the login in this version:
 
-- The login limits are per replica and lost on a restart. `X-Forwarded-For` is ignored, so behind a
-  proxy all clients share one IP.
 - The cookie is always `Secure`. Browsers accept that on `http://localhost` and `http://127.0.0.1`,
   but Safari does not.
 - There is no password change or reset, and no command to disable a user.
@@ -285,7 +337,7 @@ Limits of the upload in this version:
 
 ### Limits of this version
 
-- No rate limits by IP and no human check for guests yet: only the session lifetime and the questions per
+- No human check for guests yet: only the rate limits, the session lifetime and the questions per
   session (`max_messages` in `app.sites.session_limits`, default 50; then
   `429 budget_exceeded`).
 - A source always has `available: true` and no `url`: go-api cannot check the documents yet.
@@ -310,7 +362,7 @@ Settings come from environment variables only:
 | `GO_API_LOG_LEVEL`            | `info`                   | `debug`, `info`, `warn` or `error`                    |
 | `GO_API_DATABASE_URL`         | unset                    | PostgreSQL connection string. Leave the password out: it comes from `PGPASSWORD` |
 | `GO_API_DB_MAX_CONNS`         | `20`                     | Connection pool size, 1 to 100                        |
-| `GO_API_REDIS_ADDR`           | `redis:6379`             | Only for the readiness check                          |
+| `GO_API_REDIS_ADDR`           | `redis:6379`             | The Redis of the rate limits, `host:port`. The readiness check reports it too |
 | `GO_API_AI_SERVICE_URL`       | `http://ai-service:8000` | Base URL of ai-service                                |
 | `GO_API_AI_SERVICE_TOKEN`     | unset                    | The `AI_SERVICE_INTERNAL_API_TOKEN` of ai-service. Printable ASCII without spaces |
 | `GO_API_MESSAGE_DEADLINE`     | `60s`                    | Handler deadline of a question, 5s to 5m              |
@@ -321,6 +373,11 @@ Settings come from environment variables only:
 | `GO_API_ADMIN_UI_ORIGIN`      | unset                    | The origin of the admin UI (`ADMIN_UI_ORIGIN` in `public.yaml`), for example `https://admin.example.org`. `http` or `https`, a lowercase host, no path and no `/` at the end. A port only if it is not the default one (`443`, `80`): browsers leave that out |
 | `GO_API_UPLOAD_MAX_BYTES`     | `10485760`               | Largest file of an upload, 1 to 104857600             |
 | `GO_API_UPLOAD_DEADLINE`      | `60s`                    | Handler deadline of an upload, reading the file included, 5s to 5m; above `GO_API_DEADLINE_MARGIN` |
+| `GO_API_SESSIONS_PER_MINUTE`  | `5`                      | New sessions for an IP and site, 1 to 10000           |
+| `GO_API_SESSIONS_PER_DAY`     | `30`                     | The same per day, 1 to 100000                         |
+| `GO_API_MESSAGES_PER_MINUTE`  | `10`                     | Questions of a session, 1 to 10000                    |
+| `GO_API_MESSAGES_PER_HOUR`    | `60`                     | Questions of an IP, 1 to 100000                       |
+| `GO_API_TRUSTED_PROXIES`      | unset                    | IP addresses or CIDR ranges of the proxies in front of go-api, separated by commas. `0.0.0.0/0` and `::/0` are refused: they would trust every client |
 
 - An invalid value stops the service at startup with an error that names the variable. The
   errors never quote the database URL, the URL of ai-service or the token.
@@ -339,4 +396,5 @@ Settings come from environment variables only:
 
 The migrations of the `app` schema are in `migrations` (see the root README). go-api connects as
 `app_service`. The DB tests need `GO_API_TEST_DATABASE_URL` and skip without it; `make test-db`
-sets it.
+sets it. In the same way, the tests of the rate limits against Redis need `GO_API_TEST_REDIS_ADDR`,
+and `make test-db` starts a second Redis for them.

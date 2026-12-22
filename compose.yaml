@@ -261,6 +261,14 @@ services:
       # The origin of the admin UI, for the login (services/go-api/README.md, "Administrators").
       # Empty: only go-api's own origin.
       GO_API_ADMIN_UI_ORIGIN: ${GO_API_ADMIN_UI_ORIGIN:-}
+      # The rate limits of guests (services/go-api/README.md, "Rate limits"). Empty: the defaults.
+      # No depends_on redis: without it go-api counts in memory (spec §9.3).
+      GO_API_SESSIONS_PER_MINUTE: ${GO_API_SESSIONS_PER_MINUTE:-}
+      GO_API_SESSIONS_PER_DAY: ${GO_API_SESSIONS_PER_DAY:-}
+      GO_API_MESSAGES_PER_MINUTE: ${GO_API_MESSAGES_PER_MINUTE:-}
+      GO_API_MESSAGES_PER_HOUR: ${GO_API_MESSAGES_PER_HOUR:-}
+      # The proxies whose X-Forwarded-For is believed. Empty: none.
+      GO_API_TRUSTED_PROXIES: ${GO_API_TRUSTED_PROXIES:-}
     ports:
       - 127.0.0.1:${GO_API_HOST_PORT:-8090}:8090
     healthcheck:

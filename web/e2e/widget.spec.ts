@@ -171,6 +171,37 @@ test.describe("chat widget", () => {
     expect(answers[1].messageId).toBe(answers[0].messageId);
   });
 
+  test("says to wait when go-api limits the requests", async ({ page }) => {
+    let requests = 0;
+    // Every request is answered here: the test creates no session, which would count against the limit.
+    await page.route("**/api/v1/sites/*/sessions", async (route) => {
+      requests += 1;
+      await route.fulfill({
+        status: 429,
+        headers: { "Retry-After": "12" },
+        json: {
+          error: { code: "rate_limited", retryable: true },
+          request_id: "00000000-0000-4000-8000-000000000000",
+        },
+      });
+    });
+    await page.goto(`/embed/${site?.siteKey}`);
+    const { log, input, send, retry, answer } = widget(page);
+    const limited = log.getByText("Too many questions. Please wait a moment.");
+
+    await input.fill(question);
+    await send.click();
+
+    await expect(limited).toBeVisible();
+    await expect(log.getByText(unavailable)).toHaveCount(0);
+    await expect(answer).toHaveCount(0);
+    await retry.click();
+
+    await expect.poll(() => requests).toBe(2);
+    await expect(limited).toBeVisible();
+    await expect(log.getByText(question, { exact: true })).toHaveCount(1);
+  });
+
   test("works in a frame on an allowed origin", async ({ page }) => {
     await page.goto(`http://localhost:${port}/`);
     const { input, send, answer, sources } = widget(page.frameLocator("iframe"));

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -42,6 +43,11 @@ const (
 	// (AI_SERVICE_UPLOAD_MAX_BYTES).
 	DefaultUploadMaxBytes = 10 << 20
 	DefaultUploadDeadline = 60 * time.Second
+	// The rate limits of guests (spec §9.2).
+	DefaultSessionsPerMinute = 5
+	DefaultSessionsPerDay    = 30
+	DefaultMessagesPerMinute = 10
+	DefaultMessagesPerHour   = 60
 )
 
 // Limits of the settings.
@@ -57,6 +63,9 @@ const (
 	maxUploadMaxBytes     = 100 << 20
 	minUploadDeadline     = 5 * time.Second
 	maxUploadDeadline     = 5 * time.Minute
+	maxPerMinute          = 10_000
+	// maxPerLongPeriod is for the rate limits per hour and per day.
+	maxPerLongPeriod = 100_000
 )
 
 // originPattern is an http(s) origin as a browser sends it: a lowercase host name or IPv4
@@ -90,7 +99,8 @@ type Config struct {
 	DatabaseURL string
 	// DBMaxConns is the size of the connection pool (GO_API_DB_MAX_CONNS).
 	DBMaxConns int32
-	// RedisAddr is only dialed by the readiness check for now (GO_API_REDIS_ADDR).
+	// RedisAddr is the Redis of the rate limits (GO_API_REDIS_ADDR). While it does not answer, each
+	// replica counts in memory.
 	RedisAddr string
 	// AIServiceURL is the base URL of ai-service (GO_API_AI_SERVICE_URL).
 	AIServiceURL string
@@ -120,6 +130,17 @@ type Config struct {
 	// UploadDeadline is the handler deadline of an upload, reading the file included
 	// (GO_API_UPLOAD_DEADLINE).
 	UploadDeadline time.Duration
+	// SessionsPerMinute and SessionsPerDay limit the new guest sessions of a client IP on one site
+	// (GO_API_SESSIONS_PER_MINUTE, GO_API_SESSIONS_PER_DAY).
+	SessionsPerMinute int
+	SessionsPerDay    int
+	// MessagesPerMinute limits the questions of a session (GO_API_MESSAGES_PER_MINUTE), and
+	// MessagesPerHour those of a client IP (GO_API_MESSAGES_PER_HOUR).
+	MessagesPerMinute int
+	MessagesPerHour   int
+	// TrustedProxies are the proxies whose X-Forwarded-For is believed (GO_API_TRUSTED_PROXIES).
+	// Nil means none: the client is then the peer of the connection.
+	TrustedProxies []netip.Prefix
 }
 
 // String describes the settings without the secrets.
@@ -151,6 +172,11 @@ func (c Config) LogValue() slog.Value {
 		slog.String("admin_ui_origin", c.AdminUIOrigin),
 		slog.Int64("upload_max_bytes", c.UploadMaxBytes),
 		slog.Duration("upload_deadline", c.UploadDeadline),
+		slog.Int("sessions_per_minute", c.SessionsPerMinute),
+		slog.Int("sessions_per_day", c.SessionsPerDay),
+		slog.Int("messages_per_minute", c.MessagesPerMinute),
+		slog.Int("messages_per_hour", c.MessagesPerHour),
+		slog.Any("trusted_proxies", c.TrustedProxies),
 	)
 }
 
@@ -192,7 +218,7 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 	errs = append(errs, loadStorage(&cfg, getenv), loadAIService(&cfg, getenv), loadWidget(&cfg, getenv),
-		loadAdmin(&cfg, getenv), loadUpload(&cfg, getenv))
+		loadAdmin(&cfg, getenv), loadUpload(&cfg, getenv), loadRateLimits(&cfg, getenv))
 
 	if err := errors.Join(errs...); err != nil {
 		return Config{}, err
@@ -283,6 +309,58 @@ func loadUpload(cfg *Config, getenv func(string) string) error {
 			Prefix, cfg.DeadlineMargin, cfg.UploadDeadline)
 	}
 	return errors.Join(sizeErr, deadlineErr, orderErr)
+}
+
+// loadRateLimits reads the rate limits of guests, and the proxies that name the client.
+func loadRateLimits(cfg *Config, getenv func(string) string) error {
+	var sessionMinuteErr, sessionDayErr, messageMinuteErr, messageHourErr, proxiesErr error
+	cfg.SessionsPerMinute, sessionMinuteErr = intBetween(getenv, "SESSIONS_PER_MINUTE",
+		DefaultSessionsPerMinute, 1, maxPerMinute)
+	cfg.SessionsPerDay, sessionDayErr = intBetween(getenv, "SESSIONS_PER_DAY",
+		DefaultSessionsPerDay, 1, maxPerLongPeriod)
+	cfg.MessagesPerMinute, messageMinuteErr = intBetween(getenv, "MESSAGES_PER_MINUTE",
+		DefaultMessagesPerMinute, 1, maxPerMinute)
+	cfg.MessagesPerHour, messageHourErr = intBetween(getenv, "MESSAGES_PER_HOUR",
+		DefaultMessagesPerHour, 1, maxPerLongPeriod)
+	cfg.TrustedProxies, proxiesErr = parseProxies(getenv(Prefix + "TRUSTED_PROXIES"))
+	return errors.Join(sessionMinuteErr, sessionDayErr, messageMinuteErr, messageHourErr, proxiesErr)
+}
+
+// parseProxies reads IP addresses and CIDR ranges, separated by commas.
+func parseProxies(list string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(list) == "" {
+		return nil, nil
+	}
+	var proxies []netip.Prefix
+	for entry := range strings.SplitSeq(list, ",") {
+		entry = strings.TrimSpace(entry)
+		proxy, ok := parseProxy(entry)
+		if !ok {
+			return nil, fmt.Errorf("%sTRUSTED_PROXIES: want IP addresses or CIDR ranges separated by commas, got %q", Prefix, entry)
+		}
+		if proxy.Bits() == 0 {
+			return nil, fmt.Errorf("%sTRUSTED_PROXIES: %q would trust every client", Prefix, entry)
+		}
+		proxies = append(proxies, proxy)
+	}
+	return proxies, nil
+}
+
+// parseProxy returns an IPv4-mapped entry as IPv4, the form in which package clientip compares.
+func parseProxy(entry string) (netip.Prefix, bool) {
+	proxy, err := netip.ParsePrefix(entry)
+	if err != nil {
+		addr, err := netip.ParseAddr(entry)
+		if err != nil || addr.Zone() != "" {
+			return netip.Prefix{}, false
+		}
+		proxy = netip.PrefixFrom(addr, addr.BitLen())
+	}
+	const mappedBits = 96
+	if proxy.Addr().Is4In6() && proxy.Bits() >= mappedBits {
+		proxy = netip.PrefixFrom(proxy.Addr().Unmap(), proxy.Bits()-mappedBits)
+	}
+	return proxy.Masked(), true
 }
 
 // intBetween reads an integer variable; name is without the prefix.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/health"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/metrics"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
@@ -32,7 +33,7 @@ func TestNewHandlerCountsRoutesWithoutPathValues(t *testing.T) {
 	m := metrics.New()
 	h := server.NewHandler(discard, m,
 		health.Routes(nil, nil),
-		widget.New(nil, nil, widget.Config{}, discard).Routes)
+		widget.New(nil, nil, nil, clientip.New(nil), widget.Config{}, discard).Routes)
 
 	requests := []struct {
 		method, target string

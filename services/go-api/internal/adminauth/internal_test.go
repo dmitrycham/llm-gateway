@@ -10,6 +10,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/ratelimit"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 )
 
@@ -34,7 +36,7 @@ func TestLoginWaitsForAFreeCheck(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				h := New(noUsers{}, Config{SessionTTL: time.Hour}, slog.New(slog.DiscardHandler))
+				h := New(noUsers{}, ratelimit.NewMemory(100, time.Now), clientip.New(nil), Config{SessionTTL: time.Hour}, slog.New(slog.DiscardHandler))
 				if cap(h.checks) != 4 {
 					t.Fatalf("%d checks at once, want 4", cap(h.checks))
 				}

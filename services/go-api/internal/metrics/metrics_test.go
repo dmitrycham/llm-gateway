@@ -293,6 +293,27 @@ func TestMetricFamilies(t *testing.T) {
 	}
 }
 
+// The gauge is there from the start, without labels, and follows the hook of the limiter.
+func TestRateLimiterDegraded(t *testing.T) {
+	m := metrics.New()
+	wantLines(t, scrape(t, m), `# TYPE go_api_rate_limiter_degraded gauge`, `go_api_rate_limiter_degraded 0`)
+	cases := []struct {
+		name     string
+		degraded bool
+		want     string
+	}{
+		{"degraded", true, "1"},
+		{"still degraded", true, "1"},
+		{"recovered", false, "0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m.SetRateLimiterDegraded(tc.degraded)
+			wantLines(t, scrape(t, m), "go_api_rate_limiter_degraded "+tc.want)
+		})
+	}
+}
+
 // Each Metrics has its own registry.
 func TestNewIsIndependent(t *testing.T) {
 	first, second := metrics.New(), metrics.New()

@@ -3,6 +3,8 @@ package config_test
 import (
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -34,8 +36,12 @@ func TestLoadDefaults(t *testing.T) {
 		AdminSessionTTL:    8 * time.Hour,
 		UploadMaxBytes:     10485760,
 		UploadDeadline:     60 * time.Second,
+		SessionsPerMinute:  5,
+		SessionsPerDay:     30,
+		MessagesPerMinute:  10,
+		MessagesPerHour:    60,
 	}
-	if cfg != want {
+	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
 	}
 }
@@ -60,6 +66,11 @@ func TestLoadOverrides(t *testing.T) {
 		"GO_API_ADMIN_UI_ORIGIN":      "https://admin.example.org",
 		"GO_API_UPLOAD_MAX_BYTES":     "2048",
 		"GO_API_UPLOAD_DEADLINE":      "90s",
+		"GO_API_SESSIONS_PER_MINUTE":  "7",
+		"GO_API_SESSIONS_PER_DAY":     "70",
+		"GO_API_MESSAGES_PER_MINUTE":  "11",
+		"GO_API_MESSAGES_PER_HOUR":    "110",
+		"GO_API_TRUSTED_PROXIES":      "10.0.0.0/8",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -83,8 +94,13 @@ func TestLoadOverrides(t *testing.T) {
 		AdminUIOrigin:      "https://admin.example.org",
 		UploadMaxBytes:     2048,
 		UploadDeadline:     90 * time.Second,
+		SessionsPerMinute:  7,
+		SessionsPerDay:     70,
+		MessagesPerMinute:  11,
+		MessagesPerHour:    110,
+		TrustedProxies:     []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 	}
-	if cfg != want {
+	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
 	}
 }

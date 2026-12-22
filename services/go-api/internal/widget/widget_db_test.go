@@ -14,7 +14,6 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
-	"github.com/dmitrycham/llm-gateway/services/go-api/internal/widget"
 )
 
 // TestFullRunWithDatabase needs PostgreSQL with the app migrations (scripts/test-db.sh).
@@ -58,7 +57,7 @@ func TestFullRunWithDatabase(t *testing.T) {
 
 	ai := &fakeAI{}
 	logger := slog.New(slog.DiscardHandler)
-	router := server.NewRouter(logger, widget.New(db, startAI(t, ai), defaultConfig, logger).Routes)
+	router := server.NewRouter(logger, newWidget(db, startAI(t, ai), defaultConfig, logger).Routes)
 
 	created := do(ctx, t, router, http.MethodPost, "/api/v1/sites/"+siteKey+"/sessions", nil, "")
 	if created.code != 201 {
