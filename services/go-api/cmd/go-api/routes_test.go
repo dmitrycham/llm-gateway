@@ -72,6 +72,16 @@ func TestBuildRoutesAdmin(t *testing.T) {
 		want           string
 	}{
 		{
+			name: "upload without a database", method: "POST",
+			path:   "/api/v1/workspaces/0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a/documents",
+			status: 503, want: `"dependency":"postgres"`,
+		},
+		{
+			name: "upload without a cookie", database: unreachable, method: "POST",
+			path:   "/api/v1/workspaces/0193a1f0-9d12-7c33-a1b2-6f8e9d0c1b2a/documents",
+			status: 401, want: `"code":"unauthenticated"`,
+		},
+		{
 			name: "login without a database", method: "POST", path: "/api/v1/auth/login",
 			status: 503, want: `"dependency":"postgres"`,
 		},

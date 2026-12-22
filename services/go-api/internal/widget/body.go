@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"net/http"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/apierror"
@@ -67,17 +66,11 @@ func parseMessage(body []byte) (string, *apierror.Error) {
 		return "", jsonbody.ValidationFailed(field, "must be a string")
 	case utf8.RuneCountInString(message) > maxMessageLength:
 		return "", messageTooLong()
-	case strings.TrimFunc(message, isBlank) == "":
+	case jsonbody.IsBlank(message):
 		return "", jsonbody.ValidationFailed(field, "must not be blank")
 	case strings.ContainsRune(message, 0):
 		// PostgreSQL text cannot hold it.
 		return "", jsonbody.ValidationFailed(field, "must not contain a NUL character")
 	}
 	return message, nil
-}
-
-// isBlank is the whitespace of ai-service (Python's str.strip), which refuses a blank message
-// too: Unicode white space and the separators U+001C to U+001F.
-func isBlank(r rune) bool {
-	return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
 }

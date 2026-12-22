@@ -20,6 +20,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/adminauth"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/config"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/documents"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/health"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/metrics"
@@ -34,6 +35,8 @@ type listenFunc func(ctx context.Context, addr string) (net.Listener, error)
 
 func main() {
 	if len(os.Args) > 1 {
+		// Without this, a closed stdout kills the process before it can report the error.
+		signal.Ignore(syscall.SIGPIPE)
 		if err := runCommand(context.Background(), os.Args[1:], os.Getenv, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintln(os.Stderr, "go-api:", err)
 			os.Exit(1)
@@ -138,15 +141,17 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 
 // buildRoutes connects the routes to PostgreSQL, Redis and ai-service. Without the settings of
 // one of them go-api still starts, and the routes that need it answer 503: the widget routes
-// need PostgreSQL and ai-service, the admin routes only PostgreSQL (the Helm chart sets neither
-// yet). closeStore is never nil without an error.
+// and the document upload need PostgreSQL and ai-service, the other admin routes only PostgreSQL
+// (the Helm chart sets neither yet). closeStore is never nil without an error.
 func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
 ) (routes []func(chi.Router), closeStore func(), err error) {
 	// Interfaces, set only when configured: a nil pointer in an interface is not nil.
 	var (
 		db       widget.Store
 		admins   adminauth.Store
+		audit    documents.AuditStore
 		ai       widget.Answerer
+		uploader documents.Uploader
 		postgres health.Check
 	)
 	closeStore = func() {}
@@ -156,16 +161,16 @@ func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
 		if err != nil {
 			return nil, nil, fmt.Errorf("ai-service: %w", err)
 		}
-		ai = client
+		ai, uploader = client, client
 	} else {
-		logger.Warn("GO_API_AI_SERVICE_TOKEN is not set: the widget routes answer 503")
+		logger.Warn("GO_API_AI_SERVICE_TOKEN is not set: the widget routes and the document upload answer 503")
 	}
 	if cfg.DatabaseURL != "" {
 		pool, err := store.Open(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
 		if err != nil {
 			return nil, nil, fmt.Errorf("database: %w", err)
 		}
-		db, admins, closeStore = pool, pool, pool.Close
+		db, admins, audit, closeStore = pool, pool, pool, pool.Close
 		postgres = func(ctx context.Context) bool { return pool.Ping(ctx) == nil }
 	} else {
 		logger.Warn("GO_API_DATABASE_URL is not set: the widget and admin routes answer 503")
@@ -181,12 +186,18 @@ func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
 		SessionTTL:    cfg.AdminSessionTTL,
 		AdminUIOrigin: cfg.AdminUIOrigin,
 	}, logger)
-	return []func(chi.Router){health.Routes(postgres, redis), handler.Routes, admin.Routes}, closeStore, nil
+	uploads := documents.New(uploader, audit, documents.Config{
+		MaxBytes: cfg.UploadMaxBytes,
+		Deadline: cfg.UploadDeadline,
+	}, logger)
+	return []func(chi.Router){
+		health.Routes(postgres, redis), handler.Routes, admin.Routes, uploads.Routes(admin),
+	}, closeStore, nil
 }
 
 // newAIServiceHTTPClient has no timeout: the deadline of a call is the one of its context. The
 // transport sends traceparent (spec §4.2). A redirect is not followed: it would send the
-// question a second time.
+// question or the file a second time.
 func newAIServiceHTTPClient() *http.Client {
 	return &http.Client{
 		Transport: otelhttp.NewTransport(http.DefaultTransport),

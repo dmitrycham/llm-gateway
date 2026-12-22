@@ -93,8 +93,9 @@ dev-key: ## Issue a gateway API key (NAME=dev, optional WORKSPACE_ID=<uuid>, PII
 		$(if $(LOCAL_ONLY),--local-only=$(LOCAL_ONLY)) \
 		$(if $(ALLOWED_PROVIDERS),--allowed-providers "$(ALLOWED_PROVIDERS)")
 
-create-admin: ## Create an administrator, owner of a workspace (EMAIL=<email>, WORKSPACE_ID=<uuid>); the password is printed once
-	docker compose exec -T go-api go-api create-admin --email "$(EMAIL)" --workspace-id "$(WORKSPACE_ID)"
+create-admin: ## Create an administrator of a workspace (EMAIL=<email>, WORKSPACE_ID=<uuid>, ROLE=owner|editor, default owner); the password is printed once
+	docker compose exec -T go-api go-api create-admin --email "$(EMAIL)" --workspace-id "$(WORKSPACE_ID)" \
+		$(if $(ROLE),--role "$(ROLE)")
 
 budget-set: ## Set a budget: monthly, or daily for a site (SCOPE=workspace|site|indexing, SCOPE_ID=<workspace uuid, or site uuid for site>, USD=<decimal>|off, TOKENS=<n>|off); applies to the current period at once
 	docker compose exec -T gateway gateway budget set --scope "$(or $(SCOPE),workspace)" --scope-id "$(SCOPE_ID)" \

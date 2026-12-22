@@ -8,11 +8,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// RoleOwner is the role in app.workspace_members of the administrator that create-admin makes.
-const RoleOwner = "owner"
+// The roles in app.workspace_members. Package permission has what each of them may do.
+const (
+	RoleOwner  = "owner"
+	RoleEditor = "editor"
+)
 
 var (
 	// ErrEmailTaken means that a user with the email exists, also a disabled one.
@@ -50,9 +52,9 @@ type AdminSession struct {
 	Memberships []Membership
 }
 
-// CreateAdmin creates a user as the owner of an existing workspace, in one transaction. The email
-// has to be in lowercase.
-func (s *Store) CreateAdmin(ctx context.Context, email, passwordHash string, workspaceID uuid.UUID,
+// CreateAdmin creates a user with the role in an existing workspace, and its audit event, in one
+// transaction. The email has to be in lowercase.
+func (s *Store) CreateAdmin(ctx context.Context, email, passwordHash string, workspaceID uuid.UUID, role string,
 ) (uuid.UUID, error) {
 	userID := newID()
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -67,23 +69,30 @@ func (s *Store) CreateAdmin(ctx context.Context, email, passwordHash string, wor
 		if err != nil {
 			return fmt.Errorf("lock workspace: %w", err)
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO app.users (id, email, password_hash) VALUES ($1, $2, $3)`,
+		// DO NOTHING, not a unique violation: PostgreSQL would log its detail, which holds the email.
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO app.users (id, email, password_hash) VALUES ($1, $2, $3)
+			ON CONFLICT (email) DO NOTHING`,
 			userID, email, passwordHash)
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
-			// Not wrapped: the detail of the error holds the email.
-			return ErrEmailTaken
-		}
 		if err != nil {
 			return fmt.Errorf("insert user: %w", err)
 		}
+		if tag.RowsAffected() == 0 {
+			return ErrEmailTaken
+		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO app.workspace_members (workspace_id, user_id, role) VALUES ($1, $2, $3)`,
-			workspaceID, userID, RoleOwner,
+			workspaceID, userID, role,
 		); err != nil {
 			return fmt.Errorf("insert member: %w", err)
 		}
-		return nil
+		// Without an actor and a request ID: an operator runs the command.
+		return insertAudit(ctx, tx, AuditEvent{
+			WorkspaceID: workspaceID,
+			Action:      ActionAdminCreated,
+			TargetType:  TargetUser,
+			TargetID:    userID,
+		})
 	})
 	switch {
 	case errors.Is(err, ErrWorkspaceNotFound):

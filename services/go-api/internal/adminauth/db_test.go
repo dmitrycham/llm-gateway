@@ -53,7 +53,7 @@ func TestFullRunWithDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	userID, err := db.CreateAdmin(ctx, email, hash, workspace)
+	userID, err := db.CreateAdmin(ctx, email, hash, workspace, store.RoleOwner)
 	if err != nil {
 		t.Fatal(err)
 	}
