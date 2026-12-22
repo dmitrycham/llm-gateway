@@ -57,8 +57,28 @@ func (s *Store) AllowedOrigins(ctx context.Context, siteKey string) ([]string, e
 	return origins, nil
 }
 
+// SiteID returns the ID of the site with the key.
+func (s *Store) SiteID(ctx context.Context, siteKey string) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := s.pool.QueryRow(ctx, `
+		SELECT s.id
+		FROM app.sites s
+		JOIN app.workspaces w ON w.id = s.workspace_id
+		WHERE s.site_key = $1 AND w.deleted_at IS NULL`,
+		siteKey,
+	).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, ErrSiteNotFound
+	}
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("store: site id: %w", err)
+	}
+	return id, nil
+}
+
 // CreateSession creates a session of the site for ttl. The table gets only the hash of the
-// token. ip_hash stays NULL until there are rate limits by IP.
+// token. ip_hash stays NULL: the rate limits do not need it, and a hash worth storing needs a
+// secret, because all IPv4 addresses can be tried.
 func (s *Store) CreateSession(ctx context.Context, siteKey string, tokenHash []byte, ttl time.Duration,
 ) (NewSession, error) {
 	created := NewSession{ID: newID()}

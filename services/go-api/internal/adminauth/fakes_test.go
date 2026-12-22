@@ -21,7 +21,9 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/adminauth"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/ratelimit"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 )
@@ -183,6 +185,24 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+// fullLimiter is the memory limiter with the full capacity, as Redis gives it: Memory alone gives half.
+type fullLimiter struct{ *ratelimit.Memory }
+
+func newFullLimiter() fullLimiter { return fullLimiter{ratelimit.NewMemory(1000, time.Now)} }
+
+func (l fullLimiter) Allow(ctx context.Context, checks ...ratelimit.Check) ratelimit.Decision {
+	doubled := slices.Clone(checks)
+	for i := range doubled {
+		doubled[i].Limit.Capacity *= 2
+	}
+	return l.Memory.Allow(ctx, doubled...)
+}
+
+// newAdmin is adminauth.New with its own limiter and no trusted proxy.
+func newAdmin(db adminauth.Store, cfg adminauth.Config, logger *slog.Logger) *adminauth.Handler {
+	return adminauth.New(db, newFullLimiter(), clientip.New(nil), cfg, logger)
+}
+
 type harness struct {
 	t       *testing.T
 	store   *fakeStore
@@ -204,7 +224,7 @@ func newHarness(t *testing.T, uiOrigin string) *harness {
 		},
 	}
 	logger := logging.New(h.logs, slog.LevelDebug)
-	h.admin = adminauth.New(h.store, adminauth.Config{SessionTTL: sessionTTL, AdminUIOrigin: uiOrigin}, logger)
+	h.admin = newAdmin(h.store, adminauth.Config{SessionTTL: sessionTTL, AdminUIOrigin: uiOrigin}, logger)
 	h.handler = server.NewRouter(logger, h.admin.Routes)
 	return h
 }

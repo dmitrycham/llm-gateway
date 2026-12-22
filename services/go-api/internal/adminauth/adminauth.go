@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"math"
 	"net/http"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/password"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/ratelimit"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
@@ -27,19 +27,20 @@ import (
 // included.
 const storeTimeout = 5 * time.Second
 
-// Limits of the login.
+// Rate limits of the login: loginIP is per client IP, loginAccount per IP and email together. An
+// email alone has no limit: anybody could then lock its administrator out.
+var (
+	loginIP      = ratelimit.Limit{Name: "login_ip", Capacity: 20, Per: time.Minute}
+	loginAccount = ratelimit.Limit{Name: "login_account", Capacity: 5, Per: time.Minute}
+)
+
 const (
-	// ipAttempts is per client IP, accountAttempts per IP and email together. An email alone has
-	// no limit: anybody could then lock its administrator out.
-	ipAttempts      = 20
-	accountAttempts = 5
-	attemptsPer     = time.Minute
-	// maxLimitedKeys bounds the memory of each limiter.
-	maxLimitedKeys = 10_000
 	// maxChecks is how many password checks run at once: each one keeps a CPU busy.
 	maxChecks = 4
 	// maxCheckWait is how long a login waits for its check to start.
 	maxCheckWait = 2 * time.Second
+	// limitPasswordChecks is the name of this limit in the log line of a refused login.
+	limitPasswordChecks = "password_checks"
 )
 
 // dependencyPostgres is the value of details.dependency.
@@ -70,25 +71,25 @@ type Config struct {
 
 // Handler serves the auth routes.
 type Handler struct {
-	store    Store
-	cfg      Config
-	logger   *slog.Logger
-	ips      *ratelimit.Limiter
-	accounts *ratelimit.Limiter
+	store   Store
+	limiter ratelimit.Limiter
+	clients *clientip.Resolver
+	cfg     Config
+	logger  *slog.Logger
 	// checks holds one element per running password check.
 	checks chan struct{}
 }
 
 // New returns the handler. A nil db means that it is not configured: every route then answers
 // 503 dependency_unavailable. Pass a nil interface, not a nil pointer in one.
-func New(db Store, cfg Config, logger *slog.Logger) *Handler {
+func New(db Store, limiter ratelimit.Limiter, clients *clientip.Resolver, cfg Config, logger *slog.Logger) *Handler {
 	return &Handler{
-		store:    db,
-		cfg:      cfg,
-		logger:   logger,
-		ips:      ratelimit.New(ipAttempts, attemptsPer, maxLimitedKeys, time.Now),
-		accounts: ratelimit.New(accountAttempts, attemptsPer, maxLimitedKeys, time.Now),
-		checks:   make(chan struct{}, maxChecks),
+		store:   db,
+		limiter: limiter,
+		clients: clients,
+		cfg:     cfg,
+		logger:  logger,
+		checks:  make(chan struct{}, maxChecks),
 	}
 }
 
@@ -110,9 +111,9 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		apierror.Write(w, r, originNotAllowed())
 		return
 	}
-	ip := clientIP(r)
-	if ok, retryAfter := h.ips.Allow(ip); !ok {
-		h.rateLimited(w, r, retryAfter)
+	ip := h.clients.Key(r)
+	if decision := h.limiter.Allow(r.Context(), ratelimit.Check{Limit: loginIP, Key: ip}); !decision.OK {
+		h.rateLimited(w, r, decision)
 		return
 	}
 	credentials, apiErr := readCredentials(w, r)
@@ -121,8 +122,9 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Neither part has a space.
-	if ok, retryAfter := h.accounts.Allow(ip + " " + credentials.email); !ok {
-		h.rateLimited(w, r, retryAfter)
+	account := ratelimit.Check{Limit: loginAccount, Key: ip + " " + credentials.email}
+	if decision := h.limiter.Allow(r.Context(), account); !decision.OK {
+		h.rateLimited(w, r, decision)
 		return
 	}
 
@@ -132,7 +134,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.startCheck(r.Context()) {
-		h.rateLimited(w, r, time.Second)
+		h.rateLimited(w, r, ratelimit.Decision{Limit: limitPasswordChecks, RetryAfter: time.Second})
 		return
 	}
 	correct, err := h.check(r.Context(), credentials.password, admin, found)
@@ -249,11 +251,10 @@ func (h *Handler) wrongCredentials(w http.ResponseWriter, r *http.Request) {
 	apierror.Write(w, r, apierror.AdminUnauthenticated(apierror.CodeUnauthenticated))
 }
 
-func (h *Handler) rateLimited(w http.ResponseWriter, r *http.Request, retryAfter time.Duration) {
-	h.logLogin(r.Context(), outcomeRateLimited)
-	seconds := max(int(math.Ceil(retryAfter.Seconds())), 1)
+func (h *Handler) rateLimited(w http.ResponseWriter, r *http.Request, refused ratelimit.Decision) {
+	h.logLogin(r.Context(), outcomeRateLimited, slog.String("limit", refused.Limit))
 	apierror.Write(w, r, apierror.New(http.StatusTooManyRequests, apierror.CodeRateLimited, true).
-		WithRetryAfter(seconds))
+		WithRetryAfter(refused.RetryAfterSeconds()))
 }
 
 // logLogin writes the one log line of a login attempt. It never gets the email, also not of a

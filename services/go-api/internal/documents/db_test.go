@@ -16,8 +16,10 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/adminauth"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/documents"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/password"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/ratelimit"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 )
@@ -65,7 +67,7 @@ func TestFullUploadWithDatabase(t *testing.T) {
 
 	ai := &uploader{result: aiservice.Uploaded{DocumentID: uuid.New(), VersionID: uuid.New(), JobID: uuid.New()}}
 	logger := slog.New(slog.DiscardHandler)
-	admin := adminauth.New(db, adminauth.Config{SessionTTL: time.Hour}, logger)
+	admin := adminauth.New(db, ratelimit.NewMemory(100, time.Now), clientip.New(nil), adminauth.Config{SessionTTL: time.Hour}, logger)
 	uploads := documents.New(ai, db, documents.Config{MaxBytes: maxBytes, Deadline: time.Minute}, logger)
 	router := server.NewRouter(logger, admin.Routes, uploads.Routes(admin))
 

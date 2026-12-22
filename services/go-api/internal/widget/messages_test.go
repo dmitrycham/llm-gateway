@@ -23,7 +23,6 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
-	"github.com/dmitrycham/llm-gateway/services/go-api/internal/widget"
 )
 
 const (
@@ -671,7 +670,7 @@ func TestAskStoresAnswerAfterClientLeft(t *testing.T) {
 		return aiservice.Answer{Text: "a", Grounding: "no_answer", Provider: "p", Model: "m"}, nil
 	})
 	logger := slog.New(slog.DiscardHandler)
-	router := server.NewRouter(logger, widget.New(db, ai, defaultConfig, logger).Routes)
+	router := server.NewRouter(logger, newWidget(db, ai, defaultConfig, logger).Routes)
 	do(ctx, t, router, http.MethodPost, "/api/v1/sessions/"+session.ID.String()+"/messages",
 		askHeader(key), messageBody(question))
 	all := db.snapshot()
@@ -702,7 +701,7 @@ func TestAskDialTimeout(t *testing.T) {
 	db, logs := newFakeStore(), &syncBuffer{}
 	session := db.addSession(testToken, false)
 	logger := logging.New(logs, slog.LevelDebug)
-	router := server.NewRouter(logger, widget.New(db, ai, defaultConfig, logger).Routes)
+	router := server.NewRouter(logger, newWidget(db, ai, defaultConfig, logger).Routes)
 	path := "/api/v1/sessions/" + session.ID.String() + "/messages"
 
 	rep := do(t.Context(), t, router, http.MethodPost, path, askHeader(key), messageBody(question))

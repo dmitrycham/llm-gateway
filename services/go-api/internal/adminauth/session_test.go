@@ -216,7 +216,7 @@ func TestRequireCSRF(t *testing.T) {
 
 func TestNotConfigured(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
-	router := server.NewRouter(logger, adminauth.New(nil, adminauth.Config{SessionTTL: sessionTTL}, logger).Routes)
+	router := server.NewRouter(logger, newAdmin(nil, adminauth.Config{SessionTTL: sessionTTL}, logger).Routes)
 	for _, in := range []request{
 		{method: http.MethodPost, path: loginPath, body: loginBody(testEmail, testPassword)},
 		{method: http.MethodGet, path: sessionPath},

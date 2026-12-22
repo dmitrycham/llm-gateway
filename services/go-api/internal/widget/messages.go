@@ -14,6 +14,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/jsonbody"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/ratelimit"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 )
@@ -62,6 +63,14 @@ func (h *Handler) sendMessage(w http.ResponseWriter, r *http.Request) {
 
 	session, _, ok := h.authorize(w, r)
 	if !ok {
+		return
+	}
+	// Before the key, so a repeated question counts too. A refused one is not stored.
+	if decision := h.limiter.Allow(ctx,
+		ratelimit.Check{Limit: h.limits.messageSession, Key: session.ID.String()},
+		ratelimit.Check{Limit: h.limits.messageIP, Key: h.clients.Key(r)},
+	); !decision.OK {
+		h.rateLimited(w, r, decision, slog.String("session_id", session.ID.String()))
 		return
 	}
 	keys := r.Header.Values(idempotencyKeyHeader)

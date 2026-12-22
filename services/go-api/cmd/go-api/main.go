@@ -13,22 +13,28 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/adminauth"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/documents"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/health"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/metrics"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/ratelimit"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/telemetry"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/widget"
 )
+
+// maxLimitedKeys bounds the memory of each rate limit while Redis is down.
+const maxLimitedKeys = 100_000
 
 // listenFunc opens the listener; tests pass one that needs no port.
 type listenFunc func(ctx context.Context, addr string) (net.Listener, error)
@@ -91,12 +97,13 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 			logger.Warn("tracing shutdown", "error", err)
 		}
 	}()
-	routes, closeStore, err := buildRoutes(ctx, cfg, logger)
+	m := metrics.New()
+	routes, closeStores, err := buildRoutes(ctx, cfg, m, logger)
 	if err != nil {
 		return err
 	}
 	// After the server has stopped, so no request loses its connection.
-	defer closeStore()
+	defer closeStores()
 
 	// signal.Notify instead of signal.NotifyContext: the goroutine must tell a signal
 	// from a normal return of run, and it logs which signal arrived. Registered before
@@ -129,7 +136,6 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 	}
 	logger.Info("listening", "addr", publicLn.Addr().String(), "internal_addr", internalLn.Addr().String())
 
-	m := metrics.New()
 	public := server.New(server.NewHandler(logger, m, routes...), logger)
 	internal := server.New(server.NewInternalHandler(m), logger)
 	if err := server.RunWithInternal(ctx, public, publicLn, internal, internalLn, cfg.ShutdownTimeout); err != nil {
@@ -142,9 +148,10 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 // buildRoutes connects the routes to PostgreSQL, Redis and ai-service. Without the settings of
 // one of them go-api still starts, and the routes that need it answer 503: the widget routes
 // and the document upload need PostgreSQL and ai-service, the other admin routes only PostgreSQL
-// (the Helm chart sets neither yet). closeStore is never nil without an error.
-func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
-) (routes []func(chi.Router), closeStore func(), err error) {
+// (the Helm chart sets neither yet). Without Redis, the rate limits are counted in memory.
+// closeStores is never nil without an error.
+func buildRoutes(ctx context.Context, cfg config.Config, m *metrics.Metrics, logger *slog.Logger,
+) (routes []func(chi.Router), closeStores func(), err error) {
 	// Interfaces, set only when configured: a nil pointer in an interface is not nil.
 	var (
 		db       widget.Store
@@ -154,7 +161,7 @@ func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
 		uploader documents.Uploader
 		postgres health.Check
 	)
-	closeStore = func() {}
+	closeDB := func() {}
 
 	if cfg.AIServiceToken != "" {
 		client, err := aiservice.New(cfg.AIServiceURL, cfg.AIServiceToken, cfg.DeadlineMargin, newAIServiceHTTPClient())
@@ -170,19 +177,34 @@ func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
 		if err != nil {
 			return nil, nil, fmt.Errorf("database: %w", err)
 		}
-		db, admins, audit, closeStore = pool, pool, pool, pool.Close
+		db, admins, audit, closeDB = pool, pool, pool, pool.Close
 		postgres = func(ctx context.Context) bool { return pool.Ping(ctx) == nil }
 	} else {
 		logger.Warn("GO_API_DATABASE_URL is not set: the widget and admin routes answer 503")
 	}
 
+	sharedLimits := ratelimit.NewRedis(cfg.RedisAddr, nil)
+	closeStores = func() {
+		if err := sharedLimits.Close(); err != nil {
+			logger.Warn("rate limiter shutdown", "error", err)
+		}
+		closeDB()
+	}
+	limiter := ratelimit.NewFallback(sharedLimits, ratelimit.NewMemory(maxLimitedKeys, time.Now),
+		logger, m.SetRateLimiterDegraded)
+	clients := clientip.New(cfg.TrustedProxies)
+
 	redis := health.TCPCheck(cfg.RedisAddr, new(net.Dialer).DialContext)
-	handler := widget.New(db, ai, widget.Config{
+	handler := widget.New(db, ai, limiter, clients, widget.Config{
 		MessageDeadline:    cfg.MessageDeadline,
 		SessionTTL:         cfg.SessionTTL,
 		HistoryMaxMessages: cfg.HistoryMaxMessages,
+		SessionsPerMinute:  cfg.SessionsPerMinute,
+		SessionsPerDay:     cfg.SessionsPerDay,
+		MessagesPerMinute:  cfg.MessagesPerMinute,
+		MessagesPerHour:    cfg.MessagesPerHour,
 	}, logger)
-	admin := adminauth.New(admins, adminauth.Config{
+	admin := adminauth.New(admins, limiter, clients, adminauth.Config{
 		SessionTTL:    cfg.AdminSessionTTL,
 		AdminUIOrigin: cfg.AdminUIOrigin,
 	}, logger)
@@ -192,7 +214,7 @@ func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
 	}, logger)
 	return []func(chi.Router){
 		health.Routes(postgres, redis), handler.Routes, admin.Routes, uploads.Routes(admin),
-	}, closeStore, nil
+	}, closeStores, nil
 }
 
 // newAIServiceHTTPClient has no timeout: the deadline of a call is the one of its context. The

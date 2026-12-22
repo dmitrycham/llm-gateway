@@ -21,9 +21,11 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/adminauth"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/documents"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/metrics"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/ratelimit"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 )
@@ -156,7 +158,7 @@ func newHarness(t *testing.T, o options) *harness {
 		Memberships: []store.Membership{{WorkspaceID: h.workspace, Name: "w", Role: o.role}},
 	}}
 	h.logger = logging.New(h.logs, slog.LevelDebug)
-	admin := adminauth.New(admins, adminauth.Config{SessionTTL: time.Hour}, h.logger)
+	admin := adminauth.New(admins, ratelimit.NewMemory(100, time.Now), clientip.New(nil), adminauth.Config{SessionTTL: time.Hour}, h.logger)
 	ai := o.ai
 	if ai == nil && !o.noAI {
 		ai = h.ai

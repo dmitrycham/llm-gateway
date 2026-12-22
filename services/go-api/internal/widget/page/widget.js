@@ -14,6 +14,7 @@ const notice = document.getElementById('notice');
 // the same question again.
 const failures = {
   unavailable: { text: 'The answer is not available right now.', retry: true },
+  rateLimited: { text: 'Too many questions. Please wait a moment.', retry: true },
   expired: { text: 'The conversation has expired.', retry: true },
   limitReached: { text: 'You have reached the question limit of this conversation.', retry: false },
   tooLong: { text: 'The message is too long.', retry: false },
@@ -36,6 +37,8 @@ function newKey() {
 }
 
 function failureOf(status, error, creatingSession) {
+  // Before the general case, because it is retryable too.
+  if (status === 429 && error?.code === 'rate_limited') return failures.rateLimited;
   if (error?.retryable === true) return failures.unavailable;
   if (status === 429 && error?.code === 'budget_exceeded' && error.details?.scope === 'session') {
     return failures.limitReached;

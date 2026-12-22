@@ -21,7 +21,9 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/ratelimit"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/server"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/widget"
@@ -129,6 +131,23 @@ func (s *fakeStore) count(session uuid.UUID) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.counts[session]
+}
+
+// siteID is the ID that the fake gives a site: the same for every call.
+func siteID(siteKey string) uuid.UUID {
+	return uuid.NewSHA1(uuid.Nil, []byte(siteKey))
+}
+
+func (s *fakeStore) SiteID(_ context.Context, siteKey string) (uuid.UUID, error) {
+	done, err := s.enter("SiteID")
+	defer done()
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if _, ok := s.origins[siteKey]; !ok {
+		return uuid.Nil, store.ErrSiteNotFound
+	}
+	return siteID(siteKey), nil
 }
 
 func (s *fakeStore) CreateSession(_ context.Context, siteKey string, hash []byte, ttl time.Duration,
@@ -428,14 +447,49 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-var defaultConfig = widget.Config{MessageDeadline: time.Minute, SessionTTL: 24 * time.Hour, HistoryMaxMessages: 6}
+var defaultConfig = widget.Config{
+	MessageDeadline: time.Minute, SessionTTL: 24 * time.Hour, HistoryMaxMessages: 6,
+	SessionsPerMinute: 5, SessionsPerDay: 30, MessagesPerMinute: 10, MessagesPerHour: 60,
+}
 
 const testToken = "TOKEN-MARKER-0123456789"
+
+// fakeLimiter records the checks of every call and allows, unless a limit is in refuse.
+type fakeLimiter struct {
+	mu    sync.Mutex
+	calls [][]ratelimit.Check
+	// refuse is the wait of each limit name that refuses.
+	refuse map[string]time.Duration
+}
+
+func (l *fakeLimiter) Allow(_ context.Context, checks ...ratelimit.Check) ratelimit.Decision {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, slices.Clone(checks))
+	for _, c := range checks {
+		if after, ok := l.refuse[c.Limit.Name]; ok {
+			return ratelimit.Decision{Limit: c.Limit.Name, RetryAfter: after}
+		}
+	}
+	return ratelimit.Decision{OK: true}
+}
+
+func (l *fakeLimiter) recorded() [][]ratelimit.Check {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.calls)
+}
+
+// newWidget is widget.New with a limiter that allows everything and no trusted proxy.
+func newWidget(db widget.Store, ai widget.Answerer, cfg widget.Config, logger *slog.Logger) *widget.Handler {
+	return widget.New(db, ai, &fakeLimiter{}, clientip.New(nil), cfg, logger)
+}
 
 type harness struct {
 	t       *testing.T
 	store   *fakeStore
 	ai      *fakeAI
+	limiter *fakeLimiter
 	logs    *syncBuffer
 	handler http.Handler
 	session store.Session
@@ -443,9 +497,10 @@ type harness struct {
 
 func newHarness(t *testing.T, cfg widget.Config) *harness {
 	t.Helper()
-	h := &harness{t: t, store: newFakeStore(), ai: &fakeAI{}, logs: &syncBuffer{}}
+	h := &harness{t: t, store: newFakeStore(), ai: &fakeAI{}, limiter: &fakeLimiter{}, logs: &syncBuffer{}}
 	logger := logging.New(h.logs, slog.LevelDebug)
-	h.handler = server.NewRouter(logger, widget.New(h.store, startAI(t, h.ai), cfg, logger).Routes)
+	h.handler = server.NewRouter(logger,
+		widget.New(h.store, startAI(t, h.ai), h.limiter, clientip.New(nil), cfg, logger).Routes)
 	h.session = h.store.addSession(testToken, false)
 	return h
 }

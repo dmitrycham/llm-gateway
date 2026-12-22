@@ -41,6 +41,7 @@ type Metrics struct {
 	requests        *prometheus.CounterVec
 	requestDuration *prometheus.HistogramVec
 	inFlight        prometheus.Gauge
+	limiterDegraded prometheus.Gauge
 }
 
 // New returns the metrics, registered together with the Go runtime and process collectors.
@@ -60,13 +61,26 @@ func New() *Metrics {
 			Name: "go_api_http_requests_in_flight",
 			Help: "Requests the public listener is serving now, without health probes.",
 		}),
+		limiterDegraded: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "go_api_rate_limiter_degraded",
+			Help: "1 while Redis does not answer and the rate limits are counted in memory, else 0.",
+		}),
 	}
 	m.reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		m.requests, m.requestDuration, m.inFlight,
+		m.requests, m.requestDuration, m.inFlight, m.limiterDegraded,
 	)
 	return m
+}
+
+// SetRateLimiterDegraded sets go_api_rate_limiter_degraded; it is the hook of ratelimit.Fallback.
+func (m *Metrics) SetRateLimiterDegraded(degraded bool) {
+	value := 0.0
+	if degraded {
+		value = 1
+	}
+	m.limiterDegraded.Set(value)
 }
 
 // Handler serves the registry in the Prometheus text format.

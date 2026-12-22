@@ -10,7 +10,8 @@
 #    The append-only checks of gateway.audit_events also connect as migrator, the owner
 #    (GATEWAY_TEST_MIGRATOR_DATABASE_URL and GATEWAY_TEST_MIGRATOR_PASSWORD).
 # 3. Runs the go-api Go tests with GO_API_TEST_DATABASE_URL set. They connect as app_service,
-#    the role go-api uses.
+#    the role go-api uses. The rate limit tests get a Redis of their own
+#    (GO_API_TEST_REDIS_ADDR), because the one of the stack has no published port.
 # 4. Runs the ai-service tests marked `db` with AI_SERVICE_TEST_DATABASE_URL set. They
 #    connect as ai_service, the role under the RLS policies of ADR-008. Embedding profiles
 #    are read-only for ai_service, so the tests create them as migrator
@@ -72,17 +73,21 @@ migrate_schema() {
     "$@"
 }
 
-# The services to start again at the end; one EXIT trap starts them all.
+# The services to start again at the end; one EXIT trap starts them all. It also stops the Redis
+# of the go-api tests, which --rm then removes.
 stopped=()
-start_again() {
+test_redis=""
+clean_up() {
   local service
+  [[ -z "$test_redis" ]] || docker stop "$test_redis" >/dev/null ||
+    echo "could not stop the test Redis $test_redis" >&2
   # The ${…+…} form: bash 3.2 (macOS) treats an empty array as unset under set -u.
   for service in ${stopped[@]+"${stopped[@]}"}; do
     docker compose start "$service" || echo "could not start $service again" >&2
   done
 }
 # Set before any stop, so an interrupted stop is undone too. The exit code stays the tests'.
-trap start_again EXIT
+trap clean_up EXIT
 
 # The gateway's password was read above, while it was still running.
 for service in go-api ai-worker gateway; do
@@ -110,11 +115,25 @@ echo "==> go test services/gateway (with PostgreSQL)"
     go test -race -count=1 ./...
 )
 
-echo "==> go test services/go-api (with PostgreSQL)"
+# The image of the redis service, on a random port of 127.0.0.1.
+redis_image="$(docker inspect --format '{{.Config.Image}}' "$(docker compose ps --all --quiet redis)")" ||
+  fail "redis: could not read the image of the service (is the stack up?)"
+test_redis="$(docker run -d --rm -p 127.0.0.1::6379 "$redis_image")" ||
+  fail "redis: could not start a container for the go-api tests"
+redis_addr="$(docker port "$test_redis" 6379/tcp)" ||
+  fail "redis: could not resolve the port of the test container"
+redis_deadline=$((SECONDS + 15))
+until docker exec "$test_redis" redis-cli ping >/dev/null 2>&1; do
+  ((SECONDS < redis_deadline)) || fail "redis: the test container does not answer"
+  sleep 0.2
+done
+
+echo "==> go test services/go-api (with PostgreSQL and Redis)"
 (
   cd services/go-api
   GO_API_TEST_DATABASE_URL="postgres://app_service@${pg_addr}/${pg_db}?sslmode=disable&connect_timeout=3" \
     PGPASSWORD="$app_service_password" \
+    GO_API_TEST_REDIS_ADDR="$redis_addr" \
     go test -race -count=1 ./...
 )
 

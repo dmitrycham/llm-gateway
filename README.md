@@ -172,6 +172,10 @@ make smoke                    # scripts/smoke-test.sh
 
   A retry with the same `Idempotency-Key` and body gets the stored answer. Errors, limits and
   settings: [go-api](services/go-api/README.md).
+- New sessions and questions have rate limits by IP and session. To change them, set
+  `GO_API_SESSIONS_PER_MINUTE`, `GO_API_SESSIONS_PER_DAY`, `GO_API_MESSAGES_PER_MINUTE` or
+  `GO_API_MESSAGES_PER_HOUR` in `.env`, and `GO_API_TRUSTED_PROXIES` when go-api is behind a proxy.
+  Details: [rate limits](services/go-api/README.md#rate-limits).
 - `/internal/v1/*` of `ai-service` needs `Authorization: Bearer <AI_SERVICE_INTERNAL_API_TOKEN>`.
   Compose does not start without this variable: an `.env` from before it needs the line from
   `.env.example`. It is not `GATEWAY_SERVICE_TOKEN`, so a caller of `ai-service` cannot reach the
@@ -677,7 +681,7 @@ is not published. Prometheus scrapes all three every 15s.
 | Service      | Listener                                    | Metrics                                    |
 |--------------|---------------------------------------------|--------------------------------------------|
 | `gateway`    | internal `:8081`, never the public `:8080`  | `gateway_*`: requests, provider attempts, time to first chunk, circuit breakers |
-| `go-api`     | internal `:8092`, never the public `:8090`  | `go_api_http_*`: requests by route and status, duration, in flight |
+| `go-api`     | internal `:8092`, never the public `:8090`  | `go_api_http_*`: requests by route and status, duration, in flight; `go_api_rate_limiter_degraded`: `1` while Redis does not answer |
 | `ai-service` | `:8000`, which is internal as a whole       | `ai_service_http_*`: the same              |
 
 In Grafana, open Dashboards → **Gateway**, or Explore → Prometheus and query a metric such as

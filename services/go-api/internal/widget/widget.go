@@ -19,6 +19,8 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/ratelimit"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/token"
 )
@@ -43,6 +45,7 @@ var (
 // connection only until it returns.
 type Store interface {
 	AllowedOrigins(ctx context.Context, siteKey string) ([]string, error)
+	SiteID(ctx context.Context, siteKey string) (uuid.UUID, error)
 	CreateSession(ctx context.Context, siteKey string, tokenHash []byte, ttl time.Duration) (store.NewSession, error)
 	SessionByTokenHash(ctx context.Context, tokenHash []byte) (store.Session, error)
 	StartQuestion(ctx context.Context, q store.NewQuestion) (store.Start, error)
@@ -65,20 +68,50 @@ type Config struct {
 	SessionTTL      time.Duration
 	// HistoryMaxMessages is how many previous messages go to ai-service; 0 means none.
 	HistoryMaxMessages int
+	// SessionsPerMinute and SessionsPerDay limit the new sessions of a client IP on one site.
+	SessionsPerMinute int
+	SessionsPerDay    int
+	// MessagesPerMinute limits the questions of a session, MessagesPerHour those of a client IP.
+	MessagesPerMinute int
+	MessagesPerHour   int
+}
+
+// limits are the rate limits of guests (spec §9.2).
+type limits struct {
+	sessionMinute, sessionDay ratelimit.Limit
+	messageSession, messageIP ratelimit.Limit
 }
 
 // Handler serves the widget routes.
 type Handler struct {
-	store  Store
-	ai     Answerer
-	cfg    Config
-	logger *slog.Logger
+	store   Store
+	ai      Answerer
+	limiter ratelimit.Limiter
+	clients *clientip.Resolver
+	limits  limits
+	cfg     Config
+	logger  *slog.Logger
 }
 
 // New returns the handler. A nil db or ai means that it is not configured: every route then
 // answers 503 dependency_unavailable. Pass a nil interface, not a nil pointer in one.
-func New(db Store, ai Answerer, cfg Config, logger *slog.Logger) *Handler {
-	return &Handler{store: db, ai: ai, cfg: cfg, logger: logger}
+func New(db Store, ai Answerer, limiter ratelimit.Limiter, clients *clientip.Resolver, cfg Config,
+	logger *slog.Logger,
+) *Handler {
+	return &Handler{
+		store:   db,
+		ai:      ai,
+		limiter: limiter,
+		clients: clients,
+		limits: limits{
+			sessionMinute:  ratelimit.Limit{Name: "session_minute", Capacity: cfg.SessionsPerMinute, Per: time.Minute},
+			sessionDay:     ratelimit.Limit{Name: "session_day", Capacity: cfg.SessionsPerDay, Per: 24 * time.Hour},
+			messageSession: ratelimit.Limit{Name: "message_session", Capacity: cfg.MessagesPerMinute, Per: time.Minute},
+			messageIP:      ratelimit.Limit{Name: "message_ip", Capacity: cfg.MessagesPerHour, Per: time.Hour},
+		},
+		cfg:    cfg,
+		logger: logger,
+	}
 }
 
 // Routes registers the widget routes.
@@ -103,6 +136,14 @@ func (h *Handler) databaseError(ctx context.Context, err error) apierror.Error {
 	h.logger.ErrorContext(ctx, "database error", "error", err)
 	return apierror.New(http.StatusServiceUnavailable, apierror.CodeDependencyUnavailable, true).
 		With("dependency", dependencyPostgres)
+}
+
+// rateLimited answers a request that a limit refuses, and logs it without the client IP.
+func (h *Handler) rateLimited(w http.ResponseWriter, r *http.Request, refused ratelimit.Decision, attrs ...slog.Attr) {
+	h.logger.LogAttrs(r.Context(), slog.LevelInfo, "rate limited",
+		append([]slog.Attr{slog.String("limit", refused.Limit)}, attrs...)...)
+	apierror.Write(w, r, apierror.New(http.StatusTooManyRequests, apierror.CodeRateLimited, true).
+		WithRetryAfter(refused.RetryAfterSeconds()))
 }
 
 // authorize finds the session of the token and checks the path against it, in the order of the

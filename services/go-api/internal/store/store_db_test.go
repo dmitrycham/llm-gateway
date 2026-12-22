@@ -209,6 +209,20 @@ func TestSessionLimitsAndSites(t *testing.T) {
 	})
 }
 
+func TestSiteID(t *testing.T) {
+	f := newFixture(t, `{}`)
+	if got, err := f.db.SiteID(t.Context(), f.siteKey); err != nil || got != f.site {
+		t.Errorf("SiteID = %s, %v; want %s", got, err, f.site)
+	}
+	if got, err := f.db.SiteID(t.Context(), "no-such-site-key"); !errors.Is(err, store.ErrSiteNotFound) || got != uuid.Nil {
+		t.Errorf("unknown site: %s, %v", got, err)
+	}
+	execSQL(t, f.conn, `UPDATE app.workspaces SET deleted_at = now() WHERE id = $1`, f.workspace)
+	if got, err := f.db.SiteID(t.Context(), f.siteKey); !errors.Is(err, store.ErrSiteNotFound) || got != uuid.Nil {
+		t.Errorf("deleted workspace: %s, %v", got, err)
+	}
+}
+
 func TestAllowedOrigins(t *testing.T) {
 	cases := []struct {
 		name string

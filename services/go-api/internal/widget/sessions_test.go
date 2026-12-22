@@ -153,9 +153,9 @@ func TestWithoutConfiguration(t *testing.T) {
 		handler    *widget.Handler
 		dependency string
 	}{
-		{"no database", widget.New(nil, ai, defaultConfig, logger), "postgres"},
-		{"nothing", widget.New(nil, nil, defaultConfig, logger), "postgres"},
-		{"no ai-service", widget.New(db, nil, defaultConfig, logger), "ai-service"},
+		{"no database", newWidget(nil, ai, defaultConfig, logger), "postgres"},
+		{"nothing", newWidget(nil, nil, defaultConfig, logger), "postgres"},
+		{"no ai-service", newWidget(db, nil, defaultConfig, logger), "ai-service"},
 	}
 	for _, tc := range cases {
 		router := server.NewRouter(logger, tc.handler.Routes)
@@ -170,7 +170,7 @@ func TestWithoutConfiguration(t *testing.T) {
 		}
 	}
 	t.Run("the token is checked before the ai-service", func(t *testing.T) {
-		router := server.NewRouter(logger, widget.New(db, nil, defaultConfig, logger).Routes)
+		router := server.NewRouter(logger, newWidget(db, nil, defaultConfig, logger).Routes)
 		rep := do(t.Context(), t, router, http.MethodGet, messages, nil, "")
 		if rep.code != 401 {
 			t.Errorf("got %d %s", rep.code, rep.raw)
