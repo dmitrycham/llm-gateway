@@ -461,6 +461,18 @@ Streams completions from 8 workers while every gateway pod is replaced, and fail
 failed request (`scripts/k8s-rollout-check.sh` lists its settings). Uses `GATEWAY_API_KEY`
 from step 6, and HTTPS with the CA exported in step 5.
 
+The script sends about 200 requests per minute with this one key, and the default quota is 60,
+so without a higher one it fails with `429`. Raise the quota of the key first. Step 6 prints its
+`key_id` next to the key; `gateway key list` shows it later.
+
+```sh
+kubectl -n llm-gateway exec deploy/llm-gateway-gateway -- gateway key list
+```
+
+```sh
+kubectl -n llm-gateway exec deploy/llm-gateway-gateway -- gateway key quota --key-id <key_id> --per-minute 10000
+```
+
 ```sh
 scripts/k8s-rollout-check.sh
 ```

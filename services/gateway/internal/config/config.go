@@ -69,6 +69,11 @@ const (
 	DefaultBudgetSiteUSD = "1"
 	// DefaultBudgetReaperInterval is how often expired budget reservations are settled.
 	DefaultBudgetReaperInterval = 30 * time.Second
+	// DefaultKeyRequestsPerMinute is the request quota of an API key without its own.
+	DefaultKeyRequestsPerMinute = 60
+	// MaxKeyRequestsPerMinute bounds GATEWAY_KEY_REQUESTS_PER_MINUTE and `gateway key quota`;
+	// the CHECK of gateway.api_keys (migration 000013) has the same bound.
+	MaxKeyRequestsPerMinute = 100_000
 	// BudgetOff is the value of a budget limit variable that sets no limit.
 	BudgetOff = "off"
 )
@@ -180,6 +185,10 @@ type Config struct {
 	// BudgetReaperInterval is how often expired budget reservations are settled
 	// (GATEWAY_BUDGET_REAPER_INTERVAL, a Go duration above 0).
 	BudgetReaperInterval time.Duration
+	// KeyRequestsPerMinute is the request quota of an API key that has none of its own
+	// (GATEWAY_KEY_REQUESTS_PER_MINUTE, 1 to 100000): that many requests at once, and the
+	// same number again spread over each minute. It cannot be turned off.
+	KeyRequestsPerMinute int
 }
 
 // Load reads the settings through getenv (os.Getenv in production). An unset or empty
@@ -223,6 +232,7 @@ func Load(getenv func(string) string) (Config, error) {
 		BudgetIndexing:        store.Limits{USD: DefaultBudgetIndexingUSD},
 		BudgetSite:            store.Limits{USD: DefaultBudgetSiteUSD},
 		BudgetReaperInterval:  DefaultBudgetReaperInterval,
+		KeyRequestsPerMinute:  DefaultKeyRequestsPerMinute,
 	}
 	var errs []error
 
@@ -299,6 +309,18 @@ func Load(getenv func(string) string) (Config, error) {
 			errs = append(errs, fmt.Errorf("GATEWAY_EMBEDDING_MAX_BATCH_SIZE: must be at least 1, got %q", v))
 		default:
 			cfg.EmbeddingMaxBatchSize = n
+		}
+	}
+	if v := getenv("GATEWAY_KEY_REQUESTS_PER_MINUTE"); v != "" {
+		n, err := strconv.Atoi(v)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("GATEWAY_KEY_REQUESTS_PER_MINUTE: %w", err))
+		case n < 1 || n > MaxKeyRequestsPerMinute:
+			errs = append(errs, fmt.Errorf("GATEWAY_KEY_REQUESTS_PER_MINUTE: must be between 1 and %d, got %q",
+				MaxKeyRequestsPerMinute, v))
+		default:
+			cfg.KeyRequestsPerMinute = n
 		}
 	}
 	errs = append(errs, loadRetry(getenv, &cfg)...)

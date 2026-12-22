@@ -95,6 +95,11 @@ make smoke                    # scripts/smoke-test.sh
   models (default `redact`, see "Personal data" below). `LOCAL_ONLY=true` and
   `ALLOWED_PROVIDERS=ollama,anthropic` set its data policy (default: cloud allowed, every
   provider; see "Routing, fallback and data policies" below).
+- `make key-list` lists the gateway API keys with their IDs, quotas, last use and status
+  (`WORKSPACE_ID=<uuid>` for one workspace). `make key-revoke KEY_ID=<uuid>` revokes a key for
+  good: new requests with it get `401`, running ones end normally, and other keys still work.
+  `make key-quota KEY_ID=<uuid> PER_MINUTE=<n>|default` sets its request quota (see "Request
+  quota" below). `KEY_ID` is the ID from the list, never the key itself.
 - `make seed` creates the demo workspace and its site (`site_key` `demo`) and prints their IDs.
   A second run creates nothing and prints the same IDs.
 - `make create-admin EMAIL=<email> WORKSPACE_ID=<uuid>` creates an administrator as the owner of a
@@ -346,6 +351,22 @@ make smoke                    # scripts/smoke-test.sh
       per day. Both `off` with a cloud model in the catalog stops the gateway at startup too.
     - `GATEWAY_BUDGET_REAPER_INTERVAL`: how often expired reservations are settled (a Go
       duration, default `30s`).
+- Request quota: every API key may send a number of requests per minute to
+  `POST /v1/chat/completions`. It is a token bucket, counted in PostgreSQL, so it is exact
+  across replicas: with `60`, 60 requests at once, then one more per second. Above it, the reply
+  is `429 rate_limited` with `Retry-After`, before the body is read: no provider is called, and
+  no usage row or budget reservation is written.
+  - The default is `GATEWAY_KEY_REQUESTS_PER_MINUTE` (`60`; from `1` to `100000`, it cannot be
+    turned off). Compose does not pass it, so the default applies there. A key gets its own value
+    with `make key-quota KEY_ID=<uuid> PER_MINUTE=<n>`, and the default again with
+    `PER_MINUTE=default`. A change applies to the next request, but a used-up bucket still has to
+    refill, at the new speed.
+  - A request that is invalid counts too; a refused one does not. A `404`, a `405` and a `401`
+    take nothing. Internal calls (`/internal/v1/*`) have no quota.
+  - `last_used_at` of a key (`LAST_USED` in `make key-list`) is the time of its last chat request
+    that the quota let through.
+  - Every revocation and quota change adds a row to the append-only table `gateway.key_events`.
+    It does not name the operator: the gateway does not know who runs the command.
 - Internal listener (`:8081`, private network only — never published in Compose or the
   Ingress; the public `:8080` answers `404` for `/internal/*`):
   - `/internal/health/live`, `/internal/health/ready`, and `/metrics` require no token.

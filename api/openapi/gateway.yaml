@@ -1799,7 +1799,11 @@ components:
 
     RateLimited:
       description: |
-        Application, workspace or provider rate limit hit.
+        The request quota of the API key (public listener only) or a provider rate limit was
+        hit.
+
+        A quota refusal comes before the body is read and before any provider call, so it is
+        always `retryable: true`.
 
         For a provider rate limit, `retryable` is `true` only when no earlier provider
         attempt of the request may have been sent. If an attempt with an unknown outcome
