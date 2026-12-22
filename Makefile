@@ -26,7 +26,7 @@ CHART      := deploy/k8s/llm-gateway
 K8S_VERSION := 1.36.7
 
 .PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke seed \
-	test-db dev-key budget-set budget-show e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test \
+	test-db dev-key create-admin budget-set budget-show e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test \
 	k8s-images k8s-secrets lint-helm test-helm check-sops
 
 help: ## Show targets
@@ -92,6 +92,9 @@ dev-key: ## Issue a gateway API key (NAME=dev, optional WORKSPACE_ID=<uuid>, PII
 		$(if $(PII_MODE),--pii-mode "$(PII_MODE)") \
 		$(if $(LOCAL_ONLY),--local-only=$(LOCAL_ONLY)) \
 		$(if $(ALLOWED_PROVIDERS),--allowed-providers "$(ALLOWED_PROVIDERS)")
+
+create-admin: ## Create an administrator, owner of a workspace (EMAIL=<email>, WORKSPACE_ID=<uuid>); the password is printed once
+	docker compose exec -T go-api go-api create-admin --email "$(EMAIL)" --workspace-id "$(WORKSPACE_ID)"
 
 budget-set: ## Set a budget: monthly, or daily for a site (SCOPE=workspace|site|indexing, SCOPE_ID=<workspace uuid, or site uuid for site>, USD=<decimal>|off, TOKENS=<n>|off); applies to the current period at once
 	docker compose exec -T gateway gateway budget set --scope "$(or $(SCOPE),workspace)" --scope-id "$(SCOPE_ID)" \

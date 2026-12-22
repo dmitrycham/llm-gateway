@@ -1,4 +1,6 @@
 // Command go-api is the public API service.
+//
+// `go-api create-admin` creates an administrator instead (createadmin.go).
 package main
 
 import (
@@ -15,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/adminauth"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/config"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/health"
@@ -30,12 +33,31 @@ import (
 type listenFunc func(ctx context.Context, addr string) (net.Listener, error)
 
 func main() {
+	if len(os.Args) > 1 {
+		if err := runCommand(context.Background(), os.Args[1:], os.Getenv, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "go-api:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// JSON from the first line on: config errors are logged before cfg.LogLevel is known.
 	slog.SetDefault(logging.New(os.Stdout, slog.LevelInfo))
 	if err := run(os.Getenv, os.Stdout, listenTCP); err != nil {
 		slog.Error("go-api stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+// runCommand runs the subcommand args[0]. An unknown one is an error, so a typing mistake does not
+// start a second server.
+func runCommand(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) error {
+	if args[0] != createAdminCommand {
+		return fmt.Errorf("unknown command %q: want %s, or no argument to start the server", args[0], createAdminCommand)
+	}
+	if err := createAdmin(ctx, args[1:], getenv, stdout, stderr); err != nil {
+		return fmt.Errorf("%s: %w", createAdminCommand, err)
+	}
+	return nil
 }
 
 func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
@@ -115,13 +137,15 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 }
 
 // buildRoutes connects the routes to PostgreSQL, Redis and ai-service. Without the settings of
-// one of them go-api still starts, and the widget routes answer 503 (the Helm chart sets
-// neither yet). closeStore is never nil without an error.
+// one of them go-api still starts, and the routes that need it answer 503: the widget routes
+// need PostgreSQL and ai-service, the admin routes only PostgreSQL (the Helm chart sets neither
+// yet). closeStore is never nil without an error.
 func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
 ) (routes []func(chi.Router), closeStore func(), err error) {
 	// Interfaces, set only when configured: a nil pointer in an interface is not nil.
 	var (
 		db       widget.Store
+		admins   adminauth.Store
 		ai       widget.Answerer
 		postgres health.Check
 	)
@@ -141,10 +165,10 @@ func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
 		if err != nil {
 			return nil, nil, fmt.Errorf("database: %w", err)
 		}
-		db, closeStore = pool, pool.Close
+		db, admins, closeStore = pool, pool, pool.Close
 		postgres = func(ctx context.Context) bool { return pool.Ping(ctx) == nil }
 	} else {
-		logger.Warn("GO_API_DATABASE_URL is not set: the widget routes answer 503")
+		logger.Warn("GO_API_DATABASE_URL is not set: the widget and admin routes answer 503")
 	}
 
 	redis := health.TCPCheck(cfg.RedisAddr, new(net.Dialer).DialContext)
@@ -153,7 +177,11 @@ func buildRoutes(ctx context.Context, cfg config.Config, logger *slog.Logger,
 		SessionTTL:         cfg.SessionTTL,
 		HistoryMaxMessages: cfg.HistoryMaxMessages,
 	}, logger)
-	return []func(chi.Router){health.Routes(postgres, redis), handler.Routes}, closeStore, nil
+	admin := adminauth.New(admins, adminauth.Config{
+		SessionTTL:    cfg.AdminSessionTTL,
+		AdminUIOrigin: cfg.AdminUIOrigin,
+	}, logger)
+	return []func(chi.Router){health.Routes(postgres, redis), handler.Routes, admin.Routes}, closeStore, nil
 }
 
 // newAIServiceHTTPClient has no timeout: the deadline of a call is the one of its context. The

@@ -2,7 +2,8 @@
 # Smoke test of the local Compose stack: migrations applied, every service healthy,
 # health endpoints answer, and (with LLM_PROVIDER=mock) ai-service takes an upload, the worker
 # indexes it through the gateway, ai-service answers a question about it, go-api serves the
-# widget page and answers a question in a guest session, and the internal chat route answers.
+# widget page and answers a question in a guest session, an administrator logs in and out, and
+# the internal chat route answers.
 # With SMOKE_CLAUDE=mock, the claude alias answers through the Claude adapter and the mock
 # Claude API (compose profile mock-claude).
 # Run after `docker compose up --build -d`.
@@ -58,7 +59,10 @@ smoke_version=""
 # session token is in no command line and no output.
 widget_session=""
 widget_auth=""
-# The workspace of the internal chat step (8); the claude step (9) reads its usage rows.
+# The directory of the admin step (8). The password, the cookie and the CSRF token are in files
+# there, so they are in no command line and no output.
+admin_dir=""
+# The workspace of the internal chat step (9); the claude step (10) reads its usage rows.
 chat_workspace=""
 
 # Runs on every exit and keeps the exit code. The gateway's usage rows stay: audit events
@@ -68,6 +72,7 @@ cleanup() {
   [[ -z "$auth_header" ]] || rm -f "$auth_header"
   [[ -z "$widget_session" ]] || rm -f "$widget_session"
   [[ -z "$widget_auth" ]] || rm -f "$widget_auth"
+  [[ -z "$admin_dir" ]] || rm -rf "$admin_dir"
   # Also the guard of the rm below: an empty id would delete the files of every workspace.
   [[ -n "$workspace_id" ]] || return 0
   docker compose exec -T ai-service rm -rf "/data/documents/workspaces/${workspace_id:?}" ||
@@ -83,11 +88,14 @@ DELETE FROM ai.documents WHERE workspace_id = :'workspace';
 COMMIT;
 SQL
     echo "could not delete the ai.* rows of workspace $workspace_id" >&2
-  # The messages go with their session (ON DELETE CASCADE).
+  # The messages go with their guest session, and the memberships and sessions of an administrator
+  # with the user (ON DELETE CASCADE).
   psql_admin -v workspace="$workspace_id" <<'SQL' ||
 BEGIN;
 DELETE FROM app.visitor_sessions WHERE workspace_id = :'workspace';
 DELETE FROM app.sites WHERE workspace_id = :'workspace';
+DELETE FROM app.users
+WHERE id IN (SELECT user_id FROM app.workspace_members WHERE workspace_id = :'workspace');
 DELETE FROM app.workspaces WHERE id = :'workspace';
 COMMIT;
 SQL
@@ -550,7 +558,68 @@ SQL
   ok "gateway recorded one generate call for the site"
 }
 
-# 8. The internal chat route answers condense and generate for a site, and records each call
+# Sends a request to the auth API of go-api and prints the status. The answer goes to files and is
+# never printed: it may hold the cookie and the CSRF token. The other arguments go to curl.
+admin_request() { # path below /api/v1/auth, curl arguments
+  local path="$1"
+  shift
+  curl -sS --max-time 10 -o "$admin_dir/body" -D "$admin_dir/headers" -w '%{http_code}' "$@" \
+    "$GO_API_URL/api/v1/auth/$path"
+}
+
+# 8. An administrator of the workspace of step 5: created with the command, then login, session and
+#    logout with the CSRF token. No curl cookie jar: the cookie is Secure and the address is plain
+#    HTTP, so curl would not send it.
+admin_login() {
+  local created email got
+
+  admin_dir="$(mktemp -d)"
+  email="smoke-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')@example.org"
+  # Only the password goes to stdout, so $created is the text on stderr.
+  created="$(docker compose exec -T go-api go-api create-admin \
+    --email "$email" --workspace-id "$workspace_id" 2>&1 >"$admin_dir/password")" ||
+    fail "admin: could not create an administrator: $created"
+  [[ -s "$admin_dir/password" ]] || fail "admin: create-admin printed no password"
+  # printf is a builtin, so the password is in no command line. It is base64url: nothing to escape.
+  printf '{"email":"%s","password":"%s"}' "$email" "$(<"$admin_dir/password")" >"$admin_dir/login"
+  ok "go-api created an administrator"
+
+  got="$(admin_request login -H 'Content-Type: application/json' \
+    -d "{\"email\":\"$email\",\"password\":\"wrong\"}")" || fail "admin: POST login failed"
+  [[ "$got" == 401 ]] || fail "admin: want 401 for a wrong password, got $got"
+  ok "go-api: 401 for a wrong admin password"
+
+  got="$(admin_request login -H 'Content-Type: application/json' -d @"$admin_dir/login")" ||
+    fail "admin: POST login failed"
+  [[ "$got" == 200 ]] || fail "admin: want 200 for the login, got $got (docker compose logs go-api)"
+  grep -qF "\"workspace_id\":\"$workspace_id\"" "$admin_dir/body" ||
+    fail "admin: the login does not list the workspace $workspace_id"
+  grep -qF '"role":"owner"' "$admin_dir/body" || fail "admin: the login has no role owner"
+  grep -qi '^set-cookie: admin_session=.*; HttpOnly; Secure; SameSite=Lax' "$admin_dir/headers" ||
+    fail "admin: want an admin_session cookie with HttpOnly, Secure and SameSite=Lax"
+  sed -n 's/^[Ss]et-[Cc]ookie: \(admin_session=[A-Za-z0-9_-]*\);.*/Cookie: \1/p' \
+    "$admin_dir/headers" >"$admin_dir/cookie"
+  sed -n 's/.*"csrf_token":"\([A-Za-z0-9_-]*\)".*/X-CSRF-Token: \1/p' \
+    "$admin_dir/body" >"$admin_dir/csrf"
+  [[ -s "$admin_dir/cookie" && -s "$admin_dir/csrf" ]] ||
+    fail "admin: could not read the cookie or the csrf_token of the login"
+  ok "go-api logged the administrator in"
+
+  got="$(admin_request session -H @"$admin_dir/cookie")" || fail "admin: GET session failed"
+  [[ "$got" == 200 ]] || fail "admin: want 200 for the session, got $got"
+  ok "go-api returned the admin session"
+
+  got="$(admin_request logout -X POST -H @"$admin_dir/cookie")" || fail "admin: POST logout failed"
+  [[ "$got" == 403 ]] || fail "admin: want 403 for a logout without the CSRF token, got $got"
+  got="$(admin_request logout -X POST -H @"$admin_dir/cookie" -H @"$admin_dir/csrf")" ||
+    fail "admin: POST logout failed"
+  [[ "$got" == 204 ]] || fail "admin: want 204 for the logout, got $got"
+  got="$(admin_request session -H @"$admin_dir/cookie")" || fail "admin: GET session failed"
+  [[ "$got" == 401 ]] || fail "admin: want 401 after the logout, got $got"
+  ok "go-api logged the administrator out, only with the CSRF token"
+}
+
+# 9. The internal chat route answers condense and generate for a site, and records each call
 #    with its site_id. generate sends the idempotency hash headers, so a retry and the lookup
 #    replay its stored answer. Only with the mock provider, as above. The gateway.* rows stay:
 #    audit events are append-only, and the generation record expires after 24 hours.
@@ -645,10 +714,10 @@ SQL
   done
 }
 
-# 9. The claude alias: one regular call through the Claude adapter to the mock Claude API.
-#    Its usage row holds the mock's counts, the cache tokens apart from input_tokens; the
-#    answer's prompt_tokens includes them (11 + 5 + 7). The usage rows of the mock adapter
-#    (step 8) carry its estimated counts.
+# 10. The claude alias: one regular call through the Claude adapter to the mock Claude API.
+#     Its usage row holds the mock's counts, the cache tokens apart from input_tokens; the
+#     answer's prompt_tokens includes them (11 + 5 + 7). The usage rows of the mock adapter
+#     (step 9) carry its estimated counts.
 claude_chat() {
   local key body request_id row step_deadline
 
@@ -723,9 +792,10 @@ if [[ "$provider" == mock ]]; then
   index_document
   answer_question
   widget_question
+  admin_login
   internal_chat
 else
-  echo "skip  indexing, question, widget and internal chat: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
+  echo "skip  indexing, question, widget, admin login and internal chat: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
 fi
 
 if [[ "${SMOKE_CLAUDE:-}" == mock ]]; then

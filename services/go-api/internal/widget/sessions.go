@@ -8,7 +8,9 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/jsonbody"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/token"
 )
 
 // createSession creates a guest session of a site and returns its token, once (FR-01).
@@ -26,7 +28,7 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		apierror.Write(w, r, invalidPath("site_key"))
 		return
 	}
-	body, apiErr := readBody(w, r, maxSessionBody, validationFailed(rootPath, "must have at most 8192 bytes"))
+	body, apiErr := jsonbody.Read(w, r, maxSessionBody, jsonbody.ValidationFailed(jsonbody.RootPath, "must have at most 8192 bytes"))
 	if apiErr == nil {
 		apiErr = checkSessionBody(body)
 	}
@@ -35,10 +37,10 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := newToken()
+	sessionToken := token.New()
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
-	session, err := h.store.CreateSession(ctx, siteKey, tokenHash(token), h.cfg.SessionTTL)
+	session, err := h.store.CreateSession(ctx, siteKey, token.Hash(sessionToken), h.cfg.SessionTTL)
 	if errors.Is(err, store.ErrSiteNotFound) {
 		apierror.Write(w, r, notFound())
 		return
@@ -49,7 +51,7 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	apierror.WriteJSON(w, http.StatusCreated, sessionBody{
 		SessionID:    session.ID,
-		SessionToken: token,
+		SessionToken: sessionToken,
 		ExpiresAt:    session.ExpiresAt.UTC(),
 		Limits: sessionLimits{
 			MaxMessages:      session.MaxMessages,

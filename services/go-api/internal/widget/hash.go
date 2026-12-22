@@ -2,32 +2,13 @@ package widget
 
 import (
 	"bytes"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/google/uuid"
 )
-
-// tokenBytes is the size of a session token before encoding: 256 bits (FR-01).
-const tokenBytes = 32
-
-// newToken returns a random session token: 43 characters of base64url without padding.
-func newToken() string {
-	b := make([]byte, tokenBytes)
-	_, _ = rand.Read(b) // never fails: since Go 1.24 crypto/rand crashes the program instead
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-// tokenHash is what the database keeps of a token. A plain SHA-256 is enough: the token is
-// random, so there is nothing to guess.
-func tokenHash(token string) []byte {
-	sum := sha256.Sum256([]byte(token))
-	return sum[:]
-}
 
 // keyHash is sha256(session_id || key) of ADR-009. Both parts are UUIDs in lowercase, so they
 // have a fixed length and need no separator, and the letter case of a key does not matter.
