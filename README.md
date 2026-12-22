@@ -81,7 +81,7 @@ make smoke                    # scripts/smoke-test.sh
 
 | Service      | Host address                        | Notes                                    |
 |--------------|-------------------------------------|------------------------------------------|
-| `go-api`     | `http://127.0.0.1:8090/health/ready` | Public API: guest sessions and questions |
+| `go-api`     | `http://127.0.0.1:8090/health/ready` | Public API: guest sessions, questions, administrator login |
 | `postgres`   | `127.0.0.1:5432`                    | PostgreSQL 18 + pgvector                 |
 | `gateway`    | `http://127.0.0.1:8080`             | OpenAI-compatible API; needs an API key  |
 | `ai-service` | not published                       | Internal API (`internal-ai.yaml`): document uploads and answers with citations |
@@ -97,10 +97,14 @@ make smoke                    # scripts/smoke-test.sh
   provider; see "Routing, fallback and data policies" below).
 - `make seed` creates the demo workspace and its site (`site_key` `demo`) and prints their IDs.
   A second run creates nothing and prints the same IDs.
+- `make create-admin EMAIL=<email> WORKSPACE_ID=<uuid>` creates an administrator as the owner of a
+  workspace, for example the one that `make seed` prints. The generated password is printed once;
+  only its hash is stored. Login, cookie and limits:
+  [administrators](services/go-api/README.md#administrators).
 - `make test-db` runs the DB tests of the gateway, `go-api` and `ai-service` against the
   running stack. It rolls the `app`, `gateway` and `ai` migrations down and up first, so it
-  **deletes all `app.*`, `gateway.*` and `ai.*` rows**, including the demo site and issued dev
-  keys.
+  **deletes all `app.*`, `gateway.*` and `ai.*` rows**, including the demo site, the
+  administrators and issued dev keys.
 - `migrate` runs once before the services start. It applies the `app`, `ai` and
   `gateway` migrations in that order as the `migrator` role, the owner of every object.
   Migrations live in `services/<service>/migrations` as

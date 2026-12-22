@@ -13,6 +13,7 @@ import (
 
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/apierror"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/jsonbody"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
 )
@@ -69,7 +70,7 @@ func (h *Handler) sendMessage(w http.ResponseWriter, r *http.Request) {
 			With("header", idempotencyKeyHeader))
 		return
 	}
-	body, apiErr := readBody(w, r, maxMessageBody, messageTooLong())
+	body, apiErr := jsonbody.Read(w, r, maxMessageBody, messageTooLong())
 	if apiErr != nil {
 		apierror.Write(w, r, *apiErr)
 		return

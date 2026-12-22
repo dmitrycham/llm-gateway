@@ -31,6 +31,7 @@ func TestLoadDefaults(t *testing.T) {
 		DeadlineMargin:     2 * time.Second,
 		SessionTTL:         24 * time.Hour,
 		HistoryMaxMessages: 6,
+		AdminSessionTTL:    8 * time.Hour,
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -53,6 +54,8 @@ func TestLoadOverrides(t *testing.T) {
 		"GO_API_DEADLINE_MARGIN":      "500ms",
 		"GO_API_SESSION_TTL":          "2h",
 		"GO_API_HISTORY_MAX_MESSAGES": "0",
+		"GO_API_ADMIN_SESSION_TTL":    "90m",
+		"GO_API_ADMIN_UI_ORIGIN":      "https://admin.example.org",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -72,6 +75,8 @@ func TestLoadOverrides(t *testing.T) {
 		DeadlineMargin:     500 * time.Millisecond,
 		SessionTTL:         2 * time.Hour,
 		HistoryMaxMessages: 0,
+		AdminSessionTTL:    90 * time.Minute,
+		AdminUIOrigin:      "https://admin.example.org",
 	}
 	if cfg != want {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
@@ -137,6 +142,24 @@ func TestLoadInvalid(t *testing.T) {
 		"ttl too long":                      {"GO_API_SESSION_TTL": "721h"},
 		"history negative":                  {"GO_API_HISTORY_MAX_MESSAGES": "-1"},
 		"history too big":                   {"GO_API_HISTORY_MAX_MESSAGES": "21"},
+
+		"admin ttl too short":         {"GO_API_ADMIN_SESSION_TTL": "4m59s"},
+		"admin ttl too long":          {"GO_API_ADMIN_SESSION_TTL": "168h1s"},
+		"admin ttl not a duration":    {"GO_API_ADMIN_SESSION_TTL": "8"},
+		"origin with a slash":         {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org/"},
+		"origin with a path":          {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org/ui"},
+		"origin with a query":         {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org?a=1"},
+		"origin without a scheme":     {"GO_API_ADMIN_UI_ORIGIN": "admin.example.org"},
+		"origin with another scheme":  {"GO_API_ADMIN_UI_ORIGIN": "ftp://admin.example.org"},
+		"origin with upper case":      {"GO_API_ADMIN_UI_ORIGIN": "https://Admin.example.org"},
+		"origin null":                 {"GO_API_ADMIN_UI_ORIGIN": "null"},
+		"origin wildcard":             {"GO_API_ADMIN_UI_ORIGIN": "*"},
+		"origin without a host":       {"GO_API_ADMIN_UI_ORIGIN": "https://"},
+		"origin with a space":         {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org "},
+		"two origins":                 {"GO_API_ADMIN_UI_ORIGIN": "https://a.example,https://b.example"},
+		"origin with an empty port":   {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org:"},
+		"origin with port 0":          {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org:0"},
+		"origin with port over 65535": {"GO_API_ADMIN_UI_ORIGIN": "https://admin.example.org:65536"},
 	}
 	for name, vars := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -157,17 +180,35 @@ func TestLoadBoundsAreValid(t *testing.T) {
 	cases := map[string]map[string]string{
 		"lowest": {
 			"GO_API_DB_MAX_CONNS": "1", "GO_API_MESSAGE_DEADLINE": "5s", "GO_API_DEADLINE_MARGIN": "0s",
-			"GO_API_SESSION_TTL": "1m", "GO_API_HISTORY_MAX_MESSAGES": "0",
+			"GO_API_SESSION_TTL": "1m", "GO_API_HISTORY_MAX_MESSAGES": "0", "GO_API_ADMIN_SESSION_TTL": "5m",
 		},
 		"highest": {
 			"GO_API_DB_MAX_CONNS": "100", "GO_API_MESSAGE_DEADLINE": "5m", "GO_API_DEADLINE_MARGIN": "4m59s",
-			"GO_API_SESSION_TTL": "720h", "GO_API_HISTORY_MAX_MESSAGES": "20",
+			"GO_API_SESSION_TTL": "720h", "GO_API_HISTORY_MAX_MESSAGES": "20", "GO_API_ADMIN_SESSION_TTL": "168h",
 		},
 	}
 	for name, vars := range cases {
 		t.Run(name, func(t *testing.T) {
 			if _, err := config.Load(env(vars)); err != nil {
 				t.Errorf("Load() error = %v", err)
+			}
+		})
+	}
+}
+
+func TestAdminUIOrigin(t *testing.T) {
+	for _, origin := range []string{
+		"", "https://admin.example.org", "http://localhost:5173", "http://127.0.0.1:8091", "http://admin:65535",
+	} {
+		t.Run(origin, func(t *testing.T) {
+			cfg, err := config.Load(env(map[string]string{"GO_API_ADMIN_UI_ORIGIN": origin}))
+			if err != nil || cfg.AdminUIOrigin != origin {
+				t.Fatalf("AdminUIOrigin = %q, %v; want %q", cfg.AdminUIOrigin, err, origin)
+			}
+			for _, want := range []string{"admin_ui_origin=" + origin, "admin_session_ttl=8h0m0s"} {
+				if !strings.Contains(cfg.String(), want) {
+					t.Errorf("String() = %s, want %s", cfg.String(), want)
+				}
 			}
 		})
 	}
@@ -180,6 +221,7 @@ func TestLoadErrorsAndStringHideSecrets(t *testing.T) {
 			"database url": {"GO_API_DATABASE_URL": "postgres://u:" + secret + "@h:bad-port/db"},
 			"ai url":       {"GO_API_AI_SERVICE_URL": "ftp://u:" + secret + "@h"},
 			"token":        {"GO_API_AI_SERVICE_TOKEN": secret + " x"},
+			"admin origin": {"GO_API_ADMIN_UI_ORIGIN": "https://u:" + secret + "@admin.example.org"},
 		} {
 			_, err := config.Load(env(vars))
 			if err == nil {

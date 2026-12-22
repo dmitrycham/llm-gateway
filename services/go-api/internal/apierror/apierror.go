@@ -15,6 +15,8 @@ const (
 	CodeInvalidRequest        = "invalid_request"
 	CodeUnauthenticated       = "unauthenticated"
 	CodeSessionExpired        = "session_expired"
+	CodeCSRFFailed            = "csrf_failed"
+	CodeOriginNotAllowed      = "origin_not_allowed"
 	CodeNotFound              = "not_found"
 	CodeRequestInProgress     = "request_in_progress"
 	CodeMessageTooLong        = "message_too_long"
@@ -34,6 +36,8 @@ var messages = map[string]string{
 	CodeInvalidRequest:        "The request is malformed",
 	CodeUnauthenticated:       "Session token is missing or invalid",
 	CodeSessionExpired:        "The session has expired",
+	CodeCSRFFailed:            "CSRF token is missing or invalid",
+	CodeOriginNotAllowed:      "Requests from this origin are not allowed",
 	CodeNotFound:              "Resource not found",
 	CodeRequestInProgress:     "A request with this idempotency key is still being processed",
 	CodeMessageTooLong:        "The message exceeds the maximum length",
@@ -57,6 +61,8 @@ type Error struct {
 	Message    string         `json:"message"`
 	Retryable  bool           `json:"retryable"`
 	Details    map[string]any `json:"details,omitempty"`
+	// noChallenge leaves WWW-Authenticate out of a 401.
+	noChallenge bool
 }
 
 // New returns the error of the code with its fixed message.
@@ -66,6 +72,19 @@ func New(status int, code string, retryable bool) Error {
 		message = messages[CodeInternalError]
 	}
 	return Error{Status: status, Code: code, Message: message, Retryable: retryable}
+}
+
+// AdminUnauthenticated is the 401 of the admin API; code is CodeUnauthenticated or
+// CodeSessionExpired. It sends no challenge: a cookie session has no HTTP authentication scheme
+// (AdminUnauthenticated of public.yaml).
+func AdminUnauthenticated(code string) Error {
+	e := New(http.StatusUnauthorized, code, false)
+	if code == CodeUnauthenticated {
+		// The fixed text of the code names the session token of the widget.
+		e.Message = "Authentication required"
+	}
+	e.noChallenge = true
+	return e
 }
 
 // With returns a copy of e with one more detail.
@@ -94,7 +113,7 @@ type response struct {
 // first.
 func Write(w http.ResponseWriter, r *http.Request, e Error) {
 	h := w.Header()
-	if e.Status == http.StatusUnauthorized {
+	if e.Status == http.StatusUnauthorized && !e.noChallenge {
 		// RFC 9110 15.5.2: a 401 must carry a challenge.
 		h.Set("WWW-Authenticate", "Bearer")
 	}

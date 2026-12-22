@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,8 @@ const (
 	// DefaultHistoryMaxMessages is also the default maximum of ai-service
 	// (AI_SERVICE_HISTORY_MAX_MESSAGES).
 	DefaultHistoryMaxMessages = 6
+	// DefaultAdminSessionTTL is the lifetime of an admin session (spec §10).
+	DefaultAdminSessionTTL = 8 * time.Hour
 )
 
 // Limits of the settings.
@@ -45,7 +48,14 @@ const (
 	minSessionTTL         = time.Minute
 	maxSessionTTL         = 720 * time.Hour
 	maxHistoryMaxMessages = 20
+	minAdminSessionTTL    = 5 * time.Minute
+	maxAdminSessionTTL    = 168 * time.Hour
 )
+
+// originPattern is an http(s) origin as a browser sends it: a lowercase host name or IPv4
+// address and an optional port, without a path or a trailing "/".
+var originPattern = regexp.MustCompile(
+	`^https?://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?$`)
 
 var logLevels = map[string]slog.Level{
 	"debug": slog.LevelDebug,
@@ -69,7 +79,7 @@ type Config struct {
 	LogLevel slog.Level
 	// DatabaseURL is the pgx connection string (GO_API_DATABASE_URL). Settings missing from
 	// it, such as the password, come from the PG* environment variables. Empty means no
-	// database: go-api starts, and the widget routes answer 503.
+	// database: go-api starts, and the widget and admin routes answer 503.
 	DatabaseURL string
 	// DBMaxConns is the size of the connection pool (GO_API_DB_MAX_CONNS).
 	DBMaxConns int32
@@ -91,6 +101,12 @@ type Config struct {
 	// HistoryMaxMessages is how many previous messages ai-service gets with a question
 	// (GO_API_HISTORY_MAX_MESSAGES). ai-service refuses more than its own maximum.
 	HistoryMaxMessages int
+	// AdminSessionTTL is the lifetime of an admin session (GO_API_ADMIN_SESSION_TTL). Using the
+	// session does not extend it.
+	AdminSessionTTL time.Duration
+	// AdminUIOrigin is the origin of the admin UI (GO_API_ADMIN_UI_ORIGIN, ADMIN_UI_ORIGIN of
+	// public.yaml). Empty means that only the origin of go-api itself may log in and out.
+	AdminUIOrigin string
 }
 
 // String describes the settings without the secrets.
@@ -118,6 +134,8 @@ func (c Config) LogValue() slog.Value {
 		slog.Duration("deadline_margin", c.DeadlineMargin),
 		slog.Duration("session_ttl", c.SessionTTL),
 		slog.Int("history_max_messages", c.HistoryMaxMessages),
+		slog.Duration("admin_session_ttl", c.AdminSessionTTL),
+		slog.String("admin_ui_origin", c.AdminUIOrigin),
 	)
 }
 
@@ -158,7 +176,8 @@ func Load(getenv func(string) string) (Config, error) {
 			errs = append(errs, fmt.Errorf("%sLOG_LEVEL: want debug, info, warn or error, got %q", Prefix, v))
 		}
 	}
-	errs = append(errs, loadStorage(&cfg, getenv), loadAIService(&cfg, getenv), loadWidget(&cfg, getenv))
+	errs = append(errs, loadStorage(&cfg, getenv), loadAIService(&cfg, getenv), loadWidget(&cfg, getenv),
+		loadAdmin(&cfg, getenv))
 
 	if err := errors.Join(errs...); err != nil {
 		return Config{}, err
@@ -221,6 +240,20 @@ func loadWidget(cfg *Config, getenv func(string) string) error {
 	return errors.Join(deadlineErr, marginErr, orderErr, ttlErr, historyErr)
 }
 
+// loadAdmin reads the settings of the admin sessions. The error of the origin does not quote the
+// value: a URL can hold credentials.
+func loadAdmin(cfg *Config, getenv func(string) string) error {
+	var ttlErr, originErr error
+	cfg.AdminSessionTTL, ttlErr = durationBetween(getenv, "ADMIN_SESSION_TTL",
+		DefaultAdminSessionTTL, minAdminSessionTTL, maxAdminSessionTTL)
+	cfg.AdminUIOrigin = getenv(Prefix + "ADMIN_UI_ORIGIN")
+	if cfg.AdminUIOrigin != "" && !validOrigin(cfg.AdminUIOrigin) {
+		originErr = errors.New(Prefix +
+			"ADMIN_UI_ORIGIN: want an origin such as https://admin.example.org: http or https, a lowercase host, an optional port, no path")
+	}
+	return errors.Join(ttlErr, originErr)
+}
+
 // intBetween reads an integer variable; name is without the prefix.
 func intBetween(getenv func(string) string, name string, def, low, high int) (int, error) {
 	v := getenv(Prefix + name)
@@ -257,6 +290,22 @@ func durationBetween(getenv func(string) string, name string, def, low, high tim
 func absoluteHTTPURL(v string) bool {
 	u, err := url.Parse(v)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+func validOrigin(v string) bool {
+	if !originPattern.MatchString(v) {
+		return false
+	}
+	// The pattern bounds only the digits of the port.
+	u, err := url.Parse(v)
+	if err != nil {
+		return false
+	}
+	if u.Port() == "" {
+		return true
+	}
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	return err == nil && port > 0
 }
 
 // headerSafe reports whether v is printable ASCII without spaces, or empty: it goes into a

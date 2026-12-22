@@ -57,6 +57,86 @@ func TestBuildRoutesWithoutSettings(t *testing.T) {
 	}
 }
 
+// The admin routes need only PostgreSQL: not ai-service.
+func TestBuildRoutesAdmin(t *testing.T) {
+	const adminUI = "https://admin.example.org"
+	// Nothing listens there, so every query fails at once.
+	const unreachable = "postgres://app_service@127.0.0.1:1/x?connect_timeout=1"
+	cases := []struct {
+		name           string
+		database       string
+		method, path   string
+		cookie, origin string
+		body           string
+		status         int
+		want           string
+	}{
+		{
+			name: "login without a database", method: "POST", path: "/api/v1/auth/login",
+			status: 503, want: `"dependency":"postgres"`,
+		},
+		{
+			name: "session without a database", method: "GET", path: "/api/v1/auth/session",
+			status: 503, want: `"dependency":"postgres"`,
+		},
+		{
+			name: "logout without a database", method: "POST", path: "/api/v1/auth/logout",
+			status: 503, want: `"dependency":"postgres"`,
+		},
+		{
+			name: "no cookie", database: unreachable, method: "GET", path: "/api/v1/auth/session",
+			status: 401, want: `"code":"unauthenticated"`,
+		},
+		{
+			name: "database down", database: unreachable, method: "GET", path: "/api/v1/auth/session",
+			cookie: "x", status: 503, want: `"retryable":true`,
+		},
+		{
+			name: "login with the database down", database: unreachable, method: "POST", path: "/api/v1/auth/login",
+			body: `{"email":"a@example.org","password":"p"}`, status: 503, want: `"retryable":true`,
+		},
+		{
+			name: "admin UI origin", database: unreachable, method: "POST", path: "/api/v1/auth/login",
+			origin: adminUI, body: "{", status: 400, want: `"code":"invalid_request"`,
+		},
+		{
+			name: "foreign origin", database: unreachable, method: "POST", path: "/api/v1/auth/login",
+			origin: "https://evil.example", body: "{", status: 403, want: `"code":"origin_not_allowed"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vars := map[string]string{
+				"GO_API_REDIS_ADDR":      "invalid-address",
+				"GO_API_DATABASE_URL":    tc.database,
+				"GO_API_ADMIN_UI_ORIGIN": adminUI,
+			}
+			cfg, err := config.Load(func(k string) string { return vars[k] })
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger := slog.New(slog.DiscardHandler)
+			routes, closeStore, err := buildRoutes(t.Context(), cfg, logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeStore()
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.cookie != "" {
+				req.AddCookie(&http.Cookie{Name: "admin_session", Value: tc.cookie, Secure: true, HttpOnly: true})
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			server.NewRouter(logger, routes...).ServeHTTP(rec, req)
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Errorf("got %d %s, want %d with %s", rec.Code, rec.Body, tc.status, tc.want)
+			}
+		})
+	}
+}
+
 // A followed redirect would send the question a second time.
 func TestAIServiceClientDoesNotFollowRedirects(t *testing.T) {
 	client := newAIServiceHTTPClient()

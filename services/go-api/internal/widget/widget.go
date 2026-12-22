@@ -20,6 +20,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/apierror"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/store"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/token"
 )
 
 // storeTimeout bounds one step of a request in the database, the wait for a connection
@@ -125,13 +126,13 @@ func (h *Handler) checkAccess(r *http.Request) (store.Session, uuid.UUID, *apier
 		// Without the database no token can be checked.
 		return fail(notConfigured(dependencyPostgres))
 	}
-	token, ok := bearerToken(r)
+	sessionToken, ok := bearerToken(r)
 	if !ok {
 		return fail(apierror.New(http.StatusUnauthorized, apierror.CodeUnauthenticated, false))
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
-	session, err := h.store.SessionByTokenHash(ctx, tokenHash(token))
+	session, err := h.store.SessionByTokenHash(ctx, token.Hash(sessionToken))
 	switch {
 	case errors.Is(err, store.ErrSessionNotFound):
 		return fail(apierror.New(http.StatusUnauthorized, apierror.CodeUnauthenticated, false))
