@@ -49,6 +49,7 @@ func TestDefaults(t *testing.T) {
 		BudgetIndexing:        store.Limits{USD: "5"},
 		BudgetSite:            store.Limits{USD: "1"},
 		BudgetReaperInterval:  30 * time.Second,
+		KeyRequestsPerMinute:  60,
 	}
 	// InternalPolicy holds a slice, so Config is not comparable.
 	if !reflect.DeepEqual(cfg, want) {
@@ -123,9 +124,31 @@ func TestOverrides(t *testing.T) {
 		BudgetIndexing:        store.Limits{Tokens: &indexingTokens},
 		BudgetSite:            store.Limits{USD: "2.5", Tokens: &siteTokens},
 		BudgetReaperInterval:  5 * time.Second,
+		KeyRequestsPerMinute:  60,
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("Load() = %+v, want %+v", cfg, want)
+	}
+}
+
+// LGW-80: the default request quota of an API key.
+func TestKeyRequestsPerMinute(t *testing.T) {
+	const name = "GATEWAY_KEY_REQUESTS_PER_MINUTE"
+	for value, want := range map[string]int{"": DefaultKeyRequestsPerMinute, "1": 1, "100000": 100_000} {
+		t.Run("valid "+value, func(t *testing.T) {
+			cfg, err := Load(env(map[string]string{name: value}))
+			if err != nil || cfg.KeyRequestsPerMinute != want {
+				t.Errorf("Load() = %d, %v; want %d", cfg.KeyRequestsPerMinute, err, want)
+			}
+		})
+	}
+	for _, value := range []string{"0", "-1", "100001", "abc", "1.5", "off"} {
+		t.Run("invalid "+value, func(t *testing.T) {
+			_, err := Load(env(map[string]string{name: value}))
+			if err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("Load() = %v, want an error naming %s", err, name)
+			}
+		})
 	}
 }
 

@@ -26,7 +26,7 @@ CHART      := deploy/k8s/llm-gateway
 K8S_VERSION := 1.36.7
 
 .PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke seed \
-	test-db dev-key create-admin budget-set budget-show e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test \
+	test-db dev-key key-list key-revoke key-quota create-admin budget-set budget-show e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test \
 	k8s-images k8s-secrets lint-helm test-helm check-sops
 
 help: ## Show targets
@@ -92,6 +92,17 @@ dev-key: ## Issue a gateway API key (NAME=dev, optional WORKSPACE_ID=<uuid>, PII
 		$(if $(PII_MODE),--pii-mode "$(PII_MODE)") \
 		$(if $(LOCAL_ONLY),--local-only=$(LOCAL_ONLY)) \
 		$(if $(ALLOWED_PROVIDERS),--allowed-providers "$(ALLOWED_PROVIDERS)")
+
+# The recipes start with @, so make does not print a key that was passed as KEY_ID by mistake.
+key-list: ## List the gateway API keys with their IDs, quotas and status (optional WORKSPACE_ID=<uuid>)
+	@docker compose exec -T gateway gateway key list \
+		$(if $(WORKSPACE_ID),--workspace-id "$(WORKSPACE_ID)")
+
+key-revoke: ## Revoke a gateway API key for good (KEY_ID=<uuid> from key-list)
+	@docker compose exec -T gateway gateway key revoke --key-id "$(KEY_ID)"
+
+key-quota: ## Set the requests per minute of a gateway API key (KEY_ID=<uuid> from key-list, PER_MINUTE=<n>|default)
+	@docker compose exec -T gateway gateway key quota --key-id "$(KEY_ID)" --per-minute "$(PER_MINUTE)"
 
 create-admin: ## Create an administrator of a workspace (EMAIL=<email>, WORKSPACE_ID=<uuid>, ROLE=owner|editor, default owner); the password is printed once
 	docker compose exec -T go-api go-api create-admin --email "$(EMAIL)" --workspace-id "$(WORKSPACE_ID)" \

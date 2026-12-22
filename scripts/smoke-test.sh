@@ -3,7 +3,8 @@
 # health endpoints answer, and (with LLM_PROVIDER=mock) ai-service takes an upload, the worker
 # indexes it through the gateway, ai-service answers a question about it, go-api serves the
 # widget page and answers a question in a guest session, an administrator logs in, uploads a
-# document and logs out, and the internal chat route answers.
+# document and logs out, the internal chat route answers, and an API key has a request quota and
+# can be revoked.
 # With SMOKE_CLAUDE=mock, the claude alias answers through the Claude adapter and the mock
 # Claude API (compose profile mock-claude).
 # Run after `docker compose up --build -d`.
@@ -50,6 +51,8 @@ psql_admin() {
 headers=""
 # The claude step's Authorization header, in a file so the key is in no command line.
 auth_header=""
+# The same for the key of the quota step (10).
+quota_auth=""
 # Set once the indexing step (5) has something to clean up.
 workspace_id=""
 # What the indexing step uploaded; the question steps (6 and 7) expect citations of it.
@@ -62,7 +65,7 @@ widget_auth=""
 # The directory of the admin step (8). The password, the cookie and the CSRF token are in files
 # there, so they are in no command line and no output.
 admin_dir=""
-# The workspace of the internal chat step (9); the claude step (10) reads its usage rows.
+# The workspace of the internal chat step (9); the claude step (11) reads its usage rows.
 chat_workspace=""
 
 # Runs on every exit and keeps the exit code. The gateway's usage rows stay: audit events
@@ -70,6 +73,7 @@ chat_workspace=""
 cleanup() {
   [[ -z "$headers" ]] || rm -f "$headers"
   [[ -z "$auth_header" ]] || rm -f "$auth_header"
+  [[ -z "$quota_auth" ]] || rm -f "$quota_auth"
   [[ -z "$widget_session" ]] || rm -f "$widget_session"
   [[ -z "$widget_auth" ]] || rm -f "$widget_auth"
   [[ -z "$admin_dir" ]] || rm -rf "$admin_dir"
@@ -811,7 +815,97 @@ SQL
   done
 }
 
-# 10. The claude alias: one regular call through the Claude adapter to the mock Claude API.
+# Sends a chat request with the key of the quota step. Prints the body, then the status on its own
+# line; the response headers go to $headers.
+quota_chat() {
+  curl -sS --max-time 30 -D "$headers" -w '\n%{http_code}' -H @"$quota_auth" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"default-chat","messages":[{"role":"user","content":"smoke test quota"}]}' \
+    "http://$gateway_addr/v1/chat/completions"
+}
+
+# 10. The request quota of an API key, and its revocation, with the operator commands of the
+#     gateway. Only with the mock provider, as above. The key is compared with [[ ]] alone, so it
+#     is in no command line of another program. The revoked key stays: its events are append-only
+#     and reference it.
+key_quota() {
+  local got key key_id n output outputs="" recorded unknown
+
+  # The IDs go to stderr, the key alone to stdout.
+  key="$(docker compose exec -T gateway gateway issue-key --name smoke-quota 2>"$headers")" ||
+    fail "key quota: could not issue an API key: $(<"$headers")"
+  key_id="$(sed -n 's/.* key_id=\([0-9a-f-]*\) .*/\1/p' "$headers")"
+  [[ -n "$key" && -n "$key_id" ]] || fail "key quota: issue-key printed no key or no key_id"
+  quota_auth="$(mktemp)"
+  printf 'Authorization: Bearer %s\n' "$key" >"$quota_auth"
+
+  output="$(docker compose exec -T gateway gateway key quota --key-id "$key_id" --per-minute 2 2>&1)" ||
+    fail "key quota: could not set the quota to 2: $output"
+  outputs+="$output"
+  for n in 1 2; do
+    got="$(quota_chat)" || fail "key quota: POST /v1/chat/completions failed"
+    [[ "$got" == *$'\n200' ]] ||
+      fail "key quota: want 200 for request $n of 2, got $got (docker compose logs gateway)"
+  done
+  # The next request fits only 30 seconds after the first one.
+  got="$(quota_chat)" || fail "key quota: POST /v1/chat/completions failed"
+  [[ "$got" == *'"code":"rate_limited"'*$'\n429' ]] ||
+    fail "key quota: want 429 rate_limited above the quota, got $got"
+  grep -qiE '^retry-after: [1-9][0-9]*[[:space:]]*$' "$headers" ||
+    fail "key quota: want a Retry-After of at least 1, got $(<"$headers")"
+  ok "gateway refused a request above the quota of its key with a Retry-After"
+
+  output="$(docker compose exec -T gateway gateway key quota --key-id "$key_id" --per-minute 1000 2>&1)" ||
+    fail "key quota: could not set the quota to 1000: $output"
+  outputs+="$output"
+  got="$(quota_chat)" || fail "key quota: POST /v1/chat/completions failed"
+  [[ "$got" == *$'\n200' ]] || fail "key quota: want 200 with the higher quota, got $got"
+  ok "gateway applied a higher quota to the next request"
+
+  output="$(docker compose exec -T gateway gateway key revoke --key-id "$key_id" 2>&1)" ||
+    fail "key quota: could not revoke the key: $output"
+  outputs+="$output"
+  got="$(quota_chat)" || fail "key quota: POST /v1/chat/completions failed"
+  [[ "$got" == *$'\n401' ]] || fail "key quota: want 401 for the revoked key, got $got"
+  output="$(docker compose exec -T gateway gateway key revoke --key-id "$key_id" 2>&1)" ||
+    fail "key quota: the repeated revoke failed: $output"
+  [[ "$output" == *"already revoked"* ]] ||
+    fail "key quota: want 'already revoked' from the repeated revoke, got: $output"
+  outputs+="$output"
+  ok "gateway revoked the key"
+
+  unknown="$(docker compose exec -T ai-service python -c 'import uuid; print(uuid.uuid4())')" ||
+    fail "key quota: could not create a key id"
+  if output="$(docker compose exec -T gateway gateway key revoke --key-id "$unknown" 2>&1)"; then
+    fail "key quota: want an error for an unknown key ID, got: $output"
+  fi
+  [[ "$output" == *"no API key has this ID"* ]] ||
+    fail "key quota: want 'no API key has this ID' for an unknown key ID, got: $output"
+  outputs+="$output"
+  ok "gateway refused to revoke an unknown key ID"
+
+  output="$(docker compose exec -T gateway gateway key list 2>&1)" ||
+    fail "key quota: could not list the keys: $output"
+  outputs+="$output"
+  grep -qE "^$key_id .* revoked\$" <<<"$output" ||
+    fail "key quota: want the key $key_id as revoked in the list, got: $output"
+  # Without the outputs in the message: they would print the key.
+  [[ "$outputs" != *"$key"* ]] || fail "key quota: an output of gateway key holds the key $key_id"
+  key=""
+  ok "gateway listed the key as revoked, and no output holds the key"
+
+  recorded="$(
+    psql_admin -v key="$key_id" <<'SQL'
+SELECT action, count(*) FROM gateway.key_events WHERE key_id = :'key'
+GROUP BY action ORDER BY action;
+SQL
+  )" || fail "key quota: could not read gateway.key_events"
+  [[ "$recorded" == $'key_quota_set|2\nkey_revoked|1' ]] ||
+    fail "key quota: want 2 key_quota_set and 1 key_revoked rows in gateway.key_events, got: $recorded"
+  ok "gateway recorded both quota changes and one revocation"
+}
+
+# 11. The claude alias: one regular call through the Claude adapter to the mock Claude API.
 #     Its usage row holds the mock's counts, the cache tokens apart from input_tokens; the
 #     answer's prompt_tokens includes them (11 + 5 + 7). The usage rows of the mock adapter
 #     (step 9) carry its estimated counts.
@@ -891,8 +985,9 @@ if [[ "$provider" == mock ]]; then
   widget_question
   admin_login
   internal_chat
+  key_quota
 else
-  echo "skip  indexing, question, widget, admin login and internal chat: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
+  echo "skip  indexing, question, widget, admin login, internal chat and key quota: need LLM_PROVIDER=mock, the gateway runs with '$provider'"
 fi
 
 if [[ "${SMOKE_CLAUDE:-}" == mock ]]; then

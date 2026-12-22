@@ -9,8 +9,9 @@
 // models of the internal operations, so a bad config fails at once. Two background loops
 // settle expired budget reservations and delete expired generation records.
 //
-// `gateway issue-key` creates a dev API key instead (issuekey.go), and `gateway budget
-// set|show` sets and shows budget limits (budget.go).
+// `gateway issue-key` creates a dev API key instead (issuekey.go), `gateway key
+// list|revoke|quota` lists and revokes keys and sets their request quota (key.go), and
+// `gateway budget set|show` sets and shows budget limits (budget.go).
 package main
 
 import (
@@ -97,6 +98,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == budgetCommand {
 		if err := budgetCmd(context.Background(), os.Args[2:], os.Getenv, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintln(os.Stderr, "budget:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == keyCommand {
+		if err := keyCmd(context.Background(), os.Args[2:], os.Getenv, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "key:", err)
 			os.Exit(1)
 		}
 		return
@@ -391,6 +399,7 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 		"indexing_usd", limitName(cfg.BudgetIndexing.USD), "indexing_tokens", tokensName(cfg.BudgetIndexing.Tokens),
 		"site_usd", limitName(cfg.BudgetSite.USD), "site_tokens", tokensName(cfg.BudgetSite.Tokens),
 		"reservation_ttl", reservationTTL.String(), "reaper_interval", cfg.BudgetReaperInterval.String())
+	logger.Info("key quota", "default_requests_per_minute", cfg.KeyRequestsPerMinute)
 	// The reaper settles the reservations of killed requests, and the cleanup deletes expired
 	// generation records; they only log while PostgreSQL is down. They stop with ctx, the
 	// signal context, so the drain does not wait for them: their transactions are short, and
@@ -429,9 +438,11 @@ func run(getenv func(string) string, logger *slog.Logger, listen listenFunc) err
 		health.TCPCheck(cfg.PostgresAddr, dialer.DialContext), internalRoutes, cfg.ServiceToken, m,
 		shuttingDown.Load, draining.Load),
 		logger)
+	chat := chatapi.New(models, db, m, cfg.MaxDeadline, logger).WithRetry(retrier).
+		WithBudget(db, cfg.BudgetWorkspace, reservationTTL)
+	// Only the chat handler is behind the quota, so a 404 or 405 takes nothing from it.
 	publicSrv := newServer(closeWhenShuttingDown(shuttingDown.Load,
-		publicHandler(db, chatapi.New(models, db, m, cfg.MaxDeadline, logger).WithRetry(retrier).
-			WithBudget(db, cfg.BudgetWorkspace, reservationTTL), m, logger)), logger)
+		publicHandler(db, auth.Quota(db, cfg.KeyRequestsPerMinute, logger)(chat), m, logger)), logger)
 	servers := []*http.Server{internalSrv, publicSrv}
 	serveErr := make(chan error, len(servers))
 	for i, ln := range []net.Listener{internalLn, publicLn} {

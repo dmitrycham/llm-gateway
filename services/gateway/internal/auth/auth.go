@@ -18,8 +18,9 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/gateway/internal/store"
 )
 
-// LookupTimeout bounds the key lookup. Every public request waits for it, so a stalled
-// database must fail fast with 503 instead of holding the request (and shutdown) open.
+// LookupTimeout bounds the key lookup and, apart from it, the quota check (Quota). Public
+// requests wait for them, so a stalled database must fail fast with 503 instead of holding
+// the request (and shutdown) open.
 const LookupTimeout = 2 * time.Second
 
 // KeyLookup finds the principal of an active key by its hash. It returns
@@ -54,21 +55,8 @@ func Middleware(lookup KeyLookup, logger *slog.Logger) func(http.Handler) http.H
 			case errors.Is(err, store.ErrKeyNotFound):
 				unauthenticated(w, r)
 				return
-			case err != nil && r.Context().Err() != nil:
-				// The client is gone, so nobody reads a reply; not a server error.
-				logger.DebugContext(r.Context(), "api key lookup cancelled",
-					"request_id", requestid.FromContext(r.Context()), "error", err)
-				return
 			case err != nil:
-				// The gateway logger does not add request_id from the context yet (ADR-011).
-				logger.ErrorContext(r.Context(), "api key lookup failed",
-					"request_id", requestid.FromContext(r.Context()), "error", err)
-				apierror.Write(w, r, http.StatusServiceUnavailable, apierror.Error{
-					Message:   "Authentication is temporarily unavailable",
-					Type:      apierror.TypeAPI,
-					Code:      apierror.CodeDependencyUnavailable,
-					Retryable: true,
-				})
+				unavailable(w, r, logger, "api key lookup", err)
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, p)))
@@ -94,6 +82,25 @@ func unauthenticated(w http.ResponseWriter, r *http.Request) {
 		Message: "API key is missing or invalid",
 		Type:    apierror.TypeAuthentication,
 		Code:    apierror.CodeUnauthenticated,
+	})
+}
+
+// unavailable ends a request whose database call about the key failed with err; step names the
+// call in the log. The reply is 503, because the key may be valid.
+func unavailable(w http.ResponseWriter, r *http.Request, logger *slog.Logger, step string, err error) {
+	// The gateway logger does not add request_id from the context yet (ADR-011).
+	attrs := []any{"request_id", requestid.FromContext(r.Context()), "error", err}
+	if r.Context().Err() != nil {
+		// The client is gone, so nobody reads a reply; not a server error.
+		logger.DebugContext(r.Context(), step+" cancelled", attrs...)
+		return
+	}
+	logger.ErrorContext(r.Context(), step+" failed", attrs...)
+	apierror.Write(w, r, http.StatusServiceUnavailable, apierror.Error{
+		Message:   "Authentication is temporarily unavailable",
+		Type:      apierror.TypeAPI,
+		Code:      apierror.CodeDependencyUnavailable,
+		Retryable: true,
 	})
 }
 
