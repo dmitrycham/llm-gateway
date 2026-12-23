@@ -6,7 +6,7 @@ This page is about parcels and furniture that go to an address in the United Kin
 
 Standard delivery takes 3 to 5 working days and costs £4.95. It is free for orders of £60 or more, counted after any discount and without gift cards. Parcels come between 8:00 and 18:00 from Monday to Friday.
 
-Express delivery arrives on the next working day and costs £9.95. The order must be placed before 14:00, and everything in it must be marked as "in the warehouse". An express order that is placed on a Friday afternoon arrives on Tuesday.
+Express delivery arrives on the next working day and costs £9.95. The order must be placed before 14:00, and everything in it must be marked as "in the warehouse". An express order that is placed after 14:00 on a Friday arrives on Tuesday.
 
 Saturday delivery costs £12.95 and can be chosen until Thursday at 20:00. We do not deliver on Sundays or on public holidays.
 

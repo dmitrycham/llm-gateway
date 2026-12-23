@@ -252,9 +252,10 @@ and the text of a question from the code of the answers. The search is a copy in
 one (exact cosine distance, no threshold), so a change of the SQL is not measured yet.
 
 `make eval-record` runs in a one-off container of ai-service, because the gateway's internal port is
-not published. It refuses the `mock` provider, and a failed run keeps the old files. It uses the
-code of the image: after a change of the chunker or the search text, run
-`docker compose up -d --build` first.
+not published. It refuses the `mock` provider, and a failed recording keeps the old files. It uses
+the code of the image: after a change of the chunker or the search text, run
+`docker compose up -d --build` first. With an old image, the new files are already written when the
+last step fails: build the image and record again.
 
 ## Database
 

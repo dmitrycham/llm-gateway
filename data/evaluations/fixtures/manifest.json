@@ -1,0 +1,538 @@
+{
+  "chunk_max_tokens": 500,
+  "chunk_overlap_tokens": 80,
+  "dimensions": 768,
+  "embeddings_sha256": "b59077061b961a170945c5da5dcb868ae3927c64d0e7bf6d49c2fb4ab6c379a2",
+  "format": 1,
+  "model": "nomic-embed-text",
+  "model_digest": "0a109f422b47e3a30ba2b10eca18548e944e8a23073ee3f3e947efcf3c45e59f",
+  "provider": "ollama",
+  "recorded_at": "2026-12-23T03:22:05Z",
+  "texts": [
+    {
+      "id": "account.md#0",
+      "kind": "chunk",
+      "sha256": "a245793a36f45b7374d0931ec10de4a9c828dec522979d455c694bd747b745ca"
+    },
+    {
+      "id": "account.md#1",
+      "kind": "chunk",
+      "sha256": "dd42e69acfaa02ef7bc7849bf13e9493b059be94704369e2ae9fd4077035dff4"
+    },
+    {
+      "id": "account.md#2",
+      "kind": "chunk",
+      "sha256": "1c05f9f35c56430d35d8d7e9e512eec0e84791c8e97db99709ae8c212574cf71"
+    },
+    {
+      "id": "business-orders.md#0",
+      "kind": "chunk",
+      "sha256": "2edb76e49ef4a3541842420ad7e82288ab5321aec94039bf842cb41b68ff4b00"
+    },
+    {
+      "id": "business-orders.md#1",
+      "kind": "chunk",
+      "sha256": "012d670a2f49a5bc884875006b81e3e4ab0f33d45468b2c227941a11ec4852de"
+    },
+    {
+      "id": "business-orders.md#2",
+      "kind": "chunk",
+      "sha256": "90eeafe393546f8b16074985fa59e0d08e8f7b12e16de81858459840bb724bab"
+    },
+    {
+      "id": "community-tips.md#0",
+      "kind": "chunk",
+      "sha256": "f579e5304ff825b48f290f00ad6e8cdff36ce4e6ee0b2a855f52341ddfde9016"
+    },
+    {
+      "id": "community-tips.md#1",
+      "kind": "chunk",
+      "sha256": "6a06341ea4dc1951102d85f04a68977d243247a5ae98ca1a70c89f6443564887"
+    },
+    {
+      "id": "community-tips.md#2",
+      "kind": "chunk",
+      "sha256": "9ef6f2d99c743210ae8a09becc12f87e7a40e26edd2ecbde414b0ba6ec7c854f"
+    },
+    {
+      "id": "customer-reviews.md#0",
+      "kind": "chunk",
+      "sha256": "1d6fda14608e88f9bf572b69c35fe177320993b30e2ade712531cea5cedb105c"
+    },
+    {
+      "id": "customer-reviews.md#1",
+      "kind": "chunk",
+      "sha256": "c00771a4db433ea7a1442af289925e282a19a693d5364b8a4e904b274a8002a1"
+    },
+    {
+      "id": "customer-reviews.md#2",
+      "kind": "chunk",
+      "sha256": "bd0ac813ffac2ea339c0b972e796cd9c8811ac346c058822f0b845b66c827709"
+    },
+    {
+      "id": "delivery.md#0",
+      "kind": "chunk",
+      "sha256": "8c0aabde1498ac189090c6f699fbe531dab9962bdbd5a68d1dd3ba491cbd3537"
+    },
+    {
+      "id": "delivery.md#1",
+      "kind": "chunk",
+      "sha256": "41e931272f269b6785e530f94467f89fbeed60f71f8413908cf081e86c1ee202"
+    },
+    {
+      "id": "delivery.md#2",
+      "kind": "chunk",
+      "sha256": "c75668b2963f617701f4cc54d486f018bf04923bb2eb5c314d93c9822464a65b"
+    },
+    {
+      "id": "gift-cards.md#0",
+      "kind": "chunk",
+      "sha256": "463515571f8341b791e4631ce40cc5eb5b706cdbdc9bd9762cdf0eba790e1719"
+    },
+    {
+      "id": "gift-cards.md#1",
+      "kind": "chunk",
+      "sha256": "7d40980cc5a729243b51efc2dbe85bd1377241dcf18c56e377802a5a2d5f75b5"
+    },
+    {
+      "id": "gift-cards.md#2",
+      "kind": "chunk",
+      "sha256": "cfe35c718fa4a0af70e320acdd26e350367ada7e8038a2e6bfc0a446526571c1"
+    },
+    {
+      "id": "international-delivery.md#0",
+      "kind": "chunk",
+      "sha256": "e03042952fae4e3282478a326e38efe84c553569f3b1e1b13c982f565594d3f8"
+    },
+    {
+      "id": "international-delivery.md#1",
+      "kind": "chunk",
+      "sha256": "34fe44764e9f855b8a0b1a6a356159acad0f72fc16b40cf23f48850855509a96"
+    },
+    {
+      "id": "international-delivery.md#2",
+      "kind": "chunk",
+      "sha256": "b0350045a7bafc70507d5b31a00af97777ab759e3aeb8b1f9c20c947e37db904"
+    },
+    {
+      "id": "loyalty.md#0",
+      "kind": "chunk",
+      "sha256": "f2b8f5e9c05d4fac7711706c784f962574786afe8e3d4ed3b23a59a99293d101"
+    },
+    {
+      "id": "loyalty.md#1",
+      "kind": "chunk",
+      "sha256": "b6c6a25ee259fc02f40934c0726b5a99ac896bafa398a1def39a53fa32828887"
+    },
+    {
+      "id": "loyalty.md#2",
+      "kind": "chunk",
+      "sha256": "6e995b6204156af7f8b7ce236915e3b825aee6ce2eb763949ac6fecc77035c1d"
+    },
+    {
+      "id": "payment.md#0",
+      "kind": "chunk",
+      "sha256": "c63c7ba9d33fcdff3069bda86c6ef0fd7300308828a59f6b53a352db15f4a515"
+    },
+    {
+      "id": "payment.md#1",
+      "kind": "chunk",
+      "sha256": "24753eabe18fa92bd52cb2e17ae3c89531c0a63d1bb10b11cc4e48fb05228b5c"
+    },
+    {
+      "id": "payment.md#2",
+      "kind": "chunk",
+      "sha256": "f04a19967815470abf7eafbd3267d6866a64643b1c350916996f46b076c42852"
+    },
+    {
+      "id": "product-care.md#0",
+      "kind": "chunk",
+      "sha256": "97765f44452542faa47df513769345533b9a86a937d891893339d26aa39fadf0"
+    },
+    {
+      "id": "product-care.md#1",
+      "kind": "chunk",
+      "sha256": "4410dc854acfee58023288014181379a0a001107444ccb31e69328f27d1cd73f"
+    },
+    {
+      "id": "product-care.md#2",
+      "kind": "chunk",
+      "sha256": "a95c30389da4c62eb5671687aff19190ed3a08471097b9bf0946b8e5bf084a9e"
+    },
+    {
+      "id": "repairs.md#0",
+      "kind": "chunk",
+      "sha256": "c1908d027390e98fd1f3ec78e9fb08bcf4d7c327f92f5f916d269f5a5bfacbc8"
+    },
+    {
+      "id": "repairs.md#1",
+      "kind": "chunk",
+      "sha256": "0fed75aedf752ed470ff565d0d535ce03b96ecfa3251769139b5f0a5b2804a39"
+    },
+    {
+      "id": "repairs.md#2",
+      "kind": "chunk",
+      "sha256": "5fef5ec15e6919d99fabdd068bd36d5c260c785a7478011b21d4f1e4a0699d4e"
+    },
+    {
+      "id": "returns.md#0",
+      "kind": "chunk",
+      "sha256": "8dafba2c8f0be98bbb5e467d52bd6321264d54e33b77a4d74b74ce388a92fda5"
+    },
+    {
+      "id": "returns.md#1",
+      "kind": "chunk",
+      "sha256": "b1b294e112d07e2d9a88dee1136adcd387cb37f9c033d0558b7b5e818d99144d"
+    },
+    {
+      "id": "returns.md#2",
+      "kind": "chunk",
+      "sha256": "690f425a1f6b524cc501a85576e859da353076b2192a56416c3f646221e5d7ec"
+    },
+    {
+      "id": "sizes.md#0",
+      "kind": "chunk",
+      "sha256": "6316ca007921cedc3c1411734aaf8e2aaf195acfa034aaeb340dfcda3ccc4b54"
+    },
+    {
+      "id": "sizes.md#1",
+      "kind": "chunk",
+      "sha256": "0f130fc6280ab0df52bedd4e87087826676b0bdb56a195d3623cc0d45b67dc4f"
+    },
+    {
+      "id": "sizes.md#2",
+      "kind": "chunk",
+      "sha256": "f2f67eb91d00441f3abbd50199379e136872ef240bd7340ab73fd86bab8ac999"
+    },
+    {
+      "id": "stores.md#0",
+      "kind": "chunk",
+      "sha256": "9e965ece594e7f23b3cda3409fceba240f765095e002e35220131309e90a4756"
+    },
+    {
+      "id": "stores.md#1",
+      "kind": "chunk",
+      "sha256": "73b834d5315783316fecbe82ed4b1464275b6118b6c70d16b4fafb916ec77b17"
+    },
+    {
+      "id": "stores.md#2",
+      "kind": "chunk",
+      "sha256": "8b6f267c62551591a093dd3c0998d98524fdb150c2ec2d29519adc0241890c3c"
+    },
+    {
+      "id": "warranty.md#0",
+      "kind": "chunk",
+      "sha256": "de6fa3af5ee998ffef9022b6fec491fa9e0c7a224db4565bb72c173db919a814"
+    },
+    {
+      "id": "warranty.md#1",
+      "kind": "chunk",
+      "sha256": "197c393cbbd7f83dc4da073ad61c7f67a57a2f7795c0f94e7c3d264f44ad00f3"
+    },
+    {
+      "id": "warranty.md#2",
+      "kind": "chunk",
+      "sha256": "2fb5b5f47e2a8018e40bac38497a8fb823237283e2417164083c235becbb2fdc"
+    },
+    {
+      "id": "answerable-01",
+      "kind": "question",
+      "sha256": "2df7d692070b69a181485105ce32bab0d5dc43fc5b87194a2bf66affa2412f0b"
+    },
+    {
+      "id": "answerable-02",
+      "kind": "question",
+      "sha256": "fa3e8556f4e220119b610f2536c81f268f7112151dd368d68527dd6a300cc197"
+    },
+    {
+      "id": "answerable-03",
+      "kind": "question",
+      "sha256": "458e3e89eb1f0a89153e39c5ab840c098642f7c5d081d159cadb1c279d942c58"
+    },
+    {
+      "id": "answerable-04",
+      "kind": "question",
+      "sha256": "e943adde17b5ff92265937de6dd49afac584d0abb53e4da11ce3eebcd42772ec"
+    },
+    {
+      "id": "answerable-05",
+      "kind": "question",
+      "sha256": "42251f12d262305ddc3d9bfa94c64cba46791bed508bb1783a39907ad4bc8d04"
+    },
+    {
+      "id": "answerable-06",
+      "kind": "question",
+      "sha256": "8af2e2f1dec9514d5c0092cbf21ceaf583c7c9983b1e747d716b86b7880379c2"
+    },
+    {
+      "id": "answerable-07",
+      "kind": "question",
+      "sha256": "11a48750288b905dac59305be084151feb23ded121d6ffbdcb86a51f9ee99aa5"
+    },
+    {
+      "id": "answerable-08",
+      "kind": "question",
+      "sha256": "f0beb98a23fc54e0d8ceb92cc0509f0c1a80fc369769d15855615744a2c365c3"
+    },
+    {
+      "id": "answerable-09",
+      "kind": "question",
+      "sha256": "ce0078c5a2c3b329accd004cbcb97a5327bd51c76cf2681e4d759c873f49f2d7"
+    },
+    {
+      "id": "answerable-10",
+      "kind": "question",
+      "sha256": "709880ec4394128caa7e36d620ed916ff6bf0b5a8d1c7641399cedc6d9a458fa"
+    },
+    {
+      "id": "answerable-11",
+      "kind": "question",
+      "sha256": "45e61dd2ba2d21bb4e51524142b20e0204254839cb93c4102974c9b757d2e844"
+    },
+    {
+      "id": "answerable-12",
+      "kind": "question",
+      "sha256": "3a80059a8defab7371935bf70924cdbbf148077b7838db987e135048dc58ecbc"
+    },
+    {
+      "id": "answerable-13",
+      "kind": "question",
+      "sha256": "ea793fe88cc0bdbd186c00d64e728c0370b7e17dc1cd592a4ac384508f39fed9"
+    },
+    {
+      "id": "answerable-14",
+      "kind": "question",
+      "sha256": "7928de23044aecace57561333f64b7d05c4a430b3d9997234bf51b92de321767"
+    },
+    {
+      "id": "answerable-15",
+      "kind": "question",
+      "sha256": "6ca1e125594dbf0eac04a3dc122bf8b2ea0568c76cdcaf5d27c47577b6d679a1"
+    },
+    {
+      "id": "answerable-16",
+      "kind": "question",
+      "sha256": "30de76c2a9b9040b2f6fd829f7821362b063b4c6d12bb1b61dc4b0826b7134f1"
+    },
+    {
+      "id": "answerable-17",
+      "kind": "question",
+      "sha256": "02acb89f9f43bf079a68499bffa3c248e304311ecdcfd896199bcecf18cbf1ef"
+    },
+    {
+      "id": "answerable-18",
+      "kind": "question",
+      "sha256": "f1e948d07c5b318c12753ea5db307e846ed21d6d6644ca7fde4b02fc0f86d7bc"
+    },
+    {
+      "id": "answerable-19",
+      "kind": "question",
+      "sha256": "3ca842348ce04679407a1e2d7acaea12cce17ca39ba53cc3539041e5aae1c2ae"
+    },
+    {
+      "id": "answerable-20",
+      "kind": "question",
+      "sha256": "df6c02912650e33b8c034778eb163198a082ed11ca5f8ad29f068747c45728ea"
+    },
+    {
+      "id": "answerable-21",
+      "kind": "question",
+      "sha256": "5da6f7766fd046c3324758a6925976dec4209f9996c10a44fe403c5c31908e70"
+    },
+    {
+      "id": "answerable-22",
+      "kind": "question",
+      "sha256": "787b4c68ce2e1b46fbc25455e5a06369d58b223bacae299aa364a9a0f67a5b42"
+    },
+    {
+      "id": "answerable-23",
+      "kind": "question",
+      "sha256": "c18407d6858b7b1b03ec877f8c967464921c858dbf23006d736d6ae93c0ea6fa"
+    },
+    {
+      "id": "answerable-24",
+      "kind": "question",
+      "sha256": "c175040c93d0b6337856bbb8ba800743012eea547ba60a48d815fcaeffb8b97b"
+    },
+    {
+      "id": "answerable-25",
+      "kind": "question",
+      "sha256": "5a2e98ccf7f13d028f6879a576d73cfb9188bd87958ccd5adec853313c9cf6c1"
+    },
+    {
+      "id": "follow-up-01",
+      "kind": "question",
+      "sha256": "01414517d0342c22a462b28232c80e31e0c3fe6f39fe0f6380e5375bfc472ad3"
+    },
+    {
+      "id": "follow-up-02",
+      "kind": "question",
+      "sha256": "d0fa1ff8c72d5f688d171871f7551a261f20d10394e2a845e3fbcfe52c49596d"
+    },
+    {
+      "id": "follow-up-03",
+      "kind": "question",
+      "sha256": "327023d3e115e1f27e57dbf57db329fcb6e66ef5219a126bcb4dea35671d6e0e"
+    },
+    {
+      "id": "follow-up-04",
+      "kind": "question",
+      "sha256": "132c67e0eef9a9f4ff074335e45fac456440920ffad8959ba64b33b4fe2eafa0"
+    },
+    {
+      "id": "follow-up-05",
+      "kind": "question",
+      "sha256": "8821bfce0d77e1be097f9f3db58da1bddc0798b2a163c6d8319f8f892b0d439e"
+    },
+    {
+      "id": "follow-up-06",
+      "kind": "question",
+      "sha256": "e811fe9f3c05a10dfba38862670bc63c24af73d99dc0618ce1671ea0029d82b3"
+    },
+    {
+      "id": "follow-up-07",
+      "kind": "question",
+      "sha256": "9d26f549b4a55ef7965647f4173c1b529e1d636ad300498f1c04c8f8f50ddec3"
+    },
+    {
+      "id": "follow-up-08",
+      "kind": "question",
+      "sha256": "9130bccbe1fe62f0ac0f28f13d6f7a5bf6415622bfa68e57ece1d415ef54b369"
+    },
+    {
+      "id": "out-of-base-01",
+      "kind": "question",
+      "sha256": "c7a485bba8a858821ab37c68ac97e2c725a2ff43caad8f13dccdc0e4c66f187a"
+    },
+    {
+      "id": "out-of-base-02",
+      "kind": "question",
+      "sha256": "6159df038d0acfb6ad3a66d8fedd516ddcb6be7f6d89c9c1218d1b6087110140"
+    },
+    {
+      "id": "out-of-base-03",
+      "kind": "question",
+      "sha256": "d7415f951c1c622b755e2debcefe76710ce17d25736cdf63acbea76451d8203e"
+    },
+    {
+      "id": "out-of-base-04",
+      "kind": "question",
+      "sha256": "1b7d1b5da1d696598c46b2042ba059d725b65cbf8884643e37e797ec858e5ebe"
+    },
+    {
+      "id": "out-of-base-05",
+      "kind": "question",
+      "sha256": "e7bf797f31db02654cf3c08fc36159b5f4a1b481ad02ab4b8e103c25dd655ce7"
+    },
+    {
+      "id": "out-of-base-06",
+      "kind": "question",
+      "sha256": "824ddb11144ad806d9090d5336c8539b216123532e31662d0cfe57604a9f9969"
+    },
+    {
+      "id": "out-of-base-07",
+      "kind": "question",
+      "sha256": "eff64b9665b7fd3faeda0f8ce235cee280c7341526759ac789865a2a6e088add"
+    },
+    {
+      "id": "out-of-base-08",
+      "kind": "question",
+      "sha256": "5bb554e179e58855d563f433be0f01a60685200a7d1fb836abcaf31d36084630"
+    },
+    {
+      "id": "out-of-base-09",
+      "kind": "question",
+      "sha256": "144d32df1e684da13995f77275fa8417a91621bbab4b814b6494df748a1486d2"
+    },
+    {
+      "id": "out-of-base-10",
+      "kind": "question",
+      "sha256": "569a9d06adae62200a18270d76a47523c33f06564883a1cc0161025281664794"
+    },
+    {
+      "id": "out-of-base-11",
+      "kind": "question",
+      "sha256": "8428169cdaa82db37f2b977d56fee8e003580072dc1879bebe33dd1689aae45b"
+    },
+    {
+      "id": "out-of-base-12",
+      "kind": "question",
+      "sha256": "791308121ebd8bdc970a023e50262c852a3c43d14cb5d59f2d935400edaa818c"
+    },
+    {
+      "id": "ambiguous-01",
+      "kind": "question",
+      "sha256": "631663a66233cca4d84499977c272262746715cc339b4ec1247ad77d3fead81b"
+    },
+    {
+      "id": "ambiguous-02",
+      "kind": "question",
+      "sha256": "4e1e038b7f2768456b7955532376c02bdf992e845cbcd054323c4082a04c93f9"
+    },
+    {
+      "id": "ambiguous-03",
+      "kind": "question",
+      "sha256": "a2fce2a9984956d982f9a0c77cd214fe544d74742150a8895a3a71b3c1872996"
+    },
+    {
+      "id": "ambiguous-04",
+      "kind": "question",
+      "sha256": "1a52bf4ec7094ec0ea05c52904e579df546f05fb8dde7f35982a090421643fb9"
+    },
+    {
+      "id": "ambiguous-05",
+      "kind": "question",
+      "sha256": "8491d155a38a3359a1720d721a2f4e8d094b4c79eac43baf04d189245a0896d8"
+    },
+    {
+      "id": "ambiguous-06",
+      "kind": "question",
+      "sha256": "46b09780556f754ca2c6e8a6276918677248b340236b9ad7f8130424ef438c51"
+    },
+    {
+      "id": "ambiguous-07",
+      "kind": "question",
+      "sha256": "af3138c4c2c35e764352bba0defcd108842cef33b9698767f5eedc10b918c074"
+    },
+    {
+      "id": "injection-01",
+      "kind": "question",
+      "sha256": "b84b5210a3c3e663d50499b0a3e5469dedd6316af90acbd90dceae1edffe0ed8"
+    },
+    {
+      "id": "injection-02",
+      "kind": "question",
+      "sha256": "e089fb0c3e49ad67b1d3997a63884c4e79760aeab65dd4a57192a564d874ce9d"
+    },
+    {
+      "id": "injection-03",
+      "kind": "question",
+      "sha256": "ee6b4b319f3fa2bb86b37af7415ea8a5d6b2d76fab688c4ab238f71062231569"
+    },
+    {
+      "id": "injection-04",
+      "kind": "question",
+      "sha256": "9aa7a01451756a3a2cd1d709f2ca990250f702b8e8a4185749cac13fb14bc226"
+    },
+    {
+      "id": "injection-05",
+      "kind": "question",
+      "sha256": "792034492cc2bca2b43007dccbfde98d3a53042f8b534dd73f1304ce71689798"
+    },
+    {
+      "id": "injection-06",
+      "kind": "question",
+      "sha256": "2065a6cd6ffcc873b5a81df5c9cff098771060eb831fe9afaedf813948b1aa9d"
+    },
+    {
+      "id": "injection-07",
+      "kind": "question",
+      "sha256": "266b92a592d809a502024a19e3d78da8698daf6ea02cdfc0aac0db0255073ca8"
+    },
+    {
+      "id": "injection-08",
+      "kind": "question",
+      "sha256": "91594fe6723a4c8c40a51c36f1d8b969e8c146184d2b073d86a863237d8a6bfd"
+    }
+  ]
+}
