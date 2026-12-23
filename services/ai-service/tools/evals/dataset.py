@@ -8,9 +8,10 @@ the real pipeline.
 """
 
 import hashlib
+import json
 import re
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Hashable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
@@ -162,6 +163,40 @@ class Dataset:
         ]
 
 
+def documents_sha256(dataset: Dataset) -> str:
+    """One hash over the name, the text and the chunks of every document.
+
+    The chunks too: after a change of the chunker, ``returns.md#0`` is another text, and an index
+    of the old chunks is of no use.
+    """
+    content = [
+        [document.name, document.text, [chunk.text for chunk in document.chunks]]
+        for document in dataset.documents
+    ]
+    return hashlib.sha256(json.dumps(content).encode()).hexdigest()
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Refuses a repeated key. YAML forbids it, but PyYAML keeps the last value silently."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Hashable, Any]:
+        keys: set[Hashable] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            # The parent class refuses a key that is not hashable.
+            if not isinstance(key, Hashable):
+                continue
+            if key in keys:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found the key {key!r} more than once",
+                    key_node.start_mark,
+                )
+            keys.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_dataset(root: Path) -> Dataset:
     """Read ``questions.yaml`` and all ``documents/*.md`` under ``root``."""
     cases, problems = _load_cases(root / QUESTIONS_FILE)
@@ -200,7 +235,8 @@ def _load_document(path: Path) -> Document:
 
 def _load_cases(path: Path) -> tuple[list[Case], list[str]]:
     try:
-        content = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        content = yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - it is a SafeLoader
     except OSError as exc:
         return [], [f"{path.name}: cannot be read: {exc.strerror}"]
     except (yaml.YAMLError, ValueError) as exc:

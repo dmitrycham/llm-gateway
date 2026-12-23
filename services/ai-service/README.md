@@ -230,18 +230,27 @@ status and code. Never the question, the history, the answer, a title or documen
 
 [`data/evaluations`](../../data/evaluations/README.md) has documents of a fictional shop and 60
 questions about them, each with the quotes that a good answer needs. `tools.evals` measures how
-often the search finds these quotes. From the repository root:
+often the search finds these quotes, and how good the answers of a real model are. The results are in
+[`docs/rag-evaluation.md`](../../docs/rag-evaluation.md). From the repository root:
 
 | Command | What it does | Needs |
 | --- | --- | --- |
 | `make eval-check` | Checks the rules of the set, and prints its counts. The tests check the same | nothing |
 | `make eval-record` | Embeds all chunks and questions through the gateway, and writes `data/evaluations/fixtures` | the running Compose stack with `LLM_PROVIDER=ollama`, and Ollama |
-| `make eval-retrieval` | Prints Recall@5 and Recall@10 from these files, and every expected source outside the first five | the recorded files |
+| `make eval-retrieval` | Prints Recall@5 and Recall@10 from these files, the target, and every expected source outside the first five | the recorded files |
+| `make eval-answers` | Asks the chat model all questions, and writes a new file in `data/evaluations/runs` | as `eval-record`, with the chat model too |
+| `make eval-grade` | Shows the answers that a person has to grade. `RUN=<path>` picks another run than the latest | a run, and a terminal |
+| `make eval-report` | Writes the search results and the latest graded run into `docs/rag-evaluation.md` | the recorded files |
+
+### Search
 
 **Recall@5** of a question is the share of its expected sources that are in the five nearest
 chunks. A source is found when a chunk of its document has the whole quote. The number of a group is
 the mean over its questions. Only the 33 questions of the types `answerable` and `follow_up` count,
 so one of them is about 3 percentage points.
+
+The target is a Recall@5 of at least 0.80 over both groups. A test in CI fails below it, and also
+without the recorded files. `make eval-retrieval` only prints whether the target is reached.
 
 The number is a regression criterion for this set: it shows if a change of the search made it better
 or worse here. It is not a promise for other documents. It says nothing about the text of the
@@ -249,13 +258,54 @@ answers either: no chat model is called.
 
 The chunks come from the code of the [indexing pipeline](#indexing-pipeline) with its default sizes,
 and the text of a question from the code of the answers. The search is a copy in Python of the SQL
-one (exact cosine distance, no threshold), so a change of the SQL is not measured yet.
+one (exact cosine distance, no threshold), so Recall@5 does not show a change of the SQL. The answers
+below do: they use the SQL search.
 
 `make eval-record` runs in a one-off container of ai-service, because the gateway's internal port is
 not published. It refuses the `mock` provider, and a failed recording keeps the old files. It uses
 the code of the image: after a change of the chunker or the search text, run
 `docker compose up -d --build` first. With an old image, the new files are already written when the
-last step fails: build the image and record again.
+last step fails: build the image and record again. Run `make eval-report` after a new recording: the
+report has the search results too, and a test in CI compares them.
+
+### Answers
+
+`make eval-answers` uses the internal HTTP API of the running ai-service, as go-api does. So the
+upload, the worker, the SQL search, the prompt, the gateway and the citation check are the real ones.
+Run `docker compose up -d --build` first. It takes the chat model that the gateway generates with
+(`GATEWAY_GENERATE_MODEL`), records its name and digest, and refuses the `mock` provider and a model
+that changes during the run.
+
+- **Workspace.** The documents go into an evaluation workspace. Its ID comes from a hash of their
+  names, texts and chunks: the same documents are indexed only once, and changed ones get a new
+  workspace. The rows and files stay in the local database and volume. That does no harm, and no
+  command deletes them.
+- **Order.** The questions are asked one after another, without a retry by the tool. A failed
+  request is recorded with its error code, and the run goes on. When the first three fail, it stops.
+  How long a run takes depends on the model and the machine.
+- **File.** A run is written once at the end, under a new name. It has the questions, the reference
+  answers, the answers, the settings and the results of the automatic checks. A run that stops
+  before the end writes nothing.
+- **"The indexed chunks are not the chunks of the set".** ai-worker runs other code than the image:
+  build and start the stack again. If the message comes again, the old worker has already indexed
+  the workspace that the message names. Then its rows in `ai.*` must be deleted by hand.
+- **"… chunks have no embedding of the model …".** ai-worker indexed the workspace with another
+  `LLM_PROVIDER`, for example `mock`, so the search would not find these chunks. Start the stack
+  with `LLM_PROVIDER=ollama`, and delete the rows of the workspace that the message names in `ai.*`
+  by hand. A new upload does not repair them: documents that are already indexed are not indexed
+  again.
+
+`make eval-grade` asks only what a program cannot decide. The keys are `y`, `n`, `b` (back), `s`
+(skip) and `q` (save and quit). The file is saved after each answer, and the next start goes on with
+the first open one. It needs the documents of the run: after a change of a document or of the
+chunker, an old run can be read and reported, but not graded.
+
+`make eval-report` changes only the part of the page between the two `eval-report` markers. It takes
+the latest run without an open question. A test in CI fails when that part is not up to date, so
+commit the page together with a new run or a new recording.
+
+A new run is needed after a change of the chat model, the prompt, the search, the documents or a
+question, when the page should show its effect. No test asks for one.
 
 ## Database
 

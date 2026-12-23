@@ -1,7 +1,8 @@
 # Evaluation set
 
 15 documents of a fictional online shop, "Larkfield", and 60 questions about them. With this set we
-measure how often the search of ai-service finds the right source, before and after a change.
+measure how often the search of ai-service finds the right source, and how good the answers are,
+before and after a change. The results are in [`docs/rag-evaluation.md`](../../docs/rag-evaluation.md).
 Everything here is invented. The documents and the questions are in English, because the embedding
 model `nomic-embed-text` is made mainly for English.
 
@@ -10,9 +11,10 @@ model `nomic-embed-text` is made mainly for English.
 | `documents/*.md` | The documents. All of them are loaded, in the order of their names |
 | `questions.yaml` | The cases |
 | `fixtures/` | The embeddings of all chunks and questions, written by `make eval-record`. Never edit them |
+| `runs/` | The answers of a real model with their grades, one file for each run: `<UTC time>-<model>.json`. Written by `make eval-answers`, graded with `make eval-grade` |
 
-The commands (`make eval-check`, `make eval-record`, `make eval-retrieval`) and the meaning of
-Recall@5 are in the [README of ai-service](../../services/ai-service/README.md#evaluation).
+The commands and the meaning of Recall@5 are in the
+[README of ai-service](../../services/ai-service/README.md#evaluation).
 
 ## A case
 
@@ -73,7 +75,15 @@ A document starts with a `# Title` line. All documents together must give at lea
 Run `make eval-record` after a change of a document, a question, a history, the order of the cases,
 the embedding model or the chunk sizes, and commit `fixtures/` together with that change. Except for a
 new model, the tests fail until you do. A change of `answer`, `note`, `verified` or a quote needs no
-recording.
+recording. After a recording or a change of a quote, run `make eval-report` too: the search results in
+the report can change.
+
+## When to make a new run
+
+Run `make eval-answers`, `make eval-grade` and `make eval-report` after a change of the chat model, the
+prompt, the search, a document or a question, when the report should show its effect. Commit the new
+file in `runs/` together with `docs/rag-evaluation.md`. A run has its own copy of the questions and the
+reference answers, so the old files stay readable. Do not edit them by hand.
 
 ## New cases
 

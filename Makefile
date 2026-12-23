@@ -27,7 +27,7 @@ K8S_VERSION := 1.36.7
 
 .PHONY: help lint lint-go lint-py lint-api fmt fmt-go fmt-py test test-go test-py py-sync smoke seed \
 	test-db dev-key key-list key-revoke key-quota create-admin budget-set budget-show e2e sdk-test up-obs trace-check generate check-generated check-drift check-compat check-compat-test \
-	eval-check eval-record eval-retrieval k8s-images k8s-secrets lint-helm test-helm check-sops
+	eval-check eval-record eval-retrieval eval-answers eval-grade eval-report k8s-images k8s-secrets lint-helm test-helm check-sops
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -78,10 +78,20 @@ eval-check: py-sync ## Check the rules of the evaluation set (data/evaluations)
 	cd $(PY_SERVICE) && $(UV) run python -m tools.evals check
 
 eval-record: ## Record the embeddings of the evaluation set from the running Compose stack (needs LLM_PROVIDER=ollama)
-	scripts/eval-record.sh
+	bash scripts/eval-run.sh record
 
 eval-retrieval: py-sync ## Print Recall@5 of the evaluation set from the recorded embeddings
 	cd $(PY_SERVICE) && $(UV) run python -m tools.evals retrieval
+
+eval-answers: ## Ask the chat model of the running Compose stack all questions of the evaluation set (needs LLM_PROVIDER=ollama)
+	bash scripts/eval-run.sh answers
+
+# abspath, because the command runs in another directory.
+eval-grade: py-sync ## Grade the answers of the latest run in the terminal (RUN=<path> for another run)
+	@cd $(PY_SERVICE) && $(UV) run python -m tools.evals grade $(if $(RUN),--run "$(abspath $(RUN))")
+
+eval-report: py-sync ## Write the search results and the latest graded run into docs/rag-evaluation.md
+	cd $(PY_SERVICE) && $(UV) run python -m tools.evals report
 
 smoke: ## Smoke-test the running Compose stack
 	scripts/smoke-test.sh

@@ -421,3 +421,21 @@ def test_the_embedded_texts_are_those_of_the_pipeline(tmp_path: Path) -> None:
     assert questions["follow-up-01"] == search_text(follow_up["question"], history)
     assert questions["follow-up-01"] == "Can I return a sale lamp?\nAnd at full price?"
     assert questions["answerable-01"] == cases()["answerable"]["question"]
+
+
+@pytest.mark.parametrize("key", ["id", "expected", "verified"])
+def test_a_repeated_key_is_one_problem(tmp_path: Path, key: str) -> None:
+    write_set(tmp_path)
+    path = tmp_path / "questions.yaml"
+    lines = path.read_text(encoding="utf-8").split("\n")
+    # The first case starts with `- id:`, and its other keys are indented by two.
+    again = {"id": "  id: other", "expected": "  expected: []", "verified": "  verified: true"}
+    start = next(i for i, line in enumerate(lines) if line.startswith("- id:"))
+    lines.insert(start + 1, again[key])
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+    problems = problems_of(tmp_path)
+
+    assert len(problems) == 1
+    assert problems[0].startswith("questions.yaml: is not valid YAML: ")
+    assert f"found the key '{key}' more than once" in problems[0]
