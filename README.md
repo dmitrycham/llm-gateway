@@ -646,7 +646,20 @@ make e2e   # npm ci + headless Chromium + playwright test; E2E_BASE_URL override
 (`web/e2e/widget.spec.ts`) open `/embed/{site_key}` in it. They need the Compose stack on the
 same machine with `LLM_PROVIDER=mock`, because they upload a document and create a site through
 `docker compose exec`; they delete both afterwards. With another provider they are skipped (they
-fail in CI). The other tests need no browser: go-api `/health/live` and the OpenAI SDK test below.
+fail in CI). Two tests need no browser: go-api `/health/live` and the OpenAI SDK test below.
+
+`web/e2e/admin.spec.ts` checks the CORS headers of go-api in the browser. From a page on the origin of
+the admin UI it logs in, reads the session, sends an upload form without a file and logs out. From a
+page on another origin, the browser gives the script no answer. The test serves both pages itself. It
+creates a workspace and an administrator through `docker compose exec` and deletes both afterwards. It
+works with every provider, but the stack has to know the origin of the page:
+
+```sh
+GO_API_ADMIN_UI_ORIGIN=http://localhost:8099 LLM_PROVIDER=mock docker compose up --build -d
+```
+
+Without the setting the test is skipped (it fails in CI). The host is `localhost` and not `127.0.0.1`,
+because the page and go-api have to be the same site; the test calls go-api through `localhost` too.
 
 #### OpenAI SDK contract test
 

@@ -258,8 +258,8 @@ services:
       GO_API_AI_SERVICE_URL: http://ai-service:8000
       # What ai-service expects on /internal/v1/*. The Go API has no token of the gateway.
       GO_API_AI_SERVICE_TOKEN: ${AI_SERVICE_INTERNAL_API_TOKEN:?set it in .env}
-      # The origin of the admin UI, for the login (services/go-api/README.md, "Administrators").
-      # Empty: only go-api's own origin.
+      # The origin of the admin UI, for the login and CORS (services/go-api/README.md,
+      # "Administrators"). Empty: only go-api's own origin, and no CORS headers.
       GO_API_ADMIN_UI_ORIGIN: ${GO_API_ADMIN_UI_ORIGIN:-}
       # The rate limits of guests (services/go-api/README.md, "Rate limits"). Empty: the defaults.
       # No depends_on redis: without it go-api counts in memory (spec §9.3).

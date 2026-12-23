@@ -225,6 +225,20 @@ SQL
 - **`Origin`**: the login and every changing request accept no `Origin`, the host of go-api itself
   or `GO_API_ADMIN_UI_ORIGIN`. Anything else is `403 origin_not_allowed`. The host is the one of the
   `Host` header, so a proxy has to pass that on unchanged.
+- **CORS**: `GO_API_ADMIN_UI_ORIGIN` is the only other origin whose pages can read the answers, and
+  only those of `/api/v1/auth/` and `/api/v1/workspaces/`. Without it there are no CORS headers.
+  - The admin UI can send `Content-Type`, `Idempotency-Key` and `X-CSRF-Token`, and read `Retry-After`
+    and `X-Request-ID`. Its `fetch` needs `credentials: "include"`, or the browser neither stores nor
+    sends the cookie.
+  - The admin UI has to be on the same site as go-api, because the cookie is `SameSite=Lax`.
+    `https://admin.example.org` works with `https://api.example.org`, but not with
+    `https://api.example.com`. `localhost` and `127.0.0.1` are different sites too; the port does not
+    matter.
+  - An answered preflight (`204`) has no `X-Request-ID` and is not logged, counted or traced. One from
+    another origin is a `405`, as without CORS.
+  - A browser keeps the answer to a preflight for up to 10 minutes (`Access-Control-Max-Age`), so a
+    changed setting can take that long to reach it.
+  - CORS is not access control: the session, the CSRF token and the `Origin` check still apply.
 - **Login limits**: 20 attempts per minute for a client IP (an IPv6 address counts as its /64), and 5
   per minute for an IP and email together. There is no limit for an email alone, because anybody
   could then lock an administrator out. The replicas share both; see "Rate limits" above. At most 4
@@ -242,7 +256,6 @@ Limits of the login in this version:
 - The cookie is always `Secure`. Browsers accept that on `http://localhost` and `http://127.0.0.1`,
   but Safari does not.
 - There is no password change or reset, and no command to disable a user.
-- There are no CORS headers, so an admin UI on another origin cannot read the answers.
 - To try the login in Swagger UI (`api-docs`), set `GO_API_ADMIN_UI_ORIGIN=http://127.0.0.1:8091`.
 
 #### Roles
@@ -403,7 +416,7 @@ Settings come from environment variables only:
 | `GO_API_SESSION_TTL`          | `24h`                    | Lifetime of a guest session, 1m to 720h               |
 | `GO_API_HISTORY_MAX_MESSAGES` | `6`                      | Previous messages sent to ai-service, 0 to 20         |
 | `GO_API_ADMIN_SESSION_TTL`    | `8h`                     | Lifetime of an admin session, 5m to 168h. It is not extended by use |
-| `GO_API_ADMIN_UI_ORIGIN`      | unset                    | The origin of the admin UI (`ADMIN_UI_ORIGIN` in `public.yaml`), for example `https://admin.example.org`. `http` or `https`, a lowercase host, no path and no `/` at the end. A port only if it is not the default one (`443`, `80`): browsers leave that out |
+| `GO_API_ADMIN_UI_ORIGIN`      | unset                    | The origin of the admin UI (`ADMIN_UI_ORIGIN` in `public.yaml`), for example `https://admin.example.org`. `http` or `https`, a lowercase host, no path and no `/` at the end. A port only if it is not the default one (`443`, `80`): browsers leave that out. It is also the only origin with CORS |
 | `GO_API_UPLOAD_MAX_BYTES`     | `10485760`               | Largest file of an upload, 1 to 104857600             |
 | `GO_API_UPLOAD_DEADLINE`      | `60s`                    | Handler deadline of an upload, reading the file included, 5s to 5m; above `GO_API_DEADLINE_MARGIN` |
 | `GO_API_SESSIONS_PER_MINUTE`  | `5`                      | New sessions for an IP and site, 1 to 10000           |

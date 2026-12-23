@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -200,6 +201,43 @@ func TestRecoverer(t *testing.T) {
 	line := decodeLines(t, &buf)[0]
 	if line["level"] != "ERROR" || line["panic"] != "boom" || line[logging.RequestIDKey] != testID {
 		t.Errorf("unexpected log line: %v", line)
+	}
+}
+
+// The admin UI must be able to read the 500 after a panic: the CORS headers stay, with all their
+// values, and everything else that describes the lost body is cleared.
+func TestRecovererKeepsCORSHeaders(t *testing.T) {
+	kept := http.Header{
+		"Access-Control-Allow-Origin":      {"https://admin.example.org"},
+		"Access-Control-Allow-Credentials": {"true"},
+		"Access-Control-Expose-Headers":    {"Retry-After, X-Request-ID"},
+		"Vary":                             {"Origin", "Accept-Encoding"},
+	}
+	h := logging.Recoverer(logging.New(&bytes.Buffer{}, slog.LevelInfo))(http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) {
+			for name, values := range kept {
+				for _, v := range values {
+					w.Header().Add(name, v)
+				}
+			}
+			w.Header().Set(requestid.Header, testID)
+			for _, name := range []string{"Content-Length", "Content-Encoding", "ETag", "Set-Cookie"} {
+				w.Header().Set(name, "1")
+			}
+			panic("boom")
+		}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newRequest(t, http.MethodGet, "/"))
+
+	got := rec.Result().Header
+	// The request ID is the one header more.
+	if rec.Code != http.StatusInternalServerError || len(got) != len(kept)+1 || got.Get(requestid.Header) != testID {
+		t.Errorf("got %d with %v, want 500 with the request ID and %v", rec.Code, got, kept)
+	}
+	for name, want := range kept {
+		if values := got.Values(name); !slices.Equal(values, want) {
+			t.Errorf("%s = %v, want %v", name, values, want)
+		}
 	}
 }
 

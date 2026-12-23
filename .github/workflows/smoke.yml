@@ -45,6 +45,9 @@ jobs:
           LLM_PROVIDER: mock
           GATEWAY_ANTHROPIC_API_KEY: mock-key-not-secret
           GATEWAY_ANTHROPIC_BASE_URL: http://mock-claude:8080
+          # The origin of the page in web/e2e/admin.spec.ts. localhost, not 127.0.0.1: the page
+          # and go-api have to be the same site, or the browser does not send the cookie.
+          GO_API_ADMIN_UI_ORIGIN: http://localhost:8099
 
       - name: Smoke test
         run: scripts/smoke-test.sh
