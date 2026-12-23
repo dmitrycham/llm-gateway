@@ -1,0 +1,2 @@
+# Recorded vectors (make eval-record): no text diff, and no change of line ends.
+data/evaluations/fixtures/*.f32 binary

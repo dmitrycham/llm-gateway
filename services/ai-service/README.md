@@ -226,6 +226,37 @@ The log gets one line per answer with the request ID, the number of sources and 
 grounding, `replayed`, `finish_reason` and the latencies, and one per gateway error with its step,
 status and code. Never the question, the history, the answer, a title or document text.
 
+## Evaluation
+
+[`data/evaluations`](../../data/evaluations/README.md) has documents of a fictional shop and 60
+questions about them, each with the quotes that a good answer needs. `tools.evals` measures how
+often the search finds these quotes. From the repository root:
+
+| Command | What it does | Needs |
+| --- | --- | --- |
+| `make eval-check` | Checks the rules of the set, and prints its counts. The tests check the same | nothing |
+| `make eval-record` | Embeds all chunks and questions through the gateway, and writes `data/evaluations/fixtures` | the running Compose stack with `LLM_PROVIDER=ollama`, and Ollama |
+| `make eval-retrieval` | Prints Recall@5 and Recall@10 from these files, and every expected source outside the first five | the recorded files |
+
+**Recall@5** of a question is the share of its expected sources that are in the five nearest
+chunks. A source is found when a chunk of its document has the whole quote. The number of a group is
+the mean over its questions. Only the 33 questions of the types `answerable` and `follow_up` count,
+so one of them is about 3 percentage points.
+
+The number is a regression criterion for this set: it shows if a change of the search made it better
+or worse here. It is not a promise for other documents. It says nothing about the text of the
+answers either: no chat model is called.
+
+The chunks come from the code of the [indexing pipeline](#indexing-pipeline) with its default sizes,
+and the text of a question from the code of the answers. The search is a copy in Python of the SQL
+one (exact cosine distance, no threshold), so a change of the SQL is not measured yet.
+
+`make eval-record` runs in a one-off container of ai-service, because the gateway's internal port is
+not published. It refuses the `mock` provider, and a failed recording keeps the old files. It uses
+the code of the image: after a change of the chunker or the search text, run
+`docker compose up -d --build` first. With an old image, the new files are already written when the
+last step fails: build the image and record again.
+
 ## Database
 
 The `ai.*` tables are created by the migrations in [`migrations`](migrations). The search
