@@ -21,9 +21,18 @@ LABELS_PATTERN: Final = r"\[\s*+(S[0-9]++(?:\s*+[,;]\s*+S[0-9]++)*+)\s*+\]"
 
 _LABELS: Final = re.compile(LABELS_PATTERN)
 _LABEL: Final = re.compile(r"S[0-9]+")
-# Models also write the marker without its brackets or in lower case. Only at the start of the
-# answer: elsewhere it can be the text of a document.
-_NO_ANSWER: Final = re.compile(r"(?:\[NO_ANSWER\]|NO_ANSWER\b)[\s:]*", re.IGNORECASE)
+# Models also write the marker as [NO ANSWER] or [NO ANSWWER]. The brackets show that it is a
+# marker, so the spelling in them is loose. Without them only NO_ANSWER at the start of the answer
+# counts: "No answer is needed" is normal text.
+_MARKER: Final = r"\[[ \t]*+NO[ _-]?+ANS[A-Z]*+[ \t]*+\]"
+_REFUSAL: Final = re.compile(rf"(?:{_MARKER}|NO_ANSWER\b)[\s:]*+", re.IGNORECASE)
+# After the start, a marker must begin a line, where one word with a colon may stand before it
+# ("Answer:"). Inside a sentence it can be the text of a document. Markers that follow each other
+# are one match: otherwise the second one would count as the text after the first.
+_LINE_MARKER: Final = re.compile(
+    rf"^(?:[ \t]*+(?:[^\W\d_]{{1,20}}+:[ \t]*+)?{_MARKER}[\s:]*+)++",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 type Grounding = Literal["cited", "uncited", "no_answer"]
 type Label = Annotated[str, Field(pattern=r"^S[1-9][0-9]*$")]
@@ -64,18 +73,34 @@ class CheckedAnswer:
 def check_citations(answer: str, sources: Mapping[str, Source]) -> CheckedAnswer:
     """Keep the labels that are in ``sources``, and build the citations from them."""
     text = answer.strip()
-    if marker := _NO_ANSWER.match(text):
-        text = remove_labels(text[marker.end() :]).strip()
-        return CheckedAnswer(text or NO_ANSWER_TEXT, "no_answer", ())
+    if marker := _REFUSAL.match(text):
+        return _refusal(text[marker.end() :])
+    if markers := list(_LINE_MARKER.finditer(text)):
+        # With nothing after it, a marker is the verdict on the whole answer: the model says that
+        # it has no answer, so the text before it is not shown, even with citations.
+        if markers[-1].end() == len(text):
+            return _refusal("")
+        # With text after it, a marker can be about one part of the question. A valid citation
+        # before it shows that another part has an answer.
+        if not _LABELS.search(_keep_labels(text[: markers[0].start()], sources.keys())):
+            return _refusal(text[markers[0].end() :])
+        # Before the labels are checked: removing a marker can join the text around it to a label.
+        text = _LINE_MARKER.sub("", text)
     text = _keep_labels(text, sources.keys()).strip()
     if not text:
-        return CheckedAnswer(NO_ANSWER_TEXT, "no_answer", ())
+        return _refusal("")
     # A dict and not a set: it keeps the order of the first mention.
     labels = dict.fromkeys(
         label for group in _LABELS.finditer(text) for label in _LABEL.findall(group[1])
     )
     citations = tuple(Citation(label, sources[label]) for label in labels)
     return CheckedAnswer(text, "cited" if citations else "uncited", citations)
+
+
+def _refusal(text: str) -> CheckedAnswer:
+    """A refusal that shows ``text`` without its markers and labels."""
+    text = remove_labels(_LINE_MARKER.sub("", text)).strip()
+    return CheckedAnswer(text or NO_ANSWER_TEXT, "no_answer", ())
 
 
 def remove_labels(text: str) -> str:

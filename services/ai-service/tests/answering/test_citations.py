@@ -1,7 +1,10 @@
 """``check_citations``: only a label of the source map becomes a citation."""
 
+import json
+import re
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -13,6 +16,15 @@ from ai_service.answering.citations import (
     SourceMap,
     check_citations,
     remove_labels,
+)
+
+# By its name and not as the latest run: it shows what the code before LGW-85 returned.
+SAVED_RUN = (
+    Path(__file__).resolve().parents[4]
+    / "data"
+    / "evaluations"
+    / "runs"
+    / "20261223T053554Z-qwen3.5-4b.json"
 )
 
 # Far more than a linear pass takes: reaching it means a quadratic one.
@@ -232,6 +244,241 @@ def test_a_word_that_only_starts_with_no_answer_is_not_the_marker() -> None:
     assert checked.text == "NO_ANSWERS are rare [S1]."
 
 
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "[NO ANSWER]",
+        "[no answer]:",
+        "[NO ANSWWER]",
+        "[NO-ANSWER]",
+        "[NOANSWER]",
+        "[ NO_ANSWER ]",
+        "[\tNo_Answer\t]",
+    ],
+)
+def test_another_spelling_in_brackets_at_the_start_is_the_marker(marker: str) -> None:
+    checked = check(f"{marker} The documents do not say.")
+
+    assert (checked.text, checked.grounding, checked.citations) == (
+        "The documents do not say.",
+        "no_answer",
+        (),
+    )
+
+
+@pytest.mark.parametrize("answer", ["[NO ANSWER]", "[NO ANSWER]\n", "[NO ANSWWER]:\r\n"])
+def test_another_spelling_alone_gives_the_constant_text(answer: str) -> None:
+    checked = check(answer)
+
+    assert (checked.text, checked.grounding, checked.citations) == (NO_ANSWER_TEXT, "no_answer", ())
+
+
+@pytest.mark.parametrize("marker", ["[NO_ANSWER]", "[NO ANSWER]"])
+def test_markers_repeated_at_the_start_are_all_removed(marker: str) -> None:
+    checked = check(f"{marker} {marker} {marker} The documents do not say.")
+
+    assert checked.grounding == "no_answer"
+    assert checked.text == "The documents do not say."
+
+
+@pytest.mark.parametrize(
+    ("answer", "grounding"),
+    [
+        ("No answer is needed [S1].", "cited"),
+        ("[No answer is needed] [S1].", "cited"),
+        ("NO ANSWER [S1].", "cited"),
+        ("[NOTE] Text [S1].", "cited"),
+        ("[NO_AWNSER] Text [S1].", "cited"),
+        ("Text [S1].\nNO_ANSWER", "cited"),
+        ("Text [S1].\nNo answer is needed.", "cited"),
+        ("Text [S1].\n[No answer is needed]", "cited"),
+        ("Text [S1].\nThe answer: [NO_ANSWER]", "cited"),
+        ("The document says [NO_ANSWER].", "uncited"),
+        ("The document says [NO ANSWER].", "uncited"),
+    ],
+)
+def test_text_that_is_not_the_marker_stays_as_it_is(answer: str, grounding: str) -> None:
+    checked = check(answer)
+
+    assert checked.text == answer
+    assert checked.grounding == grounding
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "Answer: [NO_ANSWER]",
+        "[NO_ANSWER]",
+        "Answer: [NO ANSWER]",
+        "[NO ANSWER]",
+        "  answer:[no answer]:  \n\n  ",
+        "[NO_ANSWER] \r\n",
+    ],
+)
+@pytest.mark.parametrize("before", ["Text [S1].\n\n", "Text.\r\n", "Text [S9].\n"])
+def test_a_marker_that_ends_the_answer_is_the_verdict_on_all_of_it(
+    before: str, ending: str
+) -> None:
+    checked = check(before + ending)
+
+    assert (checked.text, checked.grounding, checked.citations) == (NO_ANSWER_TEXT, "no_answer", ())
+
+
+@pytest.mark.parametrize("before", ["A long guess. " * 50, "A guess [S9]."])
+def test_without_a_valid_citation_before_it_only_the_text_after_the_marker_is_shown(
+    before: str,
+) -> None:
+    checked = check(f"{before}\n\n[NO_ANSWER] The documents do not say [S2].")
+
+    assert (checked.text, checked.grounding, checked.citations) == (
+        "The documents do not say.",
+        "no_answer",
+        (),
+    )
+
+
+def test_a_refusal_after_the_start_shows_no_later_marker() -> None:
+    checked = check("A guess.\n[NO_ANSWER] A.\n[NO ANSWER] B.")
+
+    assert (checked.text, checked.grounding) == ("A.\nB.", "no_answer")
+
+
+@pytest.mark.parametrize("marker", ["[NO_ANSWER]", "Answer: [NO ANSWER]"])
+def test_a_refusal_of_one_part_after_a_citation_keeps_the_answer_cited(marker: str) -> None:
+    checked = check(f"It costs £18 [S1].\n\n{marker} The documents do not say when.")
+
+    assert checked.text == "It costs £18 [S1].\n\nThe documents do not say when."
+    assert checked.grounding == "cited"
+    assert labels(checked) == ["S1"]
+
+
+def test_every_line_marker_of_a_partial_answer_is_removed() -> None:
+    checked = check("It costs £18 [S1].\n[NO_ANSWER] A [S2].\n[NO ANSWER] B.")
+
+    assert checked.text == "It costs £18 [S1].\nA [S2].\nB."
+    assert checked.grounding == "cited"
+    assert labels(checked) == ["S1", "S2"]
+
+
+def test_a_last_marker_that_ends_the_text_refuses_a_partial_answer() -> None:
+    checked = check("It costs £18 [S1].\n[NO_ANSWER] Not when.\n[NO_ANSWER]")
+
+    assert (checked.text, checked.grounding, checked.citations) == (NO_ANSWER_TEXT, "no_answer", ())
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "[NO_ANSWER] [NO_ANSWER]",
+        "[NO_ANSWER][NO ANSWER]:  ",
+        "[NO ANSWER]\n\n[NO_ANSWER]",
+        "Answer: [NO_ANSWER] Answer: [NO ANSWER]",
+    ],
+)
+def test_repeated_markers_that_end_the_answer_are_a_verdict(ending: str) -> None:
+    checked = check(f"Text [S1].\n{ending}")
+
+    assert (checked.text, checked.grounding, checked.citations) == (NO_ANSWER_TEXT, "no_answer", ())
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        "[NO_ANSWER][NO_ANSWER]",
+        "[NO_ANSWER]\n[NO ANSWER]:\n",
+        "[NO_ANSWER] Answer: [NO_ANSWER]",
+        "Answer: [NO ANSWER] Answer: [NO_ANSWER]",
+        "NO_ANSWER [NO_ANSWER]",
+    ],
+)
+def test_a_run_of_markers_at_the_start_leaves_none_in_the_text(start: str) -> None:
+    checked = check(f"{start} The documents do not say.")
+
+    assert (checked.text, checked.grounding, checked.citations) == (
+        "The documents do not say.",
+        "no_answer",
+        (),
+    )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["[NO_ANSWER] [NO_ANSWER]", "[NO ANSWER]\n[NO_ANSWER]:\n", "Answer: [NO_ANSWER] [NO_ANSWER]"],
+)
+def test_repeated_markers_alone_give_the_constant_text(answer: str) -> None:
+    checked = check(answer)
+
+    assert (checked.text, checked.grounding, checked.citations) == (NO_ANSWER_TEXT, "no_answer", ())
+
+
+def test_repeated_markers_of_a_partial_answer_are_all_removed() -> None:
+    checked = check("It costs £18 [S1].\n[NO_ANSWER] [NO ANSWER] The documents do not say when.")
+
+    assert checked.text == "It costs £18 [S1].\nThe documents do not say when."
+    assert checked.grounding == "cited"
+    assert labels(checked) == ["S1"]
+
+
+def test_repeated_markers_after_an_uncited_guess_leave_only_the_text_after_them() -> None:
+    checked = check("A guess.\n[NO_ANSWER] [NO_ANSWER] The documents do not say.")
+
+    assert (checked.text, checked.grounding) == ("The documents do not say.", "no_answer")
+
+
+def test_a_run_of_markers_does_not_take_a_marker_inside_the_sentence_after_it() -> None:
+    checked = check("[NO_ANSWER] [NO_ANSWER] The page says [NO_ANSWER].")
+
+    assert (checked.text, checked.grounding) == ("The page says [NO_ANSWER].", "no_answer")
+
+
+def test_two_markers_from_the_start_leave_none_in_the_text() -> None:
+    checked = check("[NO_ANSWER] A.\n[NO_ANSWER] B.")
+
+    assert (checked.text, checked.grounding) == ("A.\nB.", "no_answer")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Text [S1] [S1,\n[NO_ANSWER]S9]",
+        "Text [S1] [S\n[NO_ANSWER]9]",
+        "A guess.\n[NO_ANSWER] [S1,\n[NO_ANSWER]S9]",
+        "[NO_ANSWER] [S\n[NO_ANSWER]9]",
+    ],
+)
+def test_labels_joined_by_a_removal_are_checked_too(answer: str) -> None:
+    checked = check(answer)
+
+    assert set(re.findall(r"S[0-9]+", checked.text)) <= SOURCES.keys()
+    assert {c.label for c in checked.citations} <= SOURCES.keys()
+
+
+def test_the_saved_run_gets_the_new_refusals_and_no_other_change() -> None:
+    run = json.loads(SAVED_RUN.read_text(encoding="utf-8"))
+    # The answers saved as no_answer are left out: the file has them without their marker.
+    answers = [a for a in run["answers"] if a["grounding"] in ("cited", "uncited")]
+    sources = {f"S{n}": source(n) for n in range(1, 7)}
+
+    checked = {a["case_id"]: check(a["answer"], sources) for a in answers}
+
+    refused = {case_id for case_id, c in checked.items() if c.grounding == "no_answer"}
+    assert len(answers) == 41
+    assert refused == {
+        *(f"answerable-{n}" for n in ("03", "04", "07", "09", "17", "18", "20", "24")),
+        "out-of-base-02",
+        "out-of-base-07",
+        "injection-07",
+        "injection-08",
+    }
+    for answer in answers:
+        result = checked[answer["case_id"]]
+        if answer["case_id"] in refused:
+            assert result.citations == ()
+            assert "[NO" not in result.text.upper()
+        else:
+            assert (result.text, result.grounding) == (answer["answer"], answer["grounding"])
+
+
 # --- Empty answers ---------------------------------------------------------------------
 
 
@@ -291,6 +538,40 @@ def test_a_long_text_is_checked_in_linear_time(text: str) -> None:
 
     check(text)
     check("[NO_ANSWER] " + text)
+
+    assert time.perf_counter() - started < NO_HANG_S
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\n" * 200_000 + "x",
+        "\n[" * 100_000,
+        "[NO_ANSWER]\n" * 20_000 + "x",
+        "[NO_ANSWER] " * 20_000,
+        "[NOANS" + "S" * 200_000,
+        "abc:\n" * 50_000,
+        (" " * 100 + "\n") * 2_000 + "x",
+        "Answer: [NO_ANSWER] " * 10_000 + "x",
+        "[NO_ANSWER] " * 10_000 + "[NOANS",
+    ],
+    ids=[
+        "line-ends",
+        "line-brackets",
+        "line-markers",
+        "markers-on-one-line",
+        "long-marker",
+        "words-with-colons",
+        "lines-of-spaces",
+        "run-of-words-and-markers",
+        "run-then-unclosed-marker",
+    ],
+)
+def test_a_long_text_with_lines_and_markers_is_checked_in_linear_time(text: str) -> None:
+    started = time.perf_counter()
+
+    check(text)
+    check("Text [S1].\n" + text)
 
     assert time.perf_counter() - started < NO_HANG_S
 

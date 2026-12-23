@@ -186,6 +186,14 @@ an earlier search.
 | `uncited` | The answer has no valid label |
 | `no_answer` | The model reported that the sources are not enough, or its text was empty. No citations |
 
+The model reports this with the marker `[NO_ANSWER]` at the start of the answer or of a later line,
+where one word with a colon may stand before it (`Answer: [NO_ANSWER]`). In brackets the spelling can
+differ (`[NO ANSWER]`, `[no-answer]`, `[NO ANSWWER]`); without them only `NO_ANSWER` at the start of
+the answer counts. When a later line has the marker and no text follows the last one, the whole answer
+is a refusal, even with citations. When text follows, an answer with a valid citation before the first
+marker stays `cited` and loses only the markers; without one it is a refusal, and only the text after
+the marker is shown. Markers that directly follow each other count as one.
+
 | Status | `code` | When | `retryable` |
 | --- | --- | --- | --- |
 | 400 | `invalid_request` | Missing or invalid header, or invalid JSON | no |

@@ -775,7 +775,7 @@ answer.
 - Three leave out a part: `answerable-19`, `ambiguous-01` and `ambiguous-03`.
 - A valid citation shows where a statement should come from. It does not show that it is true.
 
-**The marker for "no answer" is often not recognised.** ai-service knows `[NO_ANSWER]` only at the
+**The marker for "no answer" is often not recognised.** ai-service knew `[NO_ANSWER]` only at the
 start of an answer. 12 refusals have the grounding `uncited` and not `no_answer`: nine begin with
 `[NO ANSWER]`, one with `[NO ANSWWER]`, one has the marker after a long text (`answerable-04`), and
 one has none (`ambiguous-07`). `answerable-24` ends with the marker and still counts as `cited`. In
@@ -793,8 +793,8 @@ one has none (`ambiguous-07`). `answerable-24` ends with the marker and still co
 - The next tickets measure full-text search with RRF
   ([ADR-007](decisions/007-hybrid-search-fts-vector-rrf.md)), `condense` for follow-ups and the
   relevance threshold against this baseline.
-- The marker gets its own ticket: ai-service should accept a space in it, and decide what to do with a
-  marker that is misspelled or not at the start. This changes the grounding, not the number of correct
-  answers.
+- Since LGW-85, ai-service recognises the 12 answers with a visible marker as refusals: it accepts other
+  spellings in brackets, and a marker at the start of a later line. The numbers above are from the run
+  before this change. It changes the grounding, not the number of correct answers.
 - The same questions go to a stronger model in the comparison of the routing modes. It shows how many
   of the wrong refusals come from the small model, and how many from the prompt.
