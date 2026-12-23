@@ -18,7 +18,7 @@ from typing import Final, Literal
 from psycopg_pool import AsyncConnectionPool
 from pydantic import ValidationError
 
-from ai_service.answering import store
+from ai_service.answering import retrieval
 from ai_service.answering.citations import CheckedAnswer, SourceMap, check_citations
 from ai_service.answering.prompt import build_messages, search_text, select_chunks, source_map
 from ai_service.answering.store import FoundChunk
@@ -177,13 +177,11 @@ class AnswerService:
             )
             raise EmbeddingProfileError
 
+        # Both channels search for the same text: the one that is embedded.
+        text = search_text(question.message, question.history)
         with _failing_as("embed_query"):
             embedding = await self._gateway.embed(
-                EmbedRequest(
-                    context=context,
-                    operation=Operation.EMBED_QUERY,
-                    texts=[search_text(question.message, question.history)],
-                )
+                EmbedRequest(context=context, operation=Operation.EMBED_QUERY, texts=[text])
             )
         _check_profile(embedding, profile, context.request_id)
 
@@ -191,11 +189,12 @@ class AnswerService:
             self._pool.connection() as conn,
             workspace_transaction(conn, context.workspace_id),
         ):
-            found = await store.search(
+            found = await retrieval.search(
                 conn,
                 context.workspace_id,
                 profile_id=profile.id,
                 query=embedding.vectors[0],
+                text=text,
                 limit=self._top_n,
             )
         return embedding, select_chunks(found, max_tokens=self._context_max_tokens)

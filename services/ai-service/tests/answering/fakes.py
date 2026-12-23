@@ -1,4 +1,4 @@
-"""Stand-ins for what ``AnswerService`` uses: the pool, the two store functions, the gateway.
+"""Stand-ins for what ``AnswerService`` uses: the pool, the store functions, the gateway.
 
 The real ``workspace_transaction`` runs on ``FakeConn``, so a test can tell whether a connection
 is held. The gateway fake refuses a call while one is. What the SQL does is covered by
@@ -115,6 +115,14 @@ class Search:
 
 
 @dataclass
+class CodeSearch:
+    workspace: str | None
+    profile_id: int
+    codes: list[str]
+    limit: int
+
+
+@dataclass
 class FakeStore:
     """The functions of ``indexing.store`` and ``answering.store`` that the service calls."""
 
@@ -124,10 +132,14 @@ class FakeStore:
     searches: list[Search] = field(default_factory=list)
     profile_workspaces: list[str | None] = field(default_factory=list)
     search_error: BaseException | None = None
+    # What the full-text channel finds, whatever the codes are.
+    code_chunks: list[FoundChunk] = field(default_factory=list)
+    code_searches: list[CodeSearch] = field(default_factory=list)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(indexing_store, "load_profile", self.load_profile)
         monkeypatch.setattr(store, "search", self.search)
+        monkeypatch.setattr(store, "search_codes", self.search_codes)
 
     async def load_profile(self, conn: object, provider: str) -> EmbeddingProfile | None:
         assert isinstance(conn, FakeConn)
@@ -153,6 +165,21 @@ class FakeStore:
         if self.search_error is not None:
             raise self.search_error
         return self.chunks[:limit]
+
+    async def search_codes(
+        self,
+        conn: object,
+        workspace_id: uuid.UUID,
+        *,
+        profile_id: int,
+        codes: Sequence[str],
+        limit: int,
+    ) -> list[FoundChunk]:
+        assert isinstance(conn, FakeConn)
+        assert conn.in_transaction
+        assert conn.workspace == str(workspace_id)
+        self.code_searches.append(CodeSearch(conn.workspace, profile_id, list(codes), limit))
+        return self.code_chunks[:limit]
 
 
 class SpyGateway(FakeGatewayClient):

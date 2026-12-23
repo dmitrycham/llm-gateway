@@ -1,7 +1,9 @@
 """Recall@k of the vector search, from the recorded embeddings. No network, database or model.
 
-The search is the one of ``ai_service.answering.store``, in Python: exact cosine distance over
-all chunks, without a threshold.
+The search is the vector channel of the answers (``ai_service.answering.store.search``), in
+Python: exact cosine distance over all chunks, without a threshold. The full-text channel for exact
+codes needs PostgreSQL, so it is not measured here. A test marked ``db`` measures both channels
+together, with the same recorded embeddings.
 """
 
 import math

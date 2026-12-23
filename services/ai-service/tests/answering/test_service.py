@@ -321,6 +321,78 @@ async def test_the_search_text_with_only_assistant_messages_is_the_message(
     assert [m.role for m in chat.messages] == ["system", "user"]
 
 
+# --- Exact codes -----------------------------------------------------------------------
+
+
+async def test_a_chunk_that_only_the_code_search_finds_is_in_the_prompt_and_the_source_map(
+    env: Env, call_context: CallContext, workspace_id: uuid.UUID
+) -> None:
+    env.store.code_chunks = [found(2, title="Error codes", content="P-409: the drawer is open.")]
+
+    answer = await service(env).answer(question(call_context, message="What does P-409 mean?"))
+
+    (search,) = env.store.code_searches
+    assert search.codes == ["P-409"]
+    assert search.profile_id == PROFILE.id
+    assert search.workspace == str(workspace_id)
+    chat = env.gateway.requests_of(ChatRequest)[0]
+    assert "[S2] Error codes\nP-409: the drawer is open." in chat.messages[-1].content
+    assert chat.client_metadata is not None
+    assert chat.client_metadata["sources"]["S2"]["chunk_id"] == str(found(2).chunk_id)
+    assert answer.sources == 2
+    # The two searches share one connection: the profile and the search, as without a code.
+    assert env.pool.opened == 2
+
+
+async def test_a_follow_up_without_a_code_uses_the_code_of_the_previous_question(
+    env: Env, call_context: CallContext
+) -> None:
+    history = [
+        ChatMessage(role="user", content="What does D-17 mean?"),
+        ChatMessage(role="assistant", content="The door is open [S1]."),
+    ]
+
+    await service(env).answer(
+        question(call_context, message="And how do I fix it?", history=history)
+    )
+
+    (search,) = env.store.code_searches
+    assert search.codes == ["D-17"]
+    assert env.gateway.requests_of(EmbedRequest)[0].texts == [
+        "What does D-17 mean?\nAnd how do I fix it?"
+    ]
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param(
+            [
+                ChatMessage(role="user", content="My dryer beeps."),
+                ChatMessage(role="assistant", content="It may be P-409 [S1]."),
+            ],
+            id="a-code-of-an-assistant-message",
+        ),
+        pytest.param(
+            [
+                ChatMessage(role="user", content="What does D-17 mean?"),
+                ChatMessage(role="assistant", content="The door is open."),
+                ChatMessage(role="user", content="And the warranty?"),
+            ],
+            id="a-code-of-an-older-question",
+        ),
+    ],
+)
+async def test_a_code_outside_the_search_text_is_not_searched(
+    env: Env, call_context: CallContext, history: list[ChatMessage]
+) -> None:
+    await service(env).answer(question(call_context, history=history))
+
+    assert env.store.code_searches == []
+    (search,) = env.store.searches
+    assert search.limit == 6
+
+
 # --- The chunks ------------------------------------------------------------------------
 
 

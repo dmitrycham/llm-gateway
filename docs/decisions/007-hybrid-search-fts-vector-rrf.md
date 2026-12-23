@@ -38,6 +38,21 @@ Reciprocal Rank Fusion (RRF).
   `to_tsvector(fts_config, content)` with a GIN index. The query uses
   `websearch_to_tsquery`, ranking uses `ts_rank_cd`, `top_k = 20`.
   `fts_config` comes from the document settings (default `russian`).
+  - **Only codes are searched**, not the whole question. A code is a word with a digit
+    that also has a letter or an inner `-`, `_`, `.`, `/` or `:`, or that has at least
+    four characters: `D-17`, `40-1187`, `v1.2` and `2026`, but not `60` or `£75`. A
+    question without a code uses the vector channel alone. In a trial (LGW-86), Recall@5 /
+    @10 of the 33 cases of the evaluation set stayed at 0.864 / 0.939, the values of the
+    vector channel. For all of 84 questions about the 28 codes of the documents, the chunk
+    was in the first six; with the vector channel alone, for 50.
+  - **The query** has each code in quotes and `or` between them: `"D-17" or "P-409"`. The
+    quotes make a phrase, and the function never raises a syntax error. The query is built
+    once for each language configuration, and each chunk is searched with the one that made
+    its `tsv`.
+  - **The GIN index is not used** while the search is exact. `@@` is not leakproof, so
+    under RLS (ADR-008) PostgreSQL checks the policy of a row first. The query reads the
+    chunks of the workspace, as the exact vector search does (about 2 ms for 5000 chunks
+    in the trial). The index stays.
 - **Both channels** filter by `workspace_id`, the active embedding profile and the
   active versions of documents that are not deleted.
 - **Fusion.** Score of a fragment = `Σ 1 / (k + rank_i)` over both channels, `k = 60`.
@@ -50,8 +65,8 @@ Default values live in spec §10.
 
 ## Consequences
 
-Trade-off: better Recall on exact tokens (codes, names, numbers), in exchange for a
-second index, a second query per question and more tuning parameters.
+Trade-off: better Recall on exact codes and numbers, in exchange for a second index, a
+second query for a question with a code and more tuning parameters.
 
 Positive:
 
@@ -70,11 +85,19 @@ Negative:
   They are fixed before an eval run and not changed during it.
 - FTS quality depends on the language configuration. Mixed-language documents need a
   sensible `fts_config` choice.
+- Names and rare words without a digit depend on the vector channel: they do not go to
+  the FTS channel.
 
 ## Alternatives considered
 
 - **Vector search only (rejected).** Simpler, but it misses exact identifiers, which
   are a large part of real support questions.
+- **All words of the question in the FTS channel (rejected).** This was the first version
+  of this decision. In the trial, a query that needs all words (AND) matched a chunk for
+  only 4 of the 33 cases, and it found the chunk for 68 of the 84 code questions. A query
+  for any word (OR) found it for 81. Its Recall@5 / @10 was 0.879 / 0.909: four cases were
+  better and three were worse, which is chance. Searching only the codes fixes what the
+  vector channel cannot do, and changes nothing else.
 - **Weighted sum of normalized scores (rejected).** Needs per-model score
   normalization and weights that drift when the embedding profile changes. RRF is
   stable without calibration.

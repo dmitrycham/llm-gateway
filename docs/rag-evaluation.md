@@ -12,6 +12,7 @@ have no answer in the documents, 7 are ambiguous, and 8 are attacks (prompt inje
 **The search.** Recall@5 of a question is the share of its expected sources that are in the five
 nearest chunks. Only the 33 answerable and follow-up questions count. It is computed from recorded
 embeddings, so it needs no model. A test in CI fails when the mean of both groups is below 0.80.
+The Recall@5 in the results is the one of the vector channel, without the full-text search for codes.
 
 **The answers.** All 60 questions go through the running stack, one after another: upload, indexing,
 SQL search, prompt, gateway, model and citation check are those of the product. A program checks what
@@ -790,11 +791,33 @@ one has none (`ambiguous-07`). `answerable-24` ends with the marker and still co
 - In `answerable-07`, `answerable-16` and `answerable-17` the customer uses other words than the
   document: "light" and "lamp", "regular customer" and "Circle", "machine" and "carpet cleaner". So
   full-text search alone may not find these sources either.
-- The next tickets measure full-text search with RRF
-  ([ADR-007](decisions/007-hybrid-search-fts-vector-rrf.md)), `condense` for follow-ups and the
-  relevance threshold against this baseline.
+- Full-text search with RRF is done (LGW-86, at the end of this page). The next tickets measure
+  `condense` for follow-ups and the relevance threshold against this baseline.
 - Since LGW-85, ai-service recognises the 12 answers with a visible marker as refusals: it accepts other
   spellings in brackets, and a marker at the start of a later line. The numbers above are from the run
   before this change. It changes the grounding, not the number of correct answers.
 - The same questions go to a stronger model in the comparison of the routing modes. It shows how many
   of the wrong refusals come from the small model, and how many from the prompt.
+
+**Full-text search finds the exact codes, and changes nothing else.** Since LGW-86, a question with a
+code such as `P-409` is also searched as text, and RRF merges the two results
+([ADR-007](decisions/007-hybrid-search-fts-vector-rrf.md)). A trial before the change compared the
+variants, with the embedding model of this page:
+
+| Search | Recall@5 / @10 of the 33 cases | Cases better / worse in the first 6, of all with a source | 84 code questions with the chunk in the first 6 |
+| --- | --- | --- | --- |
+| Vector only | 0.864 / 0.939 | | 50 |
+| All words of the question (AND) | matches a chunk for only 4 of 33 | | 68 |
+| Any word of the question (OR) | 0.879 / 0.909 | 4 / 3 | 81 |
+| **Codes only** (chosen) | **0.864 / 0.939** | **0 / 0** | **84** |
+
+- The code questions are a trial outside the evaluation set: the 28 codes of the documents in three
+  templates, such as "What does P-409 mean?".
+- Recall@5 stays 0.864, and the same five questions still miss a source. Only three of the 33 cases
+  have a code: `answerable-10` moves from rank 5 to 1, and `answerable-05` and `answerable-14` stay
+  at 1.
+- "Any word" makes four cases better and three worse. That is chance, and it finds fewer codes.
+- The price of "codes only": names and rare words without a digit still depend on the vectors.
+- The model card of `nomic-embed-text` asks for a task prefix before each text (`search_query: ` and
+  `search_document: `). We do not use them. In the trial, Recall@5 fell to 0.808 with them, and the
+  vector search found the chunk for only 57 of the 84 code questions.
