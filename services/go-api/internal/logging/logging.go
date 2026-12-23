@@ -6,12 +6,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5/middleware"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/cors"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/requestid"
 )
 
@@ -136,16 +138,25 @@ func Recoverer(logger *slog.Logger) func(http.Handler) http.Handler {
 				}
 				// Headers the handler staged (Content-Length, Content-Encoding, ETag, ...)
 				// describe a body that will never be sent; a stale Content-Length would make
-				// the client fail with an unexpected EOF. Only the request ID stays.
-				h := ww.Header()
-				id := h.Get(requestid.Header)
-				clear(h)
-				if id != "" {
-					h.Set(requestid.Header, id)
-				}
+				// the client fail with an unexpected EOF. Only the request ID and the CORS
+				// headers stay: without those the admin UI could not read this 500.
+				keepOnly(ww.Header(), requestid.Header, cors.VaryHeader, cors.AllowOriginHeader,
+					cors.AllowCredentialsHeader, cors.ExposeHeadersHeader)
 				ww.WriteHeader(http.StatusInternalServerError)
 			}()
 			next.ServeHTTP(ww, r)
 		})
 	}
+}
+
+// keepOnly removes every header except names, which keep all their values.
+func keepOnly(h http.Header, names ...string) {
+	kept := make(http.Header, len(names))
+	for _, name := range names {
+		for _, value := range h.Values(name) {
+			kept.Add(name, value)
+		}
+	}
+	clear(h)
+	maps.Copy(h, kept)
 }

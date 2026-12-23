@@ -22,6 +22,7 @@ import (
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/aiservice"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/clientip"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/config"
+	"github.com/dmitrycham/llm-gateway/services/go-api/internal/cors"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/documents"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/health"
 	"github.com/dmitrycham/llm-gateway/services/go-api/internal/logging"
@@ -136,13 +137,20 @@ func run(getenv func(string) string, stdout io.Writer, listen listenFunc) error 
 	}
 	logger.Info("listening", "addr", publicLn.Addr().String(), "internal_addr", internalLn.Addr().String())
 
-	public := server.New(server.NewHandler(logger, m, routes...), logger)
+	public := server.New(publicHandler(cfg, m, logger, routes...), logger)
 	internal := server.New(server.NewInternalHandler(m), logger)
 	if err := server.RunWithInternal(ctx, public, publicLn, internal, internalLn, cfg.ShutdownTimeout); err != nil {
 		return fmt.Errorf("server: %w", err)
 	}
 	logger.Info("stopped")
 	return nil
+}
+
+// publicHandler returns the handler of the public listener. CORS is outside of the router, the
+// metrics and the access log, so an answered preflight is not logged, counted or traced.
+func publicHandler(cfg config.Config, m *metrics.Metrics, logger *slog.Logger, routes ...func(chi.Router),
+) http.Handler {
+	return cors.Middleware(cfg.AdminUIOrigin)(server.NewHandler(logger, m, routes...))
 }
 
 // buildRoutes connects the routes to PostgreSQL, Redis and ai-service. Without the settings of

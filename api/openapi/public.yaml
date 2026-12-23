@@ -10,7 +10,8 @@ info:
     **Request ID.** Every response carries `X-Request-ID`, a UUIDv7 the Go API creates for
     each request. The Go API is the entry point, so it ignores any client value (spec §4.2,
     ADR-001) and passes the ID through every hop and log line. Error bodies repeat it as
-    `request_id`.
+    `request_id`. The one exception is the `204` to a CORS preflight, which has no
+    `X-Request-ID`.
 
     **Errors.** Every error uses the unified contract (spec §7.4):
     `{"error": {"code", "message", "retryable", "details"?}, "request_id"}`. A resource of
@@ -23,8 +24,13 @@ info:
     - Admin: the `admin_session` cookie (`HttpOnly`, `Secure`, `SameSite=Lax`) set by
       `POST /api/v1/auth/login`. Every changing admin request also sends the CSRF token from
       the `login` (or `GET /api/v1/auth/session`) response body in `X-CSRF-Token`.
-    - CORS allows only the admin UI origin (`ADMIN_UI_ORIGIN`) with credentials. Widget calls
-      are same-origin from the `/embed` iframe and need no CORS.
+    - CORS allows only the admin UI origin (`ADMIN_UI_ORIGIN`) with credentials, and only on
+      the admin routes (`/api/v1/auth/` and `/api/v1/workspaces/`). The admin UI can send
+      `Content-Type`, `Idempotency-Key` and `X-CSRF-Token`, and read `Retry-After` and
+      `X-Request-ID`. A preflight from it is answered with `204`. The admin UI has to be on
+      the same site as the Go API: the cookie is `SameSite=Lax`, so a browser does not send it
+      with a `fetch` from another site. Widget calls are same-origin from the `/embed` iframe
+      and need no CORS.
 
     **Roles** (spec FR-02): `editor` can view and upload or reindex documents; everything else
     in a workspace needs `owner`. Each admin operation names its role.
@@ -669,8 +675,10 @@ paths:
 
         **Order.** The Go API first writes the file to a temporary file on disk (memory stays
         bounded) and hashes it. Then it checks and claims the idempotency key, and only after
-        that streams the staged file to the ai-service (spec §4.5). So `409` and
-        `422 idempotency_key_reuse` never leave a version or job behind.
+        that streams the staged file to the ai-service (spec §4.5). So a `409` or
+        `422 idempotency_key_reuse` that is found when the key is claimed never leaves a version
+        or job behind. A run that lost its key to another run also answers `409`, but after the
+        upload; a retry with the same key gets the answer of the other run.
 
         The same content as a non-deleted document of the workspace creates nothing new: the
         response returns the existing IDs with `deduplicated: true`.

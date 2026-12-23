@@ -42,6 +42,30 @@ export async function llmProvider(): Promise<string> {
   return (await exec("gateway", ["printenv", "LLM_PROVIDER"])).trim().toLowerCase();
 }
 
+// The origin of the admin UI that the running go-api allows, or "".
+export async function adminUIOrigin(): Promise<string> {
+  return (await exec("go-api", ["printenv", "GO_API_ADMIN_UI_ORIGIN"])).trim();
+}
+
+export async function createWorkspace(workspaceId: string): Promise<void> {
+  await sql("INSERT INTO app.workspaces (id, name) VALUES (:'workspace', 'Admin E2E test');\n", {
+    workspace: workspaceId,
+  });
+}
+
+// Creates an owner of the workspace and returns the password, the only thing on stdout.
+export async function createAdmin(email: string, workspaceId: string): Promise<string> {
+  const output = await exec("go-api", [
+    "go-api",
+    "create-admin",
+    "--email",
+    email,
+    "--workspace-id",
+    workspaceId,
+  ]);
+  return output.trim();
+}
+
 export interface Site {
   workspaceId: string;
   siteKey: string;
@@ -156,12 +180,15 @@ COMMIT;
 `,
         { workspace: workspaceId },
       ),
-    // The messages go with their session (ON DELETE CASCADE).
+    // The messages go with their guest session, and the memberships and sessions of an
+    // administrator with the user (ON DELETE CASCADE).
     () =>
       sql(
         `BEGIN;
 DELETE FROM app.visitor_sessions WHERE workspace_id = :'workspace';
 DELETE FROM app.sites WHERE workspace_id = :'workspace';
+DELETE FROM app.users
+WHERE id IN (SELECT user_id FROM app.workspace_members WHERE workspace_id = :'workspace');
 DELETE FROM app.workspaces WHERE id = :'workspace';
 COMMIT;
 `,
