@@ -16,7 +16,7 @@ and an LLM evaluation suite. The RAG widget is the gateway's first client.
 | `web`                  | Widget and web client                        |
 | `infra`                | Compose, observability config                |
 | `deploy`               | Helm chart, CloudNativePG manifests, migrations image |
-| `data/evaluations`     | Evaluation set: documents, questions, recorded embeddings |
+| `data/evaluations`     | Evaluation set: documents, questions, recorded embeddings, graded answers; [results](docs/rag-evaluation.md) |
 | `scripts`              | Helper scripts                               |
 | `docs/decisions`       | Architecture Decision Records                |
 

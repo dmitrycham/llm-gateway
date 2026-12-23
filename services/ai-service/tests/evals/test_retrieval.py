@@ -177,6 +177,27 @@ def record_small_set(root: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("found", "verdict"),
+    [(5, "reached"), (4, "reached"), (3, "not reached"), (0, "not reached")],
+)
+def test_the_report_says_whether_the_target_is_reached(found: int, verdict: str) -> None:
+    # Of five cases: 4 found is exactly 0.80.
+    case_list = [
+        case(f"answerable-0{n}", "answerable", "<1>" if n < found else "<12>") for n in range(5)
+    ]
+    dataset, manifest, results = evaluated(*case_list)
+
+    text = retrieval.report(dataset, manifest, results)
+
+    assert f"target: Recall@5 of both groups at least 0.80: {verdict}" in text.splitlines()
+    assert retrieval.reaches_target(results) is (verdict == "reached")
+
+
+def test_no_case_does_not_reach_the_target() -> None:
+    assert not retrieval.reaches_target([])
+
+
 def test_run_prints_the_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     write_set(tmp_path)
     record_small_set(tmp_path)

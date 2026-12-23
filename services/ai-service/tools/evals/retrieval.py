@@ -18,10 +18,16 @@ GROUPS: Final[tuple[CaseType, ...]] = ("answerable", "follow_up")
 # An expected source after this rank is listed as a miss.
 MISS_LIMIT: Final = 5
 LIMITS: Final = (MISS_LIMIT, 10)
+# The least Recall@5 over the cases of both groups (spec §14.2). A test in CI requires it.
+RECALL_TARGET: Final = 0.80
 
 
 class UnknownSourceError(Exception):
     """An expected source is in no chunk, so it has no rank."""
+
+
+class MeasureError(Exception):
+    """The recall cannot be measured. The message says what to do."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +39,22 @@ class CaseResult:
     def recall(self, k: int) -> float:
         """The share of the expected sources in the first ``k`` chunks."""
         return sum(rank <= k for rank in self.ranks) / len(self.ranks)
+
+
+@dataclass(frozen=True, slots=True)
+class Miss:
+    """An expected source after ``MISS_LIMIT``."""
+
+    case_id: str
+    document: str
+    rank: int
+
+
+@dataclass(frozen=True, slots=True)
+class Measurement:
+    dataset: Dataset
+    manifest: Manifest
+    results: list[CaseResult]
 
 
 def rank_chunks(
@@ -55,10 +77,15 @@ def cosine_distance(a: Sequence[float], b: Sequence[float]) -> float:
     return 1 - math.sumprod(a, b) / norms
 
 
+def has_source(chunk: Chunk, source: ExpectedSource) -> bool:
+    """Whether the chunk is of the source's document and has the whole quote."""
+    return chunk.document == source.document and source.quote in chunk.text
+
+
 def source_rank(source: ExpectedSource, ranked: Sequence[Chunk]) -> int:
-    """The rank of the first chunk of the source's document that has the whole quote."""
+    """The rank of the first chunk that has the source."""
     for rank, chunk in enumerate(ranked, start=1):
-        if chunk.document == source.document and source.quote in chunk.text:
+        if has_source(chunk, source):
             return rank
     raise UnknownSourceError(f"no chunk of {source.document} has the expected quote")
 
@@ -91,6 +118,33 @@ def mean_recall(results: Sequence[CaseResult], k: int) -> float:
     return math.fsum(result.recall(k) for result in results) / len(results)
 
 
+def reaches_target(results: Sequence[CaseResult]) -> bool:
+    """Whether Recall@5 over all cases is at least ``RECALL_TARGET``. False without a case."""
+    return mean_recall(results, MISS_LIMIT) >= RECALL_TARGET
+
+
+def target_text(results: Sequence[CaseResult]) -> str:
+    verdict = "reached" if reaches_target(results) else "not reached"
+    return f"Recall@{MISS_LIMIT} of both groups at least {RECALL_TARGET:.2f}: {verdict}"
+
+
+def by_group(results: Sequence[CaseResult]) -> list[tuple[str, Sequence[CaseResult]]]:
+    """The results of each group, and at the end those of both."""
+    return [
+        *((name, [r for r in results if r.case.type == name]) for name in GROUPS),
+        ("both", results),
+    ]
+
+
+def find_misses(results: Sequence[CaseResult]) -> list[Miss]:
+    return [
+        Miss(result.case.id, source.document, rank)
+        for result in results
+        for source, rank in zip(result.case.expected, result.ranks, strict=True)
+        if rank > MISS_LIMIT
+    ]
+
+
 def report(dataset: Dataset, manifest: Manifest, results: Sequence[CaseResult]) -> str:
     """The text for the terminal, without document text and vectors."""
     lines = [
@@ -102,41 +156,46 @@ def report(dataset: Dataset, manifest: Manifest, results: Sequence[CaseResult]) 
         "",
         "".join(["group".ljust(12), "cases".rjust(6), *(f"Recall@{k}".rjust(11) for k in LIMITS)]),
     ]
-    groups: list[tuple[str, Sequence[CaseResult]]] = [
-        *((name, [r for r in results if r.case.type == name]) for name in GROUPS),
-        ("both", results),
-    ]
-    for name, group in groups:
+    for name, group in by_group(results):
         cells = (f"{mean_recall(group, k):11.3f}" for k in LIMITS)
         lines.append("".join([name.ljust(12), f"{len(group):6}", *cells]))
 
-    misses = [
-        f"  {result.case.id}  {source.document}  rank {rank}"
-        for result in results
-        for source, rank in zip(result.case.expected, result.ranks, strict=True)
-        if rank > MISS_LIMIT
-    ]
+    misses = [f"  {m.case_id}  {m.document}  rank {m.rank}" for m in find_misses(results)]
     return "\n".join(
-        [*lines, "", f"expected sources outside the first {MISS_LIMIT}: {len(misses)}", *misses]
+        [
+            *lines,
+            "",
+            f"target: {target_text(results)}",
+            "",
+            f"expected sources outside the first {MISS_LIMIT}: {len(misses)}",
+            *misses,
+        ]
     )
 
 
-def run(root: Path) -> int:
-    """The ``retrieval`` command: returns its exit code, which does not depend on the recall."""
+def measure(root: Path) -> Measurement:
+    """Evaluate the set under ``root`` with its fixtures. Raises ``MeasureError``."""
     dataset = load_dataset(root)
     if dataset.load_problems:
         # Before the fixtures, which would only look stale.
         problems = "\n".join(dataset.load_problems)
-        print(f"error: the evaluation set has problems:\n{problems}", file=sys.stderr)
-        return 1
+        raise MeasureError(f"the evaluation set has problems:\n{problems}")
     try:
         fixtures = load_fixtures(root, dataset)
         results = evaluate(dataset, fixtures)
     except FixturesError as exc:
+        raise MeasureError(str(exc)) from None
+    except UnknownSourceError as exc:
+        raise MeasureError(f"{exc}: run `make eval-check`") from None
+    return Measurement(dataset, fixtures.manifest, results)
+
+
+def run(root: Path) -> int:
+    """The ``retrieval`` command: returns its exit code, which does not depend on the recall."""
+    try:
+        measured = measure(root)
+    except MeasureError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    except UnknownSourceError as exc:
-        print(f"error: {exc}: run `make eval-check`", file=sys.stderr)
-        return 1
-    print(report(dataset, fixtures.manifest, results))
+    print(report(measured.dataset, measured.manifest, measured.results))
     return 0

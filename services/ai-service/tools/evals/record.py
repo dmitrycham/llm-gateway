@@ -1,6 +1,6 @@
 """Records the embeddings of the evaluation set with a real model, through the gateway.
 
-It runs in a container of the ai-service image (``scripts/eval-record.sh``), which has the
+It runs in a container of the ai-service image (``scripts/eval-run.sh record``), which has the
 gateway's address and token in its environment. Nothing here prints the token or a text of the
 set: of a gateway error it prints only the code and the status.
 """
@@ -17,7 +17,7 @@ from typing import Final
 
 import httpx
 from opentelemetry.sdk.trace import TracerProvider
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from ai_service.api.settings import Settings
 from ai_service.gateway.chat import HttpGatewayClient
@@ -40,11 +40,11 @@ from tools.evals.dataset import (
     load_dataset,
 )
 from tools.evals.fixtures import Manifest, write_fixtures
+from tools.evals.ollama import MOCK_PROVIDER, OllamaError, parse_tags
 
 # The default of the gateway's GATEWAY_EMBEDDING_MAX_BATCH_SIZE.
 MAX_BATCH_SIZE: Final = 64
 TIMEOUT_S: Final = 60.0
-MOCK_PROVIDER: Final = "mock"
 
 _MOCK_MESSAGE: Final = (
     "the provider is mock, and its vectors mean nothing: set LLM_PROVIDER=ollama and start the"
@@ -54,17 +54,6 @@ _MOCK_MESSAGE: Final = (
 
 class RecordError(Exception):
     """Nothing was recorded. The message says why."""
-
-
-class _OllamaModel(BaseModel):
-    name: str
-    digest: str
-
-
-class _OllamaTags(BaseModel):
-    """The answer of Ollama's ``GET /api/tags``, without the fields that are not needed."""
-
-    models: list[_OllamaModel]
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,9 +89,9 @@ async def record(
     if provider == MOCK_PROVIDER:
         raise RecordError(_MOCK_MESSAGE)
     try:
-        tags = _OllamaTags.model_validate_json(tags_json)
-    except ValidationError:
-        raise RecordError("stdin is not the answer of Ollama's GET /api/tags") from None
+        tags = parse_tags(tags_json)
+    except OllamaError as exc:
+        raise RecordError(str(exc)) from None
 
     # Never both operations in one call.
     batches: list[tuple[EmbedOperation, tuple[str, ...]]] = [
@@ -127,7 +116,10 @@ async def record(
         result_model = _EmbeddingModel(result.provider, result.model, result.dimensions)
         if model is None:
             # At the first answer, so a model without a digest does not cost the other calls.
-            digest = _digest(tags, result_model.name)
+            try:
+                digest = tags.digest(result_model.name)
+            except OllamaError as exc:
+                raise RecordError(str(exc)) from None
             model = result_model
         elif result_model != model:
             raise RecordError(f"the model changed from {model} to {result_model}")
@@ -164,14 +156,6 @@ async def _embed(
     if len(result.vectors) != len(texts):
         raise RecordError(f"the gateway sent {len(result.vectors)} vectors for {len(texts)} texts")
     return result
-
-
-def _digest(tags: _OllamaTags, model: str) -> str:
-    digests = {entry.name: entry.digest for entry in tags.models}
-    for name in (model, f"{model}:latest"):
-        if name in digests:
-            return digests[name]
-    raise RecordError(f"Ollama does not have the model {model}, so its digest is unknown")
 
 
 async def _record_through_gateway(

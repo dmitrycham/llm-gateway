@@ -7,7 +7,7 @@ import pytest
 
 from evals.sets import cases, write_set
 from tools.evals import __main__ as cli
-from tools.evals import record, retrieval
+from tools.evals import answers, grade, record, report, retrieval
 
 
 def test_check_of_the_real_set_prints_the_counts(capsys: pytest.CaptureFixture[str]) -> None:
@@ -73,7 +73,54 @@ def test_retrieval_gets_the_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert calls == [tmp_path]
 
 
-@pytest.mark.parametrize("argv", [[], ["grade"]])
+def test_answers_gets_stdin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[Path, str]] = []
+
+    def run(root: Path, tags_json: str) -> int:
+        calls.append((root, tags_json))
+        return 7
+
+    monkeypatch.setattr(answers, "run", run)
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"models": []}'))
+
+    assert cli.main(["answers", "--data", str(tmp_path)]) == 7
+    assert calls == [(tmp_path, '{"models": []}')]
+
+
+@pytest.mark.parametrize("chosen", [False, True], ids=["latest", "--run"])
+def test_grade_gets_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen: bool) -> None:
+    calls: list[tuple[Path, Path | None]] = []
+
+    def run(root: Path, path: Path | None = None) -> int:
+        calls.append((root, path))
+        return 7
+
+    monkeypatch.setattr(grade, "run", run)
+    path = tmp_path / "a.json" if chosen else None
+    extra = ["--run", str(path)] if path else []
+
+    assert cli.main(["grade", "--data", str(tmp_path), *extra]) == 7
+    assert calls == [(tmp_path, path)]
+
+
+def test_report_gets_the_page_and_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[Path, Path, bool]] = []
+
+    def run(root: Path, page_path: Path, *, check: bool = False) -> int:
+        calls.append((root, page_path, check))
+        return 7
+
+    monkeypatch.setattr(report, "run", run)
+    page = tmp_path / "page.md"
+
+    assert cli.main(["report", "--data", str(tmp_path), "--page", str(page), "--check"]) == 7
+    assert cli.main(["report", "--data", str(tmp_path)]) == 7
+
+    default = Path(__file__).resolve().parents[4] / "docs" / "rag-evaluation.md"
+    assert calls == [(tmp_path, page, True), (tmp_path, default, False)]
+
+
+@pytest.mark.parametrize("argv", [[], ["unknown"], ["grade", "--check"], ["report", "--run", "x"]])
 def test_unknown_command(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         cli.main(argv)
