@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"time"
 
@@ -25,9 +26,8 @@ import (
 )
 
 const (
-	idempotencyKeyHeader = "Idempotency-Key"
-	// auditTimeout bounds the write of the audit event, the wait for a connection included.
-	auditTimeout = 5 * time.Second
+	// storeTimeout bounds each call of the store, the wait for a connection included.
+	storeTimeout = 5 * time.Second
 	// outcomeAccepted is in the log line of an upload; an error is logged with its code instead.
 	outcomeAccepted = "accepted"
 )
@@ -43,9 +43,13 @@ type Uploader interface {
 	Upload(ctx context.Context, u aiservice.UploadRequest) (aiservice.Uploaded, error)
 }
 
-// AuditStore writes the audit log; *store.Store in production.
-type AuditStore interface {
+// Store writes the audit log and keeps the idempotency keys; *store.Store in production.
+type Store interface {
 	WriteAudit(ctx context.Context, e store.AuditEvent) error
+	ClaimKey(ctx context.Context, c store.NewClaim) (store.Claim, error)
+	CompleteKey(ctx context.Context, run store.KeyRun, response store.StoredResponse, e store.AuditEvent) error
+	FailKey(ctx context.Context, run store.KeyRun, final *store.StoredResponse) error
+	DeleteExpiredKeys(ctx context.Context) error
 }
 
 // Config holds the limits of an upload.
@@ -59,16 +63,16 @@ type Config struct {
 // Handler serves the document routes.
 type Handler struct {
 	ai     Uploader
-	audit  AuditStore
+	store  Store
 	cfg    Config
 	logger *slog.Logger
 }
 
 // New returns the handler. A nil ai means that it is not configured: an upload then answers
-// 503 dependency_unavailable. Pass a nil interface, not a nil pointer in one. audit can be nil
+// 503 dependency_unavailable. Pass a nil interface, not a nil pointer in one. db can be nil
 // only when auth has no database either: no request passes its checks then.
-func New(ai Uploader, audit AuditStore, cfg Config, logger *slog.Logger) *Handler {
-	return &Handler{ai: ai, audit: audit, cfg: cfg, logger: logger}
+func New(ai Uploader, db Store, cfg Config, logger *slog.Logger) *Handler {
+	return &Handler{ai: ai, store: db, cfg: cfg, logger: logger}
 }
 
 // Routes returns the function that registers the document routes behind the checks of auth.
@@ -80,13 +84,15 @@ func (h *Handler) Routes(auth *adminauth.Handler) func(chi.Router) {
 }
 
 // result is the end of one upload: uploaded on success, else apiErr. Both are set when ai-service
-// has accepted the file and the audit event could not be written.
+// has accepted the file and the outcome could not be stored.
 type result struct {
 	uploaded aiservice.Uploaded
 	apiErr   *apierror.Error
-	// The rest is only for the log line. size is 0 before the form is read.
-	size  int64
-	cause error
+	// The rest is only for the log line. size is 0 before the form is read, and replayed means that
+	// the answer is the stored one of an earlier request with the same key.
+	size     int64
+	replayed bool
+	cause    error
 }
 
 func failed(e apierror.Error, cause error) result {
@@ -101,8 +107,36 @@ type acceptedBody struct {
 	Deduplicated bool      `json:"deduplicated"`
 }
 
-// upload takes one file. Repeating it is safe without an idempotency key: ai-service recognizes the
-// same content.
+func newAcceptedBody(u aiservice.Uploaded) acceptedBody {
+	return acceptedBody{
+		DocumentID:   u.DocumentID,
+		VersionID:    u.VersionID,
+		JobID:        u.JobID,
+		Deduplicated: u.Deduplicated,
+	}
+}
+
+// uploaded is the reverse of newAcceptedBody.
+func (b acceptedBody) uploaded() aiservice.Uploaded {
+	return aiservice.Uploaded{
+		DocumentID:   b.DocumentID,
+		VersionID:    b.VersionID,
+		JobID:        b.JobID,
+		Deduplicated: b.Deduplicated,
+	}
+}
+
+// upload is a checked form with its opened file.
+type upload struct {
+	userID, workspaceID uuid.UUID
+	fields              formFields
+	file                multipart.File
+	// deadline is the one of the handler, counted from the start of the request.
+	deadline time.Time
+}
+
+// upload takes one file. Repeating it is safe without an idempotency key too: ai-service recognizes
+// the same content.
 func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	session, hasSession := adminauth.SessionFromContext(r.Context())
@@ -117,29 +151,26 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		apierror.Write(w, r, unavailable(dependencyAIService, false))
 		return
 	}
-	if len(r.Header.Values(idempotencyKeyHeader)) > 0 {
-		// Refused, not ignored: the contract promises more for a key than go-api can do yet.
+	key, ok := idempotencyKey(r.Header)
+	if !ok {
 		apierror.Write(w, r, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, false).
 			With("header", idempotencyKeyHeader))
 		return
 	}
 
-	res := h.process(w, r, session.UserID, workspaceID, started.Add(h.cfg.Deadline))
+	res := h.process(w, r, session.UserID, workspaceID, key, started.Add(h.cfg.Deadline))
 	h.logResult(r.Context(), session.UserID, workspaceID, res, time.Since(started))
 	if res.apiErr != nil {
 		apierror.Write(w, r, *res.apiErr)
 		return
 	}
-	apierror.WriteJSON(w, http.StatusAccepted, acceptedBody{
-		DocumentID:   res.uploaded.DocumentID,
-		VersionID:    res.uploaded.VersionID,
-		JobID:        res.uploaded.JobID,
-		Deduplicated: res.uploaded.Deduplicated,
-	})
+	apierror.WriteJSON(w, http.StatusAccepted, newAcceptedBody(res.uploaded))
 }
 
-// process reads the form, sends the file to ai-service and writes the audit event.
-func (h *Handler) process(w http.ResponseWriter, r *http.Request, userID, workspaceID uuid.UUID, deadline time.Time,
+// process reads the form, sends the file to ai-service and writes the audit event. A key that is
+// not valid means an upload without one.
+func (h *Handler) process(w http.ResponseWriter, r *http.Request, userID, workspaceID uuid.UUID, key uuid.NullUUID,
+	deadline time.Time,
 ) result {
 	// The server's own limit for reading a request is too short for a large file on a slow line.
 	// Test recorders do not support it.
@@ -169,38 +200,54 @@ func (h *Handler) process(w http.ResponseWriter, r *http.Request, userID, worksp
 	// The file is complete, so a client that leaves now does not stop the upload: ai-service may
 	// have stored it already, and then it needs its audit event.
 	detached := context.WithoutCancel(r.Context())
-	callCtx, cancelCall := context.WithDeadline(detached, deadline)
-	defer cancelCall()
-	uploaded, err := h.ai.Upload(callCtx, aiservice.UploadRequest{
-		RequestID:   requestid.FromContext(detached),
-		WorkspaceID: workspaceID,
-		DocumentID:  fields.documentID,
-		Title:       fields.title,
-		File:        file,
-		Size:        fields.file.Size,
-	})
-	if err != nil {
-		res := failed(uploadError(err), err)
-		res.size = fields.file.Size
+	up := upload{userID: userID, workspaceID: workspaceID, fields: fields, file: file, deadline: deadline}
+	if key.Valid {
+		return h.uploadWithKey(detached, up, key.UUID)
+	}
+	res := h.send(detached, up)
+	if res.apiErr != nil {
 		return res
 	}
-
-	res := result{uploaded: uploaded, size: fields.file.Size}
-	auditCtx, cancelAudit := context.WithTimeout(detached, auditTimeout)
-	defer cancelAudit()
-	if err := h.audit.WriteAudit(auditCtx, store.AuditEvent{
-		WorkspaceID: workspaceID,
-		ActorUserID: uuid.NullUUID{UUID: userID, Valid: true},
-		Action:      store.ActionDocumentUploaded,
-		TargetType:  store.TargetDocument,
-		TargetID:    uploaded.DocumentID,
-		RequestID:   requestUUID(detached),
-	}); err != nil {
+	auditCtx, cancel := context.WithTimeout(detached, storeTimeout)
+	defer cancel()
+	if err := h.store.WriteAudit(auditCtx, auditEvent(detached, up, res.uploaded.DocumentID)); err != nil {
 		// Never 202 without an audit event. A retry gets the same IDs from ai-service and writes it.
 		e := unavailable(dependencyPostgres, true)
 		res.apiErr, res.cause = &e, err
 	}
 	return res
+}
+
+// send makes the one call of ai-service.
+func (h *Handler) send(ctx context.Context, up upload) result {
+	callCtx, cancel := context.WithDeadline(ctx, up.deadline)
+	defer cancel()
+	uploaded, err := h.ai.Upload(callCtx, aiservice.UploadRequest{
+		RequestID:   requestid.FromContext(ctx),
+		WorkspaceID: up.workspaceID,
+		DocumentID:  up.fields.documentID,
+		Title:       up.fields.title,
+		File:        up.file,
+		Size:        up.fields.file.Size,
+	})
+	if err != nil {
+		res := failed(uploadError(err), err)
+		res.size = up.fields.file.Size
+		return res
+	}
+	return result{uploaded: uploaded, size: up.fields.file.Size}
+}
+
+// auditEvent is the audit event of an accepted upload.
+func auditEvent(ctx context.Context, up upload, documentID uuid.UUID) store.AuditEvent {
+	return store.AuditEvent{
+		WorkspaceID: up.workspaceID,
+		ActorUserID: uuid.NullUUID{UUID: up.userID, Valid: true},
+		Action:      store.ActionDocumentUploaded,
+		TargetType:  store.TargetDocument,
+		TargetID:    documentID,
+		RequestID:   requestUUID(ctx),
+	}
 }
 
 // requestUUID is the request ID for the audit log. requestid makes only UUIDs.
@@ -216,6 +263,11 @@ func (h *Handler) logResult(ctx context.Context, userID, workspaceID uuid.UUID, 
 	if res.apiErr != nil {
 		outcome = res.apiErr.Code
 		switch {
+		case res.replayed:
+			// Nothing failed now: the first answer had the level of its error.
+		case errors.Is(res.cause, store.ErrLeaseLost):
+			// The run that took the key over writes the audit event.
+			level = slog.LevelWarn
 		case res.apiErr.Status == http.StatusInternalServerError, accepted:
 			// accepted: the file is stored, but its audit event is missing.
 			level = slog.LevelError
@@ -229,6 +281,9 @@ func (h *Handler) logResult(ctx context.Context, userID, workspaceID uuid.UUID, 
 		slog.String("workspace_id", workspaceID.String()),
 		slog.Int64("size_bytes", res.size),
 		slog.Int64("latency_ms", latency.Milliseconds()),
+	}
+	if res.replayed {
+		attrs = append(attrs, slog.Bool("replayed", true))
 	}
 	if accepted {
 		attrs = append(attrs,

@@ -616,9 +616,10 @@ admin_request() { # path below /api/v1, curl arguments
 }
 
 # The upload of step 8: only with the CSRF token and only into the administrator's own workspace.
-# The same file again gives the same IDs. Every accepted upload has its row in the audit log.
+# The same file again gives the same IDs, and the same Idempotency-Key the same answer. Every accepted
+# upload has its row in the audit log, but not the repeated answer of a key.
 admin_upload() {
-  local documents first got job_id other recorded
+  local documents first got job_id key other recorded
 
   documents="workspaces/$workspace_id/documents"
   # Not the content of step 5, which ai-service would recognize.
@@ -644,6 +645,23 @@ admin_upload() {
     fail "admin: want 202 and ${first/false/true} for the same file, got $got: $(<"$admin_dir/body")"
   ok "go-api returned the same IDs for the same file"
 
+  key="$(docker compose exec -T ai-service python -c 'import uuid; print(uuid.uuid4())')" ||
+    fail "admin: could not create an idempotency key"
+  # The second request gets the stored answer of the first one.
+  for _ in 1 2; do
+    got="$(admin_request "$documents" --max-time 70 -H @"$admin_dir/cookie" -H @"$admin_dir/csrf" \
+      -H "Idempotency-Key: $key" -F "file=@$admin_dir/upload.md")" ||
+      fail "admin: POST documents with an Idempotency-Key failed"
+    [[ "$got" == 202 && "$(<"$admin_dir/body")" == "${first/false/true}" ]] ||
+      fail "admin: want 202 and ${first/false/true} for the key, got $got: $(<"$admin_dir/body")"
+  done
+  got="$(admin_request "$documents" --max-time 70 -H @"$admin_dir/cookie" -H @"$admin_dir/csrf" \
+    -H "Idempotency-Key: $key" -F "file=@$admin_dir/upload.md" -F title=Other)" ||
+    fail "admin: POST documents with a used Idempotency-Key failed"
+  [[ "$got" == 422 && "$(<"$admin_dir/body")" == *'"code":"idempotency_key_reuse"'* ]] ||
+    fail "admin: want 422 idempotency_key_reuse for another title, got $got: $(<"$admin_dir/body")"
+  ok "go-api repeated the answer of an Idempotency-Key, and refused the key for another request"
+
   # Also before cleanup deletes the rows and the file of the job.
   wait_for_job admin "$job_id"
   ok "ai-worker indexed the upload of the administrator"
@@ -661,9 +679,10 @@ SELECT action, count(*) FROM app.audit_log WHERE workspace_id = :'workspace'
 GROUP BY action ORDER BY action;
 SQL
   )" || fail "admin: could not read app.audit_log"
-  [[ "$recorded" == $'admin.created|1\ndocument.uploaded|2' ]] ||
-    fail "admin: want 1 admin.created and 2 document.uploaded rows in app.audit_log, got: $recorded"
-  ok "go-api recorded the new administrator and both uploads in the audit log"
+  # 3 and not 4: the repeated answer of the key has no row.
+  [[ "$recorded" == $'admin.created|1\ndocument.uploaded|3' ]] ||
+    fail "admin: want 1 admin.created and 3 document.uploaded rows in app.audit_log, got: $recorded"
+  ok "go-api recorded the new administrator and the three uploads in the audit log"
 }
 
 # 8. An administrator of the workspace of step 5: created with the command, then login, session,

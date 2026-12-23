@@ -80,6 +80,7 @@ func (u *uploader) Upload(ctx context.Context, r aiservice.UploadRequest) (aiser
 }
 
 type auditLog struct {
+	keyStore
 	events []store.AuditEvent
 	err    error
 	ctxErr error
@@ -97,6 +98,91 @@ func (a *auditLog) WriteAudit(ctx context.Context, e store.AuditEvent) error {
 	}
 	a.events = append(a.events, e)
 	return nil
+}
+
+// completion is one call of CompleteKey.
+type completion struct {
+	run      store.KeyRun
+	response store.StoredResponse
+	event    store.AuditEvent
+}
+
+// failure is one call of FailKey.
+type failure struct {
+	run   store.KeyRun
+	final *store.StoredResponse
+}
+
+// storeCall is one call of a method for keys, with the state of its context.
+type storeCall struct {
+	name   string
+	ctxErr error
+	// timeout is the time that the call had left, 0 without a deadline.
+	timeout time.Duration
+}
+
+// keyStore is the part of the fake store for idempotency keys. It does not keep state: a test says
+// what a claim returns, and it records what the handler asks for.
+type keyStore struct {
+	// claim is what ClaimKey returns. The zero value gives the key to the caller.
+	claim                                    store.Claim
+	claimErr, completeErr, failErr, sweepErr error
+
+	calls     []storeCall
+	claims    []store.NewClaim
+	runs      []store.KeyRun
+	completed []completion
+	failed    []failure
+}
+
+func (k *keyStore) note(ctx context.Context, name string) {
+	call := storeCall{name: name, ctxErr: ctx.Err()}
+	if deadline, ok := ctx.Deadline(); ok {
+		call.timeout = time.Until(deadline)
+	}
+	k.calls = append(k.calls, call)
+}
+
+// names are the methods for keys that were called, in order.
+func (k *keyStore) names() []string {
+	var names []string
+	for _, c := range k.calls {
+		names = append(names, c.name)
+	}
+	return names
+}
+
+func (k *keyStore) ClaimKey(ctx context.Context, c store.NewClaim) (store.Claim, error) {
+	k.note(ctx, "claim")
+	k.claims = append(k.claims, c)
+	if k.claimErr != nil {
+		return store.Claim{}, k.claimErr
+	}
+	if k.claim.State != 0 {
+		return k.claim, nil
+	}
+	run := store.KeyRun{WorkspaceID: c.WorkspaceID, KeyHash: c.KeyHash, LeaseToken: uuid.New()}
+	k.runs = append(k.runs, run)
+	return store.Claim{State: store.ClaimRun, Run: run}, nil
+}
+
+func (k *keyStore) CompleteKey(ctx context.Context, run store.KeyRun, response store.StoredResponse,
+	e store.AuditEvent,
+) error {
+	k.note(ctx, "complete")
+	k.completed = append(k.completed, completion{run, response, e})
+	return k.completeErr
+}
+
+func (k *keyStore) FailKey(ctx context.Context, run store.KeyRun, final *store.StoredResponse) error {
+	k.note(ctx, "fail")
+	k.failed = append(k.failed, failure{run, final})
+	return k.failErr
+}
+
+func (k *keyStore) DeleteExpiredKeys(ctx context.Context) error {
+	k.note(ctx, "sweep")
+	return k.sweepErr
 }
 
 type syncBuffer struct {

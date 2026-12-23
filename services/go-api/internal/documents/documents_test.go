@@ -3,6 +3,9 @@ package documents_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -396,28 +399,89 @@ func TestUploadAIServiceErrors(t *testing.T) {
 		"other error":        {errors.New("boom"), 500, "internal_error", false, nil, "", "ERROR"},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			h := newHarness(t, options{})
-			h.ai.err = tc.err
-			rep := h.post(file("file", "a", "x"))
-			if rep.code != tc.status || rep.errorCode() != tc.code || rep.errorObject()["retryable"] != tc.retryable {
-				t.Fatalf("got %d %s, want %d %s retryable %v", rep.code, rep.raw, tc.status, tc.code, tc.retryable)
-			}
-			if !reflect.DeepEqual(rep.details(), tc.details) {
-				t.Errorf("details = %v, want %v", rep.details(), tc.details)
-			}
-			if got := rep.header.Get("Retry-After"); got != tc.retryAfter {
-				t.Errorf("Retry-After = %q, want %q", got, tc.retryAfter)
-			}
-			if len(h.ai.calls) != 1 || len(h.audit.events) != 0 {
-				t.Errorf("calls = %d, events = %d; want 1, 0", len(h.ai.calls), len(h.audit.events))
-			}
-			lines := h.uploadLines()
-			if len(lines) != 1 || lines[0]["level"] != tc.level || lines[0]["outcome"] != tc.code ||
-				lines[0]["size_bytes"] != float64(1) || lines[0]["document_id"] != nil {
-				t.Errorf("log = %v, want one %s line", lines, tc.level)
-			}
-		})
+		for _, keyed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s keyed %v", name, keyed), func(t *testing.T) {
+				h := newHarness(t, options{})
+				h.ai.err = tc.err
+				key := ""
+				if keyed {
+					key = uuid.NewString()
+				}
+				rep := h.postKey(key, file("file", "a", "x"))
+				if rep.code != tc.status || rep.errorCode() != tc.code || rep.errorObject()["retryable"] != tc.retryable {
+					t.Fatalf("got %d %s, want %d %s retryable %v", rep.code, rep.raw, tc.status, tc.code, tc.retryable)
+				}
+				if !reflect.DeepEqual(rep.details(), tc.details) {
+					t.Errorf("details = %v, want %v", rep.details(), tc.details)
+				}
+				if got := rep.header.Get("Retry-After"); got != tc.retryAfter {
+					t.Errorf("Retry-After = %q, want %q", got, tc.retryAfter)
+				}
+				if len(h.ai.calls) != 1 || len(h.audit.events) != 0 {
+					t.Errorf("calls = %d, events = %d; want 1, 0", len(h.ai.calls), len(h.audit.events))
+				}
+				lines := h.uploadLines()
+				if len(lines) != 1 || lines[0]["level"] != tc.level || lines[0]["outcome"] != tc.code ||
+					lines[0]["size_bytes"] != float64(1) || lines[0]["document_id"] != nil {
+					t.Errorf("log = %v, want one %s line", lines, tc.level)
+				}
+				if !keyed {
+					if got := h.audit.names(); got != nil {
+						t.Errorf("key methods without a key: %v", got)
+					}
+					return
+				}
+				checkStoredFailure(t, h, key, rep, tc.retryable)
+			})
+		}
+	}
+}
+
+// checkStoredFailure checks what a failed run stored under its key. A final error is then replayed,
+// which has to give the same status, code and details.
+func checkStoredFailure(t *testing.T, h *harness, key string, first reply, retryable bool) {
+	t.Helper()
+	if got := h.audit.names(); !slices.Equal(got, []string{"claim", "fail", "sweep"}) {
+		t.Fatalf("calls = %v", got)
+	}
+	stored := h.audit.failed[0]
+	if !reflect.DeepEqual(stored.run, h.audit.runs[0]) {
+		t.Errorf("run = %+v, want %+v", stored.run, h.audit.runs[0])
+	}
+	if retryable {
+		if stored.final != nil {
+			t.Errorf("a retryable error was stored as final: %d %s", stored.final.Status, stored.final.Body)
+		}
+		return
+	}
+	if stored.final == nil || stored.final.Status != first.code {
+		t.Fatalf("final = %+v, want status %d", stored.final, first.code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(stored.final.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"code": first.errorCode()}
+	if first.details() != nil {
+		want["details"] = first.details()
+	}
+	if !reflect.DeepEqual(body, want) {
+		t.Errorf("stored %s, want %v", stored.final.Body, want)
+	}
+
+	h.audit.claim = store.Claim{State: store.ClaimStored, Response: *stored.final}
+	again := h.postKey(key, file("file", "a", "x"))
+	if again.code != first.code || again.errorCode() != first.errorCode() ||
+		again.errorObject()["retryable"] != false || !reflect.DeepEqual(again.details(), first.details()) {
+		t.Errorf("replay = %d %s, want %d %s", again.code, again.raw, first.code, first.raw)
+	}
+	if len(h.ai.calls) != 1 || len(h.audit.failed) != 1 {
+		t.Errorf("the replay ran: %d calls, %d failures", len(h.ai.calls), len(h.audit.failed))
+	}
+	lines := h.uploadLines()
+	if len(lines) != 2 || lines[1]["level"] != "INFO" || lines[1]["replayed"] != true ||
+		lines[1]["outcome"] != first.errorCode() || lines[0]["replayed"] != nil {
+		t.Errorf("log = %v, want an INFO line with replayed", lines)
 	}
 }
 
@@ -515,9 +579,35 @@ func TestUploadRefusedBeforeTheBody(t *testing.T) {
 		retryable bool
 		details   map[string]any
 	}{
-		"idempotency key": {change: setKey(uuid.NewString()), status: 400, code: "invalid_request", details: keyDetails},
 		"empty idempotency key": {
 			change: setKey(""), status: 400, code: "invalid_request", details: keyDetails,
+		},
+		"key that is not a UUID": {
+			change: setKey("not-a-uuid"), status: 400, code: "invalid_request", details: keyDetails,
+		},
+		"key of 36 characters that is not a UUID": {
+			change: setKey(strings.Repeat("z", 36)), status: 400, code: "invalid_request", details: keyDetails,
+		},
+		"key in braces": {
+			change: setKey("{" + uuid.NewString() + "}"), status: 400, code: "invalid_request", details: keyDetails,
+		},
+		"key without hyphens": {
+			change: setKey(strings.ReplaceAll(uuid.NewString(), "-", "")),
+			status: 400, code: "invalid_request", details: keyDetails,
+		},
+		"key as a URN": {
+			change: setKey("urn:uuid:" + uuid.NewString()), status: 400, code: "invalid_request", details: keyDetails,
+		},
+		"two keys": {
+			change: func(r *http.Request) {
+				r.Header.Add("Idempotency-Key", uuid.NewString())
+				r.Header.Add("Idempotency-Key", uuid.NewString())
+			},
+			status: 400, code: "invalid_request", details: keyDetails,
+		},
+		"valid key without ai-service": {
+			noAI: true, change: setKey(uuid.NewString()), status: 503, code: "dependency_unavailable",
+			details: map[string]any{"dependency": "ai-service"},
 		},
 		"no ai-service": {
 			noAI: true, status: 503, code: "dependency_unavailable", details: map[string]any{"dependency": "ai-service"},
@@ -551,8 +641,9 @@ func TestUploadRefusedBeforeTheBody(t *testing.T) {
 				rep.errorObject()["retryable"] != tc.retryable {
 				t.Errorf("got %d %s, want %d %s %v", rep.code, rep.raw, tc.status, tc.code, tc.details)
 			}
-			if body.read || len(h.ai.calls) != 0 || len(h.audit.events) != 0 {
-				t.Errorf("body read %v, calls %d, events %d", body.read, len(h.ai.calls), len(h.audit.events))
+			if body.read || len(h.ai.calls) != 0 || len(h.audit.events) != 0 || h.audit.names() != nil {
+				t.Errorf("body read %v, calls %d, events %d, key calls %v",
+					body.read, len(h.ai.calls), len(h.audit.events), h.audit.names())
 			}
 		})
 	}
@@ -577,7 +668,37 @@ func TestUploadKeepsMarkersPrivate(t *testing.T) {
 		"ai 422":          {parts: titled, aiStatus: 422},
 		"ai 500":          {parts: titled, aiStatus: 500},
 	}
-	for caseName, tc := range cases {
+	// Every case runs without a key, with one, and with a key that another request holds or has used.
+	keyed := map[string]struct {
+		key         bool
+		claim       store.ClaimState
+		completeErr error
+		failErr     error
+	}{
+		"without a key":  {},
+		"with a key":     {key: true},
+		"complete fails": {key: true, completeErr: errors.New("down"), failErr: errors.New("down")},
+		"lease lost":     {key: true, completeErr: store.ErrLeaseLost},
+		"in progress":    {key: true, claim: store.ClaimInProgress},
+		"reused":         {key: true, claim: store.ClaimReused},
+	}
+	type run struct {
+		parts    []part
+		aiStatus int
+		auditErr error
+
+		key         bool
+		claim       store.ClaimState
+		completeErr error
+		failErr     error
+	}
+	all := map[string]run{}
+	for name, c := range cases {
+		for how, k := range keyed {
+			all[name+", "+how] = run{c.parts, c.aiStatus, c.auditErr, k.key, k.claim, k.completeErr, k.failErr}
+		}
+	}
+	for caseName, tc := range all {
 		t.Run(caseName, func(t *testing.T) {
 			client := aiClient(t, func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
@@ -595,11 +716,33 @@ func TestUploadKeepsMarkersPrivate(t *testing.T) {
 			})
 			h := newHarness(t, options{ai: client})
 			h.audit.err = tc.auditErr
-			rep := h.post(tc.parts...)
+			h.audit.claim.State, h.audit.completeErr, h.audit.failErr = tc.claim, tc.completeErr, tc.failErr
+			key := ""
+			if tc.key {
+				key = uuid.NewString()
+			}
+			rep := h.postKey(key, tc.parts...)
 			everything := h.logs.String() + rep.raw + fmt.Sprintf("%+v", h.audit.events)
-			for _, marker := range []string{
+			for _, c := range h.audit.completed {
+				everything += string(c.response.Body) + fmt.Sprintf("%+v", c.event)
+			}
+			for _, f := range h.audit.failed {
+				if f.final != nil {
+					everything += string(f.final.Body)
+				}
+			}
+			markers := []string{
 				"TITLE-MARKER", "NAME-MARKER", "CONTENT-MARKER", "AI-MARKER", "TOKEN-MARKER", userEmail,
-			} {
+			}
+			if tc.key {
+				markers = append(markers, key, strings.ReplaceAll(key, "-", ""))
+			}
+			for _, claim := range h.audit.claims {
+				for _, hash := range [][]byte{claim.KeyHash, claim.RequestHash} {
+					markers = append(markers, hex.EncodeToString(hash), base64.StdEncoding.EncodeToString(hash))
+				}
+			}
+			for _, marker := range markers {
 				if strings.Contains(everything, marker) {
 					t.Errorf("%s leaked: %s", marker, everything)
 				}
