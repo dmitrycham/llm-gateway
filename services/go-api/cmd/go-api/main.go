@@ -156,7 +156,7 @@ func buildRoutes(ctx context.Context, cfg config.Config, m *metrics.Metrics, log
 	var (
 		db       widget.Store
 		admins   adminauth.Store
-		audit    documents.AuditStore
+		docs     documents.Store
 		ai       widget.Answerer
 		uploader documents.Uploader
 		postgres health.Check
@@ -177,7 +177,7 @@ func buildRoutes(ctx context.Context, cfg config.Config, m *metrics.Metrics, log
 		if err != nil {
 			return nil, nil, fmt.Errorf("database: %w", err)
 		}
-		db, admins, audit, closeDB = pool, pool, pool, pool.Close
+		db, admins, docs, closeDB = pool, pool, pool, pool.Close
 		postgres = func(ctx context.Context) bool { return pool.Ping(ctx) == nil }
 	} else {
 		logger.Warn("GO_API_DATABASE_URL is not set: the widget and admin routes answer 503")
@@ -208,7 +208,7 @@ func buildRoutes(ctx context.Context, cfg config.Config, m *metrics.Metrics, log
 		SessionTTL:    cfg.AdminSessionTTL,
 		AdminUIOrigin: cfg.AdminUIOrigin,
 	}, logger)
-	uploads := documents.New(uploader, audit, documents.Config{
+	uploads := documents.New(uploader, docs, documents.Config{
 		MaxBytes: cfg.UploadMaxBytes,
 		Deadline: cfg.UploadDeadline,
 	}, logger)

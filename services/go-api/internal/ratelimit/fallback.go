@@ -17,7 +17,7 @@ type shared interface {
 }
 
 // Fallback asks the shared limiter, and the local one while the shared one does not answer (spec
-// §9.3). A request never waits longer than redisTimeout for it.
+// §9.3). One call of Allow never waits longer than redisTimeout for Redis, and a login makes two.
 type Fallback struct {
 	shared   shared
 	local    Limiter

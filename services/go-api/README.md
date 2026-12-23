@@ -165,9 +165,11 @@ limits through Redis.
   found by trying all of them.
 - **Without Redis** (spec §9.3) requests go on. Each replica then counts in memory, with half of each
   limit (rounded down, at least 1), and starts with full buckets. A call of Redis takes at most
-  250 ms and is never repeated. After a failed one, the replica stays local for 5 s, and then one
-  request tries Redis again. The log has one line `rate_limiter_degraded` at the start and one
-  `rate_limiter_recovered` at the end, and the gauge `go_api_rate_limiter_degraded` is `1` in between.
+  250 ms and is never repeated. A login makes two calls, so a slow Redis that still answers can cost it
+  up to 500 ms. After a failed call, the replica stays local for 5 s (also for the second call of that
+  login), and then one request tries Redis again. The log has one line `rate_limiter_degraded` at the
+  start and one `rate_limiter_recovered` at the end, and the gauge `go_api_rate_limiter_degraded` is
+  `1` in between.
 - In memory, a limit keeps at most 100,000 keys. When they are all in use, it refuses new clients.
 - A refused session or question writes one log line, `rate limited`, with the name of the limit and,
   for a question, the `session_id`. No log line has the IP.
@@ -272,7 +274,7 @@ request ID. It holds only IDs, never an email, a title or a file name.
 
 | Action | Target | When |
 |--------|--------|------|
-| `document.uploaded` | `document` | Every `202` of an upload, also a deduplicated one |
+| `document.uploaded` | `document` | Every `202` of an upload, also a deduplicated one, but not the repeated answer of an `Idempotency-Key` |
 | `admin.created` | `user` | `create-admin`, in the same transaction. Without a user and a request ID |
 
 - The table is append-only: `app_service` may only add and read rows, and triggers stop the owner of
@@ -299,7 +301,7 @@ their values.
 
 | Problem | Answer |
 |---------|--------|
-| `Idempotency-Key` is set | `400 invalid_request`, `details.header` |
+| `Idempotency-Key` is empty, not a UUID or sent twice | `400 invalid_request`, `details.header` |
 | Not multipart, incomplete, or not complete before the deadline | `400 invalid_request`, `details.parameter: body` |
 | The file, or the body as a whole, is too large | `413 file_too_large`, `details.limit: file` and `max_bytes` |
 | No file or several, an invalid `title` or `document_id`, a field that is unknown or sent twice | `422 validation_failed` |
@@ -322,16 +324,47 @@ Errors of `ai-service` become these answers:
 - From then on the upload goes on even when the client leaves.
 - The audit row is written after `ai-service` has accepted the file. If that fails, the answer is
   `503`, `details.dependency: postgres`, retryable: a retry gets the same IDs and writes the row.
+  With an `Idempotency-Key`, the stored answer and the row are one transaction.
 - Each upload writes one log line (`document upload`) with its outcome, IDs, size and latency, never
-  the title, the file name or the content.
+  the title, the file name, the content or the key. A stored answer has `replayed: true`.
+
+#### Idempotency
+
+`Idempotency-Key` is optional: one UUID, in any letter case. Its scope is the workspace, so the same
+key in two workspaces is two keys. Two requests are the same when the content of the file, the
+effective title (the file name when no title was sent) and the `document_id` are the same. The key is
+claimed after the form is checked and before the call of `ai-service`, so the errors of the form are
+not stored.
+
+| State of the key | The same request | Another request |
+|------------------|------------------|-----------------|
+| Unknown, or expired | Runs | Runs |
+| In progress | `409 request_in_progress`, retryable, `Retry-After` from 1 to 5 | `422 idempotency_key_reuse` |
+| In progress, but the lease has ended | Runs | `422 idempotency_key_reuse` |
+| Completed | The stored `202`, with a new `X-Request-ID` | `422 idempotency_key_reuse` |
+| Failed with `retryable: true` | Runs | `422 idempotency_key_reuse` |
+| Failed with `retryable: false` | The stored error: the same status, code and details | `422 idempotency_key_reuse` |
+
+- **Lease**: a run holds its key for `GO_API_UPLOAD_DEADLINE` + 30 s. A run that lost its key to
+  another one cannot store its outcome: it answers `409` with `Retry-After: 1`, and the retry gets the
+  answer of the other run.
+- **Lifetime**: 24 hours after the last run started. A key whose lease is live does not expire.
+- **What is stored** (`app.idempotency_keys`): the SHA-256 of the workspace ID and the key, the SHA-256
+  of the request, the state, the lease and the answer (IDs, or a code with fixed details). Never the
+  key, the title, the file name or the content.
+- Without PostgreSQL the answer is `503`, `details.dependency: postgres`, retryable, before the call of
+  `ai-service`.
 
 Limits of the upload in this version:
 
-- `Idempotency-Key` is refused, although the contract has it as optional.
+- An upload that a crash or the end of `GO_API_SHUTDOWN_TIMEOUT` cuts keeps its key locked until the
+  lease ends (`GO_API_UPLOAD_DEADLINE` + 30 s). If `ai-service` had accepted the file, a retry after
+  that gets the same IDs with `deduplicated: true` and writes the audit row.
+- Expired keys are removed only by later uploads with a key, at most 100 each time.
 - There is no storage limit of a workspace (200 MB) yet.
 - A PDF is `422 unsupported_file_type` until Stage 6.
 - If go-api dies after `ai-service` has accepted a file and before the audit row is written, the
-  upload has no row.
+  upload has no row, unless it is repeated.
 - A file over 1 MiB needs a writable temporary directory. The Helm chart does not give go-api one yet
   (`readOnlyRootFilesystem`).
 

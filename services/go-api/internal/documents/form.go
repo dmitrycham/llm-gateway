@@ -122,7 +122,7 @@ func checkForm(form *multipart.Form, maxBytes int64) (formFields, *apierror.Erro
 	ids := form.Value[documentIDField]
 	if len(ids) > 0 || len(form.File[documentIDField]) > 0 {
 		var ok bool
-		if fields.documentID, ok = documentID(ids); !ok || len(form.File[documentIDField]) > 0 {
+		if fields.documentID, ok = parseUUID(ids); !ok || len(form.File[documentIDField]) > 0 {
 			report(documentIDField, "must be one UUID")
 		}
 	}
@@ -147,7 +147,8 @@ func hasUnknown[V any](fields map[string]V) bool {
 	return false
 }
 
-func documentID(values []string) (uuid.NullUUID, bool) {
+// parseUUID accepts exactly one value, in the UUID form of public.yaml.
+func parseUUID(values []string) (uuid.NullUUID, bool) {
 	if len(values) != 1 || len(values[0]) != uuidLength {
 		return uuid.NullUUID{}, false
 	}

@@ -668,9 +668,9 @@ paths:
         name, the workspace storage limit (200 MB) and active jobs (3).
 
         **Order.** The Go API first writes the file to a temporary file on disk (memory stays
-        bounded) and hashes it while writing. Then it checks and claims the idempotency key,
-        and only after that streams the staged file to the ai-service (spec §4.5). So `409`
-        and `422 idempotency_key_reuse` never leave a version or job behind.
+        bounded) and hashes it. Then it checks and claims the idempotency key, and only after
+        that streams the staged file to the ai-service (spec §4.5). So `409` and
+        `422 idempotency_key_reuse` never leave a version or job behind.
 
         The same content as a non-deleted document of the workspace creates nothing new: the
         response returns the existing IDs with `deduplicated: true`.
@@ -679,6 +679,10 @@ paths:
         hash is `sha256` of the canonical JSON `{"file_sha256", "title", "document_id"}`, where
         `title` is the effective title (the file name when none was sent) and a missing
         `document_id` is `null`.
+
+        A key lives for 24 hours after its last run started. A retry gets the stored answer,
+        also a final error (`retryable: false`). After a retryable error the same key runs the
+        upload again. Errors of the form are found before the key is claimed and are not stored.
       security:
         - adminSession: []
       parameters:
