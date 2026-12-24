@@ -1,7 +1,7 @@
-"""The vector search over the indexed chunks: all SQL of the answers.
+"""The two searches over the indexed chunks, by vector and by code: all SQL of the answers.
 
-It runs in the caller's ``workspace_transaction`` and also filters by ``workspace_id``: RLS is
-the safety net, not the filter (ADR-008).
+``answering.retrieval`` merges their results. Both run in the caller's ``workspace_transaction``
+and also filter by ``workspace_id``: RLS is the safety net, not the filter (ADR-008).
 """
 
 import uuid
@@ -30,6 +30,46 @@ JOIN ai.chunks c
 WHERE d.workspace_id = %(workspace_id)s AND d.deleted_at IS NULL
   AND e.workspace_id = %(workspace_id)s AND e.profile_id = %(profile_id)s
 ORDER BY e.embedding OPERATOR(public.<=>) %(query)s::public.vector, c.id
+LIMIT %(limit)s
+"""
+
+# The full-text channel (ADR-007).
+#
+# The configurations are those of the CHECK of `fts_config` in migration 000002. A new language
+# must be added here too, or its chunks are never found. Each chunk is searched with the
+# configuration that made its `tsv`.
+#
+# The parser of PostgreSQL can make one token of words that `/` or `:` joins, so `tsv` is built
+# with spaces instead of these signs (migration 000006). The query text needs the same
+# `translate`, or a code with such a sign is not found. Change both together.
+#
+# MATERIALIZED builds the three queries once. Without it, PostgreSQL moves the function into the
+# join and parses the text again for every chunk.
+#
+# The join with the embeddings gives both channels the same candidates: only chunks that are
+# embedded in this profile.
+#
+# The GIN index on `tsv` is not used: `@@` is not leakproof, so under RLS PostgreSQL checks the
+# policy of a row first. The query reads the chunks of the workspace, as the exact search above.
+_SEARCH_CODES: Final = """
+WITH queries AS MATERIALIZED (
+    SELECT config, websearch_to_tsquery(
+               ('pg_catalog.' || config)::regconfig, translate(%(codes)s, '/:', '  ')
+           ) AS query
+    FROM unnest(ARRAY['russian', 'english', 'simple']) AS config
+)
+SELECT d.id AS document_id, d.active_version_id AS version_id, c.id AS chunk_id,
+       d.title, c.content, c.token_count
+FROM queries q
+JOIN ai.chunks c ON c.fts_config = q.config AND c.tsv @@ q.query
+JOIN ai.documents d
+  ON d.active_version_id = c.version_id AND d.workspace_id = c.workspace_id
+JOIN ai.chunk_embeddings e
+  ON e.chunk_id = c.id AND e.version_id = c.version_id AND e.workspace_id = c.workspace_id
+WHERE d.workspace_id = %(workspace_id)s AND d.deleted_at IS NULL
+  AND c.workspace_id = %(workspace_id)s
+  AND e.workspace_id = %(workspace_id)s AND e.profile_id = %(profile_id)s
+ORDER BY ts_rank_cd(c.tsv, q.query) DESC, c.id
 LIMIT %(limit)s
 """
 
@@ -62,4 +102,25 @@ async def search(
     }
     async with conn.cursor(row_factory=class_row(FoundChunk)) as cur:
         await cur.execute(_SEARCH, parameters)
+        return await cur.fetchall()
+
+
+async def search_codes(
+    conn: Conn, workspace_id: uuid.UUID, *, profile_id: int, codes: Sequence[str], limit: int
+) -> list[FoundChunk]:
+    """Return the chunks that have at least one of ``codes``, the best one first.
+
+    The same chunks can be found as by ``search``. A code has no quote in it, as
+    ``retrieval.find_codes`` returns them.
+    """
+    parameters = {
+        "workspace_id": workspace_id,
+        "profile_id": profile_id,
+        # Quotes make a phrase: the parts of `P-409` must be next to each other. This syntax
+        # never raises an error, whatever the text is.
+        "codes": " or ".join(f'"{code}"' for code in codes),
+        "limit": limit,
+    }
+    async with conn.cursor(row_factory=class_row(FoundChunk)) as cur:
+        await cur.execute(_SEARCH_CODES, parameters)
         return await cur.fetchall()

@@ -158,8 +158,20 @@ with citations. Besides the usual headers it needs `X-Idempotency-Key-Hash` and
 2. **Embed.** The question becomes a vector (`embed_query`). A follow-up is embedded as "previous
    user question + new question". The provider, the model and the dimensions of the answer must
    match the embedding profile (see [Indexing pipeline](#indexing-pipeline)).
-3. **Search.** The nearest `AI_SERVICE_CONTEXT_TOP_N` chunks by cosine distance, an exact search
-   without an index. Only chunks of the active versions of documents that are not deleted. They go
+3. **Search.** The best `AI_SERVICE_CONTEXT_TOP_N` chunks of up to two channels
+   ([ADR-007](../../docs/decisions/007-hybrid-search-fts-vector-rrf.md)):
+   - **Vector:** the nearest chunks by cosine distance, an exact search without an index.
+   - **Full text:** the chunks that have a code of the embedded text. It runs only when there is
+     one. A code is a word with a digit that also has a letter or an inner `-`, `_`, `.`, `/` or
+     `:`, or that has at least four characters: `D-17`, `40-1187`, `v1.2` and `2026`, but not `60`
+     or `£75`. When a code has `/` or `:` inside, the parts between these signs that are codes
+     themselves are searched too: `P-409/P-410` also as `P-409` and as `P-410`, and `error:P-409`
+     also as `P-409`. `24/7`, `12:30` and `10/24` stay one code. A code that a chunk joins to
+     another word with `/` or `:` is found too.
+
+   With a code, each channel gives up to 20 chunks, and Reciprocal Rank Fusion (RRF) merges them:
+   the score of a chunk is the sum of `1 / (60 + rank)` over the channels that have it. Both
+   channels see only chunks of the active versions of documents that are not deleted. The chunks go
    into the prompt in this order until the next one would exceed `AI_SERVICE_CONTEXT_MAX_TOKENS`;
    the best one always does.
 4. **Generate.** The gateway calls the chat model, for the site's budget too, and stores the answer
@@ -220,7 +232,10 @@ of the calls that this request made: zero after a lookup hit. Both count the cac
 
 **Known limits.**
 
-- Vector search only, so a question for an exact code or name can miss its document.
+- Only codes are searched as text, so a question for an exact name or a rare word without a digit
+  can miss its document. A code without its hyphen (`P409` for `P-409`) can miss it too.
+- With `AI_SERVICE_CONTEXT_TOP_N=1`, the full-text channel cannot add a chunk that only it found: of
+  equal scores, the nearest chunk by vector comes first. It needs at least 2.
 - No relevance threshold: the nearest chunks go to the model even when they are far away, and the
   model decides whether they are enough.
 - A follow-up is searched with the previous question only. There is no `condense` call yet, and
@@ -265,9 +280,11 @@ or worse here. It is not a promise for other documents. It says nothing about th
 answers either: no chat model is called.
 
 The chunks come from the code of the [indexing pipeline](#indexing-pipeline) with its default sizes,
-and the text of a question from the code of the answers. The search is a copy in Python of the SQL
-one (exact cosine distance, no threshold), so Recall@5 does not show a change of the SQL. The answers
-below do: they use the SQL search.
+and the text of a question from the code of the answers. `make eval-retrieval` measures the vector
+channel only: a copy in Python of its SQL (exact cosine distance, no threshold). So this Recall@5 does
+not show a change of the SQL or of the full-text channel. A test marked `db` measures the hybrid
+search in PostgreSQL with the same recorded embeddings, and `make test-db` runs it. The answers below
+use the SQL search too.
 
 `make eval-record` runs in a one-off container of ai-service, because the gateway's internal port is
 not published. It refuses the `mock` provider, and a failed recording keeps the old files. It uses
