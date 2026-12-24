@@ -16,6 +16,7 @@
 package chatapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -368,6 +369,10 @@ func candidateRequest(base provider.ChatRequest, e catalog.Entry) provider.ChatR
 	req.Model = e.ProviderModel
 	// From the catalog only; the closed schema keeps clients from setting it (ADR-013).
 	req.ReasoningEffort = e.ReasoningEffort
+	// The entry's defaults fill only the fields that the client left out. cmp.Or compares
+	// the pointers, so a client's 0 wins.
+	req.Temperature = cmp.Or(base.Temperature, e.DefaultTemperature)
+	req.PresencePenalty = cmp.Or(base.PresencePenalty, e.DefaultPresencePenalty)
 	req.MaxOutputTokens = maxOutputTokens(base, e)
 	// For the adapter whose API requires a limit (ADR-013), also for a local entry.
 	req.DefaultMaxOutputTokens = e.MaxOutputTokensDefault()

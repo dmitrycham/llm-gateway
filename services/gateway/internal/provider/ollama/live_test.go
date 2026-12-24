@@ -14,8 +14,8 @@ import (
 
 // TestOllamaLive calls a real Ollama server. It is skipped unless
 // GATEWAY_OLLAMA_LIVE_URL is set (for example http://127.0.0.1:11434), so CI never
-// needs a model. The model and reasoning_effort come from default-chat in the embedded
-// ollama catalog; GATEWAY_OLLAMA_LIVE_MODEL overrides the model only.
+// needs a model. The model, reasoning_effort and the two defaults come from default-chat
+// in the embedded ollama catalog; GATEWAY_OLLAMA_LIVE_MODEL overrides the model only.
 func TestOllamaLive(t *testing.T) {
 	base := os.Getenv("GATEWAY_OLLAMA_LIVE_URL")
 	if base == "" {
@@ -39,6 +39,8 @@ func TestOllamaLive(t *testing.T) {
 		Messages:        []provider.Message{{Role: provider.RoleUser, Content: "Name three prime numbers. Answer in one short line."}},
 		MaxOutputTokens: ptr(400),
 		ReasoningEffort: entry.ReasoningEffort,
+		Temperature:     entry.DefaultTemperature,
+		PresencePenalty: entry.DefaultPresencePenalty,
 	}
 	// With thinking limited, the short answer must fit the 400-token budget (LGW-40).
 	// Without a setting the provider default may think past it, so the finish is not checked.

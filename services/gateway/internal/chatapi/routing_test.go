@@ -48,6 +48,8 @@ type routeSetup struct {
 	logs                     io.Writer
 	breakers                 *retry.Breakers  // nil means no breaker
 	budget                   chatapi.Budgeter // nil means nothing reserves
+	// tune changes the models of the test catalog, in the order they are listed.
+	tune func(models []catalog.Entry)
 }
 
 type routeEnv struct {
@@ -83,6 +85,9 @@ func newRouteEnv(t *testing.T, s routeSetup) *routeEnv {
 			},
 		},
 		Rules: []catalog.Rule{{Alias: "auto", Local: "primary", Cloud: "secondary"}},
+	}
+	if s.tune != nil {
+		s.tune(cat.Models)
 	}
 	local := &fakeAdapter{fn: s.local, script: s.localStream}
 	cloud := &fakeAdapter{fn: s.cloud, script: s.cloudStream}

@@ -27,7 +27,10 @@ type routedEnv struct {
 	local, cloud *stubChat
 }
 
-func newRoutedEnv(t *testing.T, alias string, policy catalog.Policy, local, cloud *stubChat) *routedEnv {
+// Each tune changes the models, "local" first, before the router is built.
+func newRoutedEnv(t *testing.T, alias string, policy catalog.Policy, local, cloud *stubChat,
+	tune ...func(models []catalog.Entry),
+) *routedEnv {
 	t.Helper()
 	maxOut := 512
 	cat := catalog.Catalog{
@@ -42,6 +45,9 @@ func newRoutedEnv(t *testing.T, alias string, policy catalog.Policy, local, clou
 			},
 		},
 		Rules: []catalog.Rule{{Alias: "auto", Local: "local", Cloud: "cloud"}},
+	}
+	for _, f := range tune {
+		f(cat.Models)
 	}
 	reg, err := provider.NewRegistry(cat, map[string]provider.ChatProvider{
 		catalog.ProviderOllama: local, catalog.ProviderAnthropic: cloud,

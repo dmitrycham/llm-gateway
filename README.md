@@ -257,6 +257,14 @@ make smoke                    # scripts/smoke-test.sh
   }
   ```
 
+  An entry may also set `default_temperature` (0 to 2) and `default_presence_penalty` (-2 to
+  2). The gateway sends them when the request leaves the field out; a value of the request
+  always wins, also 0. The entry must list the field (`temperature`, `presence_penalty`) in
+  its `capabilities`, or the gateway does not start. A default belongs to one entry, so a
+  fallback model does not inherit it. The embedded Ollama `default-chat` sets both to 0, so
+  the same request gets nearly the same answer each time; a client that wants variety sends
+  its own `temperature`.
+
   Only one level counts: a fallback's own `fallback` is ignored, so two entries may name each
   other. A rule's `local` must be a local entry and its `cloud` a cloud one; aliases are
   unique across models and rules. The embedded catalogs have no fallback to a cloud model:
