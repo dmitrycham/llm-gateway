@@ -5,7 +5,9 @@
       "provider": "ollama",
       "provider_model": "qwen3.5:4b",
       "capabilities": ["temperature", "top_p", "stop", "presence_penalty", "frequency_penalty", "seed"],
-      "reasoning_effort": "none"
+      "reasoning_effort": "none",
+      "default_temperature": 0,
+      "default_presence_penalty": 0
     }
   ]
 }

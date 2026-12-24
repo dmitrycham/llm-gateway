@@ -2,6 +2,7 @@ package internalapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -316,7 +317,11 @@ func (h *ChatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Model:           c.Entry.ProviderModel,
 			Messages:        in.messages,
 			MaxOutputTokens: &in.maxOutputTokens,
-			Temperature:     in.temperature,
+			// The entry's default fills only a missing temperature: cmp.Or compares the
+			// pointers, so the caller's 0 wins.
+			Temperature: cmp.Or(in.temperature, c.Entry.DefaultTemperature),
+			// The internal contract has no such field, so only the entry can set it.
+			PresencePenalty: c.Entry.DefaultPresencePenalty,
 			ReasoningEffort: c.Entry.ReasoningEffort,
 			// max_output_tokens is required here, so the default is only a fallback.
 			DefaultMaxOutputTokens: c.Entry.MaxOutputTokensDefault(),

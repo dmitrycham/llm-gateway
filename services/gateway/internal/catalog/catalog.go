@@ -91,6 +91,12 @@ type Entry struct {
 	// does not get it. Nil means unset; a pointer, so that an explicit 0 is an error rather
 	// than "unset".
 	DefaultMaxOutputTokens *int `json:"default_max_output_tokens,omitempty"`
+	// DefaultTemperature and DefaultPresencePenalty are sent when the request does not set
+	// the field; a value of the request always wins (ADR-013). The entry must declare the
+	// field in Capabilities. Nil means the provider decides (Ollama takes the values of the
+	// model file); pointers, so that 0 is a value.
+	DefaultTemperature     *float64 `json:"default_temperature,omitempty"`
+	DefaultPresencePenalty *float64 `json:"default_presence_penalty,omitempty"`
 	// Fallback is the alias of the model that serves a request when this one fails before
 	// its first chunk, or when the data policy or the request's parameters exclude this one
 	// (ADR-003, spec §6.1). It names another model entry, never a rule. Only one level is
@@ -220,6 +226,8 @@ func (c Catalog) validate() error {
 			errs = append(errs, fmt.Errorf("models[%d] %q: default_max_output_tokens is required for a %s model",
 				i, m.Alias, LocalityCloud))
 		}
+		errs = append(errs, validateDefault(i, m, "temperature", m.DefaultTemperature, 0, 2)...)
+		errs = append(errs, validateDefault(i, m, "presence_penalty", m.DefaultPresencePenalty, -2, 2)...)
 		if m.Provider == ProviderAnthropic {
 			errs = append(errs, validateAnthropic(i, m)...)
 		} else if m.ReasoningEffort != "" && !slices.Contains(ReasoningEfforts, m.ReasoningEffort) {
@@ -229,6 +237,24 @@ func (c Catalog) validate() error {
 	errs = append(errs, c.validateFallbacks()...)
 	errs = append(errs, c.validateRules(seen)...)
 	return errors.Join(errs...)
+}
+
+// validateDefault checks the entry's default for an optional request field: the range of
+// the field in gateway.yaml, and that the model supports the field.
+func validateDefault(i int, m Entry, field string, value *float64, low, high float64) []error {
+	if value == nil {
+		return nil
+	}
+	var errs []error
+	if *value < low || *value > high {
+		errs = append(errs, fmt.Errorf("models[%d] %q: default_%s must be between %v and %v, got %v",
+			i, m.Alias, field, low, high, *value))
+	}
+	if !m.Supports(field) {
+		errs = append(errs, fmt.Errorf("models[%d] %q: default_%s needs the capability %q",
+			i, m.Alias, field, field))
+	}
+	return errs
 }
 
 // validateFallbacks checks that every fallback names another model entry.

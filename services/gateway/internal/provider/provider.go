@@ -40,7 +40,9 @@ type Message struct {
 
 // ChatRequest is a chat completion request after routing: Model is the provider's own
 // model name, not the public alias. Optional fields are nil (or empty) when the client
-// did not set them; adapters send only the fields that are set (ADR-013).
+// did not set them; adapters send only the fields that are set (ADR-013). Temperature and
+// PresencePenalty can also come from the catalog entry (Route.Entry.DefaultTemperature,
+// DefaultPresencePenalty), when the client did not set them.
 //
 // The attempt deadline is the deadline of the context passed with the request.
 type ChatRequest struct {

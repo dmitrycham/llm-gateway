@@ -88,7 +88,8 @@ paths:
         including fallbacks, that cannot honour the request's parameters as sent; it never
         changes a value silently. If no allowed provider can honour them, the request is
         `400 unsupported_parameter` before any provider call, and it is never stored as a
-        result. The per-provider mapping is in ADR-013.
+        result. A field that the request leaves out gets the default of the model that serves
+        the request, if the model has one. The per-provider mapping is in ADR-013.
 
         **Personal data (ADR-016).** When a request can reach a model that runs at a cloud
         provider, the application's `pii_mode` applies to message `content` and `name`;
@@ -1131,6 +1132,9 @@ components:
           type: number
           minimum: 0
           maximum: 2
+          description: |
+            When absent, the default of the model that serves the call applies, if the model
+            has one (ADR-013).
         client_metadata:
           $ref: '#/components/schemas/ClientMetadata'
 

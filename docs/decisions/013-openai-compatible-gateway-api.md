@@ -47,6 +47,17 @@ rewrites a value. If no allowed candidate is left, the answer is
 `400 unsupported_parameter` before any provider call and before any budget
 reservation, and it is never stored as a result (ADR-009).
 
+**A model may have defaults for fields the request leaves out (LGW-89).** A catalog entry
+can set `default_temperature` and `default_presence_penalty`, for a field that it declares
+as supported. A default fills only a missing (or `null`) field, so the rule above stays: a
+value of the request, also 0, is sent unchanged. It is applied to each candidate after
+routing, so it never removes a candidate, and a fallback does not inherit it. The reason is
+that a missing field does not mean a neutral value: the model file of an Ollama model has
+its own (for `qwen3.5:4b`, `temperature` 1 and `presence_penalty` 1.5), and nobody in this
+project chose them. The caller cannot send the value instead, because the same request can
+go to a Claude model, which has no such field. The embedded Ollama `default-chat` sets both
+to 0, for every caller.
+
 **Field mapping.** "Drop" means the candidate is removed when the field is set.
 
 | Request field | Claude API | OpenAI-compatible | Ollama |
