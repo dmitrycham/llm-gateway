@@ -473,7 +473,7 @@ async def test_after_a_second_version_is_active_only_its_chunks_are_found(
 
 FAR: Final = [0.0, 1.0, 0.0]
 CODE_TEXT: Final = "Error P-409: the drawer is open."
-# A `/` joins two words, so `search_codes` parses this chunk again instead of using `tsv`.
+# A `/` joins two words: `tsv` has each of them because migration 000006 puts a space there.
 JOINED_TEXT: Final = "Errors P-408/P-409: check the filter."
 
 
@@ -581,6 +581,10 @@ async def test_a_part_of_a_joined_word_finds_its_chunk(
             "P-409", "See https://example.com/errors/P-409 for help.", id="at-the-end-of-a-url"
         ),
         pytest.param("P-410", "errors p-409/p-410", id="in-lower-case"),
+        pytest.param(
+            "P-409/P-410", "Errors P-409/P-410: check the filter.", id="the-whole-joined-word"
+        ),
+        pytest.param("40-1187", "Order it at https://shop.example/p/40-1187", id="product-link"),
     ],
 )
 async def test_a_code_finds_a_chunk_that_joins_it_to_another_word(
@@ -593,7 +597,7 @@ async def test_a_code_finds_a_chunk_that_joins_it_to_another_word(
     assert [c.chunk_id for c in chunks] == target.chunk_ids
 
 
-# A joined chunk is parsed with the configuration of its query, so each one is checked. The
+# `tsv` has one expression for each configuration, so the spaces are checked in each one. The
 # product's default is `russian`.
 @pytest.mark.parametrize("fts_config", ["russian", "english", "simple"])
 async def test_a_joined_chunk_is_found_with_every_text_configuration(
@@ -647,7 +651,7 @@ async def test_a_whole_joined_code_finds_its_chunk(
     assert [c.chunk_id for c in chunks] == target.chunk_ids
 
 
-# Each chunk has a joined word and the number of the code, so it is parsed again.
+# Each chunk has a joined word and the number of the code: the spaces must not make the code.
 @pytest.mark.parametrize(
     "content",
     [
@@ -657,7 +661,7 @@ async def test_a_whole_joined_code_finds_its_chunk(
         pytest.param("Errors D-409/D-410.", id="another-letter"),
     ],
 )
-async def test_parsing_a_joined_chunk_again_does_not_find_another_code(
+async def test_splitting_a_joined_word_does_not_find_another_code(
     service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, content: str
 ) -> None:
     await one_chunk(seed, ws, profile_id, content)
@@ -852,7 +856,7 @@ async def test_neither_channel_finds_what_is_not_searchable(
 )
 @pytest.mark.parametrize(
     "content",
-    # The second one has numbers of the codes and joined words, so it is parsed again.
+    # The second one has numbers of the codes and words joined with `/` and `:`.
     [CODE_TEXT, "Codes P-1/x1, a:1&b2|c3, 4/409 and 9999/1a."],
     ids=["plain", "joined"],
 )

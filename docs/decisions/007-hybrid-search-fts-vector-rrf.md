@@ -35,8 +35,8 @@ Reciprocal Rank Fusion (RRF).
   ties). Exact search without an index is allowed for small data; the mode
   (`exact` / `ann`) is a profile setting.
 - **FTS channel.** `ai.chunks.tsv` is a generated column
-  `to_tsvector(fts_config, content)` with a GIN index. The query uses
-  `websearch_to_tsquery`, ranking uses `ts_rank_cd`, `top_k = 20`.
+  `to_tsvector(fts_config, translate(content, '/:', '  '))` with a GIN index. The query
+  uses `websearch_to_tsquery`, ranking uses `ts_rank_cd`, `top_k = 20`.
   `fts_config` comes from the document settings (default `russian`).
   - **Only codes are searched**, not the whole question. A code is a word with a digit
     that also has a letter or an inner `-`, `_`, `.`, `/` or `:`, or that has at least
@@ -52,15 +52,13 @@ Reciprocal Rank Fusion (RRF).
     quotes make a phrase, and the function never raises a syntax error. The query is built
     once for each language configuration, and each chunk is searched with the one that made
     its `tsv`.
-  - **Words joined with `/` or `:` in a chunk.** The parser of PostgreSQL can make one token
-    of them, so `tsv` can miss a code, such as the second one of `P-409/P-410`. When a chunk
-    has a joined word and a number of the codes, the query parses its text again, with spaces
-    instead of these signs. The query text gets the same spaces. All other chunks use `tsv`.
-    A search that uses the GIN index needs these spaces in `tsv` itself, so a migration.
+  - **`/` and `:` are spaces**, in `tsv` and in the query text. The parser of PostgreSQL can
+    make one token of words that these signs join, so without the spaces `tsv` can miss a
+    code, such as the second one of `P-409/P-410`. Both places must replace the same signs.
   - **The GIN index is not used** while the search is exact. `@@` is not leakproof, so
     under RLS (ADR-008) PostgreSQL checks the policy of a row first. The query reads the
-    chunks of the workspace, as the exact vector search does (about 2 ms for 5000 chunks
-    in the trial). The index stays.
+    chunks of the workspace, as the exact vector search does (about 10 ms for 5000 chunks
+    in the trial). The index stays, for a later search that can use it.
 - **Both channels** filter by `workspace_id`, the active embedding profile and the
   active versions of documents that are not deleted.
 - **Fusion.** Score of a fragment = `Σ 1 / (k + rank_i)` over both channels, `k = 60`.

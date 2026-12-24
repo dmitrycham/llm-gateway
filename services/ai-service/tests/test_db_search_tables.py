@@ -981,6 +981,37 @@ async def test_chunk_tsv_is_built_with_the_chunk_config(
         assert await cur.fetchall() == []
 
 
+@pytest.mark.parametrize("fts_config", ["russian", "english", "simple"])
+@pytest.mark.parametrize(
+    ("content", "code"),
+    [
+        pytest.param("Errors P-409/P-410: check the filter.", "P-409", id="before-the-slash"),
+        pytest.param("Errors P-409/P-410: check the filter.", "P-410", id="after-the-slash"),
+        pytest.param("The screen says error:P-409 then.", "P-409", id="after-the-colon"),
+        pytest.param("See https://shop.example/p/40-1187", "40-1187", id="end-of-a-link"),
+    ],
+)
+async def test_chunk_tsv_has_the_words_that_a_slash_or_a_colon_joins(
+    conn: Conn,
+    data: SearchData,
+    profile_id: int,
+    fts_config: str,
+    content: str,
+    code: str,
+) -> None:
+    tenant = await data.seed_tenant(profile_id, fts_config=fts_config, content=content)
+    # Quotes make a phrase query, as the search for codes does.
+    search = (
+        "SELECT id, content FROM ai.chunks"
+        " WHERE tsv @@ websearch_to_tsquery(fts_config::regconfig, %s)"
+    )
+
+    async with workspace_transaction(conn, tenant.workspace_id):
+        cur = await conn.execute(search, (f'"{code}"',))
+        # Only `tsv` has spaces instead of the signs: the stored text is unchanged.
+        assert await cur.fetchall() == [(tenant.chunk_id, content)]
+
+
 # --- Embeddings ------------------------------------------------------------------------
 
 
