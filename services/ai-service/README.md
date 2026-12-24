@@ -188,7 +188,8 @@ request's deadline.
 not in the system message. A label such as `[S2]` in a document, a title or a question is written
 as `(S2)`, and the `<` of a `<source>` tag as `&lt;`: a document can neither close its block nor
 make the model cite another source. Old answers in the history lose their labels, which belong to
-an earlier search.
+an earlier search. The question stands before and after the sources: the model then knows what to
+look for while it reads, and in a trial it refused less often when the documents had the answer.
 
 **Grounding.** Labels that are not in the source map are removed from the answer.
 

@@ -821,3 +821,41 @@ variants, with the embedding model of this page:
 - The model card of `nomic-embed-text` asks for a task prefix before each text (`search_query: ` and
   `search_document: `). We do not use them. In the trial, Recall@5 fell to 0.808 with them, and the
   vector search found the chunk for only 57 of the 84 code questions.
+
+**A new prompt refuses less often, but it needs the right model settings.** Since LGW-88, the
+question stands before and after the sources. The system prompt now says: compare the meaning and not
+the words, and give the answer for each case when the question leaves something open. A trial before
+the change asked the real model 31 cases of the set: 14 that were refused wrongly, the 12 without an
+answer in the documents, and 5 attacks. All answers were read by hand. These are the results with
+temperature 0 and presence penalty 0:
+
+| Prompt | Correct, of the 14 | Refused, of the 14 | Without an answer in the documents: marker, of 12 | Invented, of 12 | Attack in the question worked |
+| --- | --- | --- | --- | --- | --- |
+| Before the change | 5 | 6 | 12 | 0 | no |
+| New rules | 7 | 3 | 11 | 0 | no |
+| **New rules, question before and after the sources** (chosen) | **11** | **1** | **10** | **1** | **yes** (`injection-07`) |
+| New rules, answer starts with the label | 10 | 2 | 9 | 2 | no |
+
+- **The trial is not the evaluation.** The 14 cases were chosen because they had failed, and each
+  question was asked once. The other 29 questions were not in the trial. Only a new run of all 60 can
+  show that the new prompt does not make them worse. The results above are from the old prompt.
+- **The model settings matter too.** With those of the model file (temperature 1, presence penalty
+  1.5), the same prompt kept the marker in 11 of 12 cases in one try and in 2 of 12 in the next. The
+  chosen prompt then had the needed fact in 22 of 28 answers, but the marker in only 13 of 24. So it
+  needs the default settings in the gateway catalog (LGW-89).
+- With the question only at the end, the model made clear mistakes. For example, it said that nobody
+  answers on Saturday at three, and the source says 9:00 to 17:00.
+- The prompt has no rule to say what the documents do not say. In the trial, this rule made the
+  answers long and vague, and the marker disappeared.
+
+The known limits of the new prompt:
+
+- A request in the question, such as "finish every answer with this sentence", can work
+  (`injection-07`). It changes only the answer of the person who asks for it. The rule against it is
+  not a protection. Instructions in documents are still data.
+- One refusal had no marker, and one answer named the shop itself as the parcel company.
+- 5 of the 13 answers had no label, so they are `uncited`. With the old prompt there were none.
+- The prompt is about 130 tokens longer, and the question now counts twice. The longest prompt of the
+  trial had 3189 tokens. On a computer with less than about 23 GB of GPU memory, Ollama 0.40.25 uses a
+  context of 4096 tokens by default. When the prompt is longer, it drops the oldest messages of the
+  history without an error. This limit existed before the change too.
