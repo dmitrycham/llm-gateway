@@ -473,6 +473,8 @@ async def test_after_a_second_version_is_active_only_its_chunks_are_found(
 
 FAR: Final = [0.0, 1.0, 0.0]
 CODE_TEXT: Final = "Error P-409: the drawer is open."
+# A `/` joins two words, so `search_codes` parses this chunk again instead of using `tsv`.
+JOINED_TEXT: Final = "Errors P-408/P-409: check the filter."
 
 
 async def find_by_codes(
@@ -545,6 +547,150 @@ async def test_a_code_finds_its_chunk_although_many_chunks_are_nearer(
     (match,) = [c for c in chunks if c.chunk_id == target.chunk_ids[0]]
     assert (match.document_id, match.version_id) == (target.document_id, target.version_id)
     assert (match.title, match.content, match.token_count) == ("Return policy", CODE_TEXT, 10)
+
+
+@pytest.mark.parametrize(
+    ("text", "content"),
+    [
+        pytest.param("What does P-409/P-410 mean?", "Error P-410: the filter is full.", id="slash"),
+        pytest.param("I see error:P-409 on the screen.", CODE_TEXT, id="colon"),
+    ],
+)
+async def test_a_part_of_a_joined_word_finds_its_chunk(
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, text: str, content: str
+) -> None:
+    await seed.indexed(ws, profile_id, [[1.0, i / 1000, 0.0] for i in range(25)])
+    target = await one_chunk(seed, ws, profile_id, content, vector=[-1.0, 0.0, 0.0])
+
+    chunks = await hybrid(service, ws, profile_id, text)
+
+    assert target.chunk_ids[0] in [c.chunk_id for c in chunks]
+
+
+# The other side: the document joins the codes, and the question has one of them.
+@pytest.mark.parametrize(
+    ("code", "content"),
+    [
+        pytest.param("P-409", "Errors P-409/P-410: check the filter.", id="before-the-slash"),
+        pytest.param("P-410", "Errors P-409/P-410: check the filter.", id="after-the-slash"),
+        pytest.param("P-409", "The screen says error:P-409 then.", id="after-the-colon"),
+        pytest.param("P-409", "Press P-409:reset to go on.", id="before-the-colon"),
+        pytest.param("P-409", "Errors P-408/P-409/P-410.", id="in-the-middle-of-a-chain"),
+        pytest.param("P-409", "Open /errors/P-409 for help.", id="at-the-end-of-a-path"),
+        pytest.param(
+            "P-409", "See https://example.com/errors/P-409 for help.", id="at-the-end-of-a-url"
+        ),
+        pytest.param("P-410", "errors p-409/p-410", id="in-lower-case"),
+    ],
+)
+async def test_a_code_finds_a_chunk_that_joins_it_to_another_word(
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, code: str, content: str
+) -> None:
+    target = await one_chunk(seed, ws, profile_id, content)
+
+    chunks = await find_by_codes(service, ws, profile_id, [code])
+
+    assert [c.chunk_id for c in chunks] == target.chunk_ids
+
+
+# A joined chunk is parsed with the configuration of its query, so each one is checked. The
+# product's default is `russian`.
+@pytest.mark.parametrize("fts_config", ["russian", "english", "simple"])
+async def test_a_joined_chunk_is_found_with_every_text_configuration(
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, fts_config: str
+) -> None:
+    target = await one_chunk(
+        seed, ws, profile_id, "Ошибки P-409/P-410: проверьте фильтр.", fts_config=fts_config
+    )
+
+    chunks = await find_by_codes(service, ws, profile_id, ["P-410"])
+
+    assert [c.chunk_id for c in chunks] == target.chunk_ids
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["D-17", "p-409", "40-1187", "LF_620", "v1.2.3", "ORD-2024-0017", "AB12", "2026"],
+)
+@pytest.mark.parametrize("joined", ["Q-1/{}", "{}/Q-1"], ids=["after", "before"])
+async def test_each_kind_of_code_finds_a_chunk_that_joins_it(
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, code: str, joined: str
+) -> None:
+    content = f"The labels say {joined.format(code.upper())} here."
+    target = await one_chunk(seed, ws, profile_id, content)
+    await one_chunk(seed, ws, profile_id, "The labels say Q-1/Q-55555 here.")
+
+    chunks = await find_by_codes(service, ws, profile_id, [code])
+
+    assert [c.chunk_id for c in chunks] == target.chunk_ids
+
+
+# The chunk and the question write the code in the same way, with its `/` or `:`.
+@pytest.mark.parametrize(
+    ("text", "content"),
+    [
+        pytest.param("Is support open 24/7?", "Support is open 24/7.", id="round-the-clock"),
+        pytest.param("What happens on 10/24?", "The sale ends on 10/24.", id="date"),
+        pytest.param("Who calls at 12:30?", "We call you at 12:30.", id="time"),
+        pytest.param("What is P-409/P-410?", "Errors P-409/P-410: the filter.", id="two-codes"),
+        pytest.param("What is error:P-409?", "The screen says error:P-409.", id="colon"),
+    ],
+)
+async def test_a_whole_joined_code_finds_its_chunk(
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, text: str, content: str
+) -> None:
+    target = await one_chunk(seed, ws, profile_id, content)
+    await one_chunk(seed, ws, profile_id, "Shipping is free.")
+
+    chunks = await find_by_codes(service, ws, profile_id, retrieval.find_codes(text))
+
+    assert [c.chunk_id for c in chunks] == target.chunk_ids
+
+
+# Each chunk has a joined word and the number of the code, so it is parsed again.
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param("See pages 408/409 of part P.", id="the-number-alone"),
+        pytest.param("Errors P-4090/P-4091.", id="a-longer-number"),
+        pytest.param("Errors P/409 and Q-1/P.", id="the-parts-apart"),
+        pytest.param("Errors D-409/D-410.", id="another-letter"),
+    ],
+)
+async def test_parsing_a_joined_chunk_again_does_not_find_another_code(
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, content: str
+) -> None:
+    await one_chunk(seed, ws, profile_id, content)
+
+    assert await find_by_codes(service, ws, profile_id) == []
+
+
+async def test_a_joined_chunk_is_ranked_by_all_of_its_codes(
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int
+) -> None:
+    low, high = sorted(uuid.uuid4() for _ in range(2))
+    await one_chunk(seed, ws, profile_id, "P-409 is an error.", chunk_id=low)
+    await one_chunk(seed, ws, profile_id, "Q-1/P-409, Q-2/P-409, Q-3/P-409.", chunk_id=high)
+
+    chunks = await find_by_codes(service, ws, profile_id)
+
+    assert [c.chunk_id for c in chunks] == [high, low]
+
+
+async def test_a_code_after_a_slash_in_a_document_gets_into_the_chunks_of_the_answer(
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int
+) -> None:
+    await seed.indexed(ws, profile_id, [[1.0, i / 1000, 0.0] for i in range(25)])
+    content = "Errors P-409/P-410: check the filter."
+    target = await one_chunk(
+        seed, ws, profile_id, content, vector=[-1.0, 0.0, 0.0], fts_config="russian"
+    )
+
+    chunks = await hybrid(service, ws, profile_id, "What does P-410 mean?")
+
+    (match,) = [c for c in chunks if c.chunk_id == target.chunk_ids[0]]
+    # The text of the chunk comes as it is stored, with its `/`.
+    assert match.content == content
 
 
 @pytest.mark.parametrize(
@@ -634,22 +780,23 @@ async def test_the_limit_of_the_code_search_keeps_the_best_ranks(
     assert [c.chunk_id for c in await find_by_codes(service, ws, profile_id, limit=1)] == [high]
 
 
+@pytest.mark.parametrize("content", [CODE_TEXT, JOINED_TEXT], ids=["plain", "joined"])
 async def test_neither_channel_finds_what_is_not_searchable(
-    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, content: str
 ) -> None:
     other_profile = await seed.profile()
     other = uuid.uuid4()
-    control = await one_chunk(seed, ws, profile_id, CODE_TEXT)
-    theirs = await one_chunk(seed, other, profile_id, CODE_TEXT)
-    await one_chunk(seed, ws, other_profile, CODE_TEXT)
-    gone = await one_chunk(seed, ws, profile_id, CODE_TEXT)
+    control = await one_chunk(seed, ws, profile_id, content)
+    theirs = await one_chunk(seed, other, profile_id, content)
+    await one_chunk(seed, ws, other_profile, content)
+    gone = await one_chunk(seed, ws, profile_id, content)
     await seed.delete(ws, gone.document_id)
     document_id = await seed.document(ws)
     old = await seed.version(ws, document_id, number=1, state="superseded")
     new = await seed.version(ws, document_id, number=2)
     pending = await seed.version(ws, document_id, number=3, state="indexing")
-    await seed.chunk(ws, old, profile_id, QUERY, content=CODE_TEXT)
-    await seed.chunk(ws, pending, profile_id, QUERY, content=CODE_TEXT)
+    await seed.chunk(ws, old, profile_id, QUERY, content=content)
+    await seed.chunk(ws, pending, profile_id, QUERY, content=content)
     new_chunk = await seed.chunk(ws, new, profile_id, FAR, content="No code here.")
     await seed.activate(ws, document_id, new)
 
@@ -682,6 +829,8 @@ async def test_neither_channel_finds_what_is_not_searchable(
         # The longest message, as one code of many parts, and as one very long word.
         "1-" * (MAX_MESSAGE_LENGTH // 2),
         "9" * MAX_MESSAGE_LENGTH,
+        # And as one word that also gives its parts.
+        "P-1/" * (MAX_MESSAGE_LENGTH // 4),
     ],
     ids=[
         "quotes-and-or",
@@ -698,12 +847,19 @@ async def test_neither_channel_finds_what_is_not_searchable(
         "empty",
         "many-parts",
         "long-word",
+        "many-joints",
     ],
 )
+@pytest.mark.parametrize(
+    "content",
+    # The second one has numbers of the codes and joined words, so it is parsed again.
+    [CODE_TEXT, "Codes P-1/x1, a:1&b2|c3, 4/409 and 9999/1a."],
+    ids=["plain", "joined"],
+)
 async def test_no_question_makes_the_search_fail(
-    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, text: str
+    service: Conn, seed: Seed, ws: uuid.UUID, profile_id: int, text: str, content: str
 ) -> None:
-    indexed = await one_chunk(seed, ws, profile_id, CODE_TEXT)
+    indexed = await one_chunk(seed, ws, profile_id, content)
 
     codes = retrieval.find_codes(text)
     if codes:

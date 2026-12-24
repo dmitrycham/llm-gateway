@@ -27,6 +27,8 @@ MAX_CODES: Final = 20
 # puts it in quotes.
 _WORD: Final = re.compile(r"[^\W_]++(?:[-_./:][^\W_]++)*+")
 _DIGIT: Final = re.compile(r"\d")
+# The separators that also stand between two codes, or between a word and a code.
+_JOINT: Final = re.compile(r"[/:]")
 # A shorter plain number ("60 days", "£75") is in too many chunks to find the right one.
 _MIN_NUMBER_LENGTH: Final = 4
 
@@ -34,11 +36,20 @@ _MIN_NUMBER_LENGTH: Final = 4
 def find_codes(text: str) -> list[str]:
     """Return the codes of ``text``: words with a digit, such as ``P-409``, ``AB12`` or ``2026``.
 
-    A number without a letter or a separator needs four digits. Each code comes once, the last
-    one of the text first, and at most ``MAX_CODES``: the new question is at the end of the text,
-    so its codes win over those of the previous one.
+    A number without a letter or a separator needs four digits. A code with ``/`` or ``:`` inside
+    also gives its parts that are codes themselves: ``P-409/P-410`` gives ``P-409`` and ``P-410``
+    too, and ``error:P-409`` gives ``P-409`` too. ``24/7`` stays one code.
+
+    Each code comes once, the last one of the text first, and at most ``MAX_CODES``: the new
+    question is at the end of the text, so its codes win over those of the previous one. A whole
+    word comes before its parts, so the limit never drops it in favour of them.
     """
-    codes = [word for word in _WORD.findall(text) if _is_code(word)]
+    codes: list[str] = []
+    for word in _WORD.findall(text):
+        if _is_code(word):
+            # Without a joint, the only part is the word itself: one more duplicate to remove.
+            codes.extend(part for part in _JOINT.split(word) if _is_code(part))
+            codes.append(word)
     return list(dict.fromkeys(reversed(codes)))[:MAX_CODES]
 
 

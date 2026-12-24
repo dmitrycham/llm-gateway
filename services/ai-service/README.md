@@ -164,7 +164,10 @@ with citations. Besides the usual headers it needs `X-Idempotency-Key-Hash` and
    - **Full text:** the chunks that have a code of the embedded text. It runs only when there is
      one. A code is a word with a digit that also has a letter or an inner `-`, `_`, `.`, `/` or
      `:`, or that has at least four characters: `D-17`, `40-1187`, `v1.2` and `2026`, but not `60`
-     or `£75`.
+     or `£75`. When a code has `/` or `:` inside, the parts between these signs that are codes
+     themselves are searched too: `P-409/P-410` also as `P-409` and as `P-410`, and `error:P-409`
+     also as `P-409`. `24/7`, `12:30` and `10/24` stay one code. A code that a chunk joins to
+     another word with `/` or `:` is found too.
 
    With a code, each channel gives up to 20 chunks, and Reciprocal Rank Fusion (RRF) merges them:
    the score of a chunk is the sum of `1 / (60 + rank)` over the channels that have it. Both
@@ -231,6 +234,8 @@ of the calls that this request made: zero after a lookup hit. Both count the cac
 
 - Only codes are searched as text, so a question for an exact name or a rare word without a digit
   can miss its document. A code without its hyphen (`P409` for `P-409`) can miss it too.
+- With `AI_SERVICE_CONTEXT_TOP_N=1`, the full-text channel cannot add a chunk that only it found: of
+  equal scores, the nearest chunk by vector comes first. It needs at least 2.
 - No relevance threshold: the nearest chunks go to the model even when they are far away, and the
   model decides whether they are enough.
 - A follow-up is searched with the previous question only. There is no `condense` call yet, and

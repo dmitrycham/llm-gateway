@@ -4,6 +4,7 @@
 and also filter by ``workspace_id``: RLS is the safety net, not the filter (ADR-008).
 """
 
+import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -39,6 +40,12 @@ LIMIT %(limit)s
 # must be added here too, or its chunks are never found. Each chunk is searched with the
 # configuration that made its `tsv`.
 #
+# The parser of PostgreSQL can make one token of words that `/` joins, as in a file path:
+# `P-409/P-410` can end with the token `/P-410`, so `tsv` does not have the second code. A chunk
+# with a joined word and a number of the codes is parsed again, with spaces instead of `/` and
+# `:`, and the query text gets the same spaces. The number keeps this to a few chunks, because
+# parsing is slow. All other chunks use `tsv`.
+#
 # MATERIALIZED builds the three queries once. Without it, PostgreSQL moves the function into the
 # join and parses the text again for every chunk.
 #
@@ -49,13 +56,23 @@ LIMIT %(limit)s
 # policy of a row first. The query reads the chunks of the workspace, as the exact search above.
 _SEARCH_CODES: Final = """
 WITH queries AS MATERIALIZED (
-    SELECT config, websearch_to_tsquery(('pg_catalog.' || config)::regconfig, %(codes)s) AS query
+    SELECT config, ('pg_catalog.' || config)::regconfig AS parser_config,
+           websearch_to_tsquery(
+               ('pg_catalog.' || config)::regconfig, translate(%(codes)s, '/:', '  ')
+           ) AS query
     FROM unnest(ARRAY['russian', 'english', 'simple']) AS config
 )
 SELECT d.id AS document_id, d.active_version_id AS version_id, c.id AS chunk_id,
        d.title, c.content, c.token_count
 FROM queries q
-JOIN ai.chunks c ON c.fts_config = q.config AND c.tsv @@ q.query
+JOIN ai.chunks c ON c.fts_config = q.config
+CROSS JOIN LATERAL (
+    SELECT CASE
+        WHEN c.content LIKE ANY (%(numbers)s::text[]) AND c.content ~ '[/:][^[:space:]]'
+        THEN to_tsvector(q.parser_config, translate(c.content, '/:', '  '))
+        ELSE c.tsv
+    END AS tsv
+) words
 JOIN ai.documents d
   ON d.active_version_id = c.version_id AND d.workspace_id = c.workspace_id
 JOIN ai.chunk_embeddings e
@@ -63,9 +80,12 @@ JOIN ai.chunk_embeddings e
 WHERE d.workspace_id = %(workspace_id)s AND d.deleted_at IS NULL
   AND c.workspace_id = %(workspace_id)s
   AND e.workspace_id = %(workspace_id)s AND e.profile_id = %(profile_id)s
-ORDER BY ts_rank_cd(c.tsv, q.query) DESC, c.id
+  AND words.tsv @@ q.query
+ORDER BY ts_rank_cd(words.tsv, q.query) DESC, c.id
 LIMIT %(limit)s
 """
+
+_NUMBER: Final = re.compile(r"\d+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,8 +133,15 @@ async def search_codes(
         # Quotes make a phrase: the parts of `P-409` must be next to each other. This syntax
         # never raises an error, whatever the text is.
         "codes": " or ".join(f'"{code}"' for code in codes),
+        # LIKE patterns. A chunk with a code has its longest number too, whatever the case of the
+        # letters is. Digits need no escape.
+        "numbers": [f"%{_longest_number(code)}%" for code in codes],
         "limit": limit,
     }
     async with conn.cursor(row_factory=class_row(FoundChunk)) as cur:
         await cur.execute(_SEARCH_CODES, parameters)
         return await cur.fetchall()
+
+
+def _longest_number(code: str) -> str:
+    return max(_NUMBER.findall(code), key=len, default="")

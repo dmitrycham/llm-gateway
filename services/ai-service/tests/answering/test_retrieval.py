@@ -91,6 +91,53 @@ def test_the_rule_for_a_code(text: str, codes: list[str]) -> None:
     assert find_codes(text) == codes
 
 
+@pytest.mark.parametrize(
+    ("text", "codes"),
+    [
+        # The whole word first, then its parts, the last one first.
+        ("P-409/P-410", ["P-409/P-410", "P-410", "P-409"]),
+        ("error:P-409", ["error:P-409", "P-409"]),
+        ("code:P-409/D-17", ["code:P-409/D-17", "D-17", "P-409"]),
+        # Only the parts that are codes themselves.
+        ("P-409/410", ["P-409/410", "P-409"]),
+        ("2024/12", ["2024/12", "2024"]),
+        ("P-409/often", ["P-409/often", "P-409"]),
+        ("example.com/p/AB12", ["example.com/p/AB12", "AB12"]),
+        # No part is a code: the word stays one code, or none.
+        ("24/7", ["24/7"]),
+        ("10/24/26", ["10/24/26"]),
+        ("and/or", []),
+        # Only `/` and `:` split a word.
+        ("AB12-CD34_EF56.GH78", ["AB12-CD34_EF56.GH78"]),
+        # A separator at the end of a word, or two together, are not inside a word.
+        ("/P-409:", ["P-409"]),
+        ("P-409//P-410", ["P-410", "P-409"]),
+    ],
+)
+def test_the_parts_of_a_joined_word_are_codes_too(text: str, codes: list[str]) -> None:
+    assert find_codes(text) == codes
+
+
+@pytest.mark.parametrize(
+    ("text", "codes"),
+    [
+        ("P-409/P-409", ["P-409/P-409", "P-409"]),
+        ("P-409, then error:P-409", ["error:P-409", "P-409"]),
+        ("error:P-409, then P-409", ["P-409", "error:P-409"]),
+        ("P-1/P-2 P-3/P-4", ["P-3/P-4", "P-4", "P-3", "P-1/P-2", "P-2", "P-1"]),
+    ],
+)
+def test_a_part_comes_once_like_any_other_code(text: str, codes: list[str]) -> None:
+    assert find_codes(text) == codes
+
+
+def test_the_limit_never_drops_a_long_joined_word_in_favour_of_its_parts() -> None:
+    parts = [f"E-{i}" for i in range(25)]
+    word = "/".join(parts)
+
+    assert find_codes(word) == [word, *reversed(parts)][: retrieval.MAX_CODES]
+
+
 def test_each_code_comes_once_and_the_last_one_first() -> None:
     assert find_codes("P-409 then D-17, again P-409") == ["P-409", "D-17"]
     assert find_codes("What does D-17 mean?\nAnd P-409?") == ["P-409", "D-17"]
@@ -127,6 +174,9 @@ def test_no_code_holds_a_quote_or_a_space() -> None:
         "a" * 1_000_000,
         "-" * 1_000_000,
         "1--" * 300_000,
+        "P-1/" * 250_000,
+        "1:" * 500_000,
+        "/".join(f"E-{i}" for i in range(100_000)),
     ],
     ids=[
         "letter-dashes",
@@ -136,6 +186,9 @@ def test_no_code_holds_a_quote_or_a_space() -> None:
         "letters",
         "dashes",
         "double-dashes",
+        "joined-codes",
+        "joined-numbers",
+        "many-distinct-parts",
     ],
 )
 def test_the_codes_of_a_long_text_are_found_in_linear_time(text: str) -> None:
@@ -266,6 +319,23 @@ async def test_a_candidate_beyond_the_limit_can_win_by_being_in_both_channels(
     chunks = await run_search("P-409", limit=3)
 
     assert numbers_of(chunks) == [20, 1, 2]
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [
+        # The known limit of the README: the two first chunks tie, and the vector one wins.
+        pytest.param(1, [1], id="one-chunk-is-the-vector-one"),
+        pytest.param(2, [1, 99], id="two-chunks-have-the-text-match"),
+    ],
+)
+async def test_a_chunk_of_the_text_channel_alone_needs_a_limit_of_two(
+    channels: Channels, limit: int, expected: list[int]
+) -> None:
+    channels.nearest = channel(1, 2, 3)
+    channels.matched = channel(99)
+
+    assert numbers_of(await run_search("P-409", limit=limit)) == expected
 
 
 async def test_a_code_without_a_match_gives_the_vector_order(channels: Channels) -> None:

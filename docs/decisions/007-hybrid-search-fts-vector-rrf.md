@@ -40,15 +40,23 @@ Reciprocal Rank Fusion (RRF).
   `fts_config` comes from the document settings (default `russian`).
   - **Only codes are searched**, not the whole question. A code is a word with a digit
     that also has a letter or an inner `-`, `_`, `.`, `/` or `:`, or that has at least
-    four characters: `D-17`, `40-1187`, `v1.2` and `2026`, but not `60` or `£75`. A
-    question without a code uses the vector channel alone. In a trial (LGW-86), Recall@5 /
-    @10 of the 33 cases of the evaluation set stayed at 0.864 / 0.939, the values of the
-    vector channel. For all of 84 questions about the 28 codes of the documents, the chunk
-    was in the first six; with the vector channel alone, for 50.
+    four characters: `D-17`, `40-1187`, `v1.2` and `2026`, but not `60` or `£75`. When a
+    code has `/` or `:` inside, the parts between these signs that are codes themselves
+    are searched too: `P-409/P-410` also as `P-409` and as `P-410`, and `error:P-409` also
+    as `P-409`. `24/7`, `12:30` and `10/24` stay one code. A question without a code uses
+    the vector channel alone. In a trial (LGW-86), Recall@5 / @10 of the 33 cases of the
+    evaluation set stayed at 0.864 / 0.939, the values of the vector channel. For all of 84
+    questions about the 28 codes of the documents, the chunk was in the first six; with the
+    vector channel alone, for 50.
   - **The query** has each code in quotes and `or` between them: `"D-17" or "P-409"`. The
     quotes make a phrase, and the function never raises a syntax error. The query is built
     once for each language configuration, and each chunk is searched with the one that made
     its `tsv`.
+  - **Words joined with `/` or `:` in a chunk.** The parser of PostgreSQL can make one token
+    of them, so `tsv` can miss a code, such as the second one of `P-409/P-410`. When a chunk
+    has a joined word and a number of the codes, the query parses its text again, with spaces
+    instead of these signs. The query text gets the same spaces. All other chunks use `tsv`.
+    A search that uses the GIN index needs these spaces in `tsv` itself, so a migration.
   - **The GIN index is not used** while the search is exact. `@@` is not leakproof, so
     under RLS (ADR-008) PostgreSQL checks the policy of a row first. The query reads the
     chunks of the workspace, as the exact vector search does (about 2 ms for 5000 chunks
