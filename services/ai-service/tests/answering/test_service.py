@@ -425,7 +425,9 @@ async def test_generate_is_called_with_no_chunks_too(env: Env, call_context: Cal
     answer = await service(env).answer(question(call_context))
 
     chat = env.gateway.requests_of(ChatRequest)[0]
-    assert chat.messages[-1].content == f"Sources: none\n\nQuestion: {MESSAGE}"
+    assert chat.messages[-1].content == (
+        f"Question: {MESSAGE}\n\nSources: none\n\nQuestion: {MESSAGE}"
+    )
     assert chat.client_metadata == {"sources": {}}
     assert answer.sources == 0
     # The fake model writes [S1], which is not in the map: no citation is made from it.
