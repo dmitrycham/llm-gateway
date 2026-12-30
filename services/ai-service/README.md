@@ -198,7 +198,7 @@ of 41 answers had no label without the examples, and 0 of 41 with them. All 12 q
 answer in the documents kept the marker, and 44 answers were correct instead of 45. The example is
 about a desk that no document has, so a copy of it is easy to see. Known limits: the answers are a
 little shorter, one question that the sources answer is now refused (`injection-07`), the prompt is 53
-tokens longer (longest in the trial: 3242), and the examples and the trial are in English only. The
+tokens longer (longest with the examples: 3242), and the examples and the trial are in English only. The
 trial is described in [`docs/rag-evaluation.md`](../../docs/rag-evaluation.md).
 
 **Grounding.** Labels that are not in the source map are removed from the answer.
