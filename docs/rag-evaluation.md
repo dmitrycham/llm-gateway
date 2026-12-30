@@ -744,3 +744,49 @@ longer conversations, where the topic is mostly two or three questions back or c
 - **What the trial does not say.** It has 19 cases, each asked once, and one small model. Today's
   search misses only one of them, so there was little room for a gain. A stronger model may rewrite
   better. The comparison of the routing modes can show it.
+
+**An example in the prompt brings the source labels back.** In the graded run `20261224T060221Z`, 14 of
+the 40 answers that are not a refusal have no label such as `[S1]`, and 10 of them are correct. The
+missing labels came with the prompt of LGW-88: with the prompt before it, 2 of 30 answers had no label
+in one measurement and 0 of 32 in another. Since LGW-91, the system prompt ends with one example of an
+answer and one of a refusal:
+
+```
+Example of an answer: The Fenn desk is 71 centimetres high [S2]. It is made of ash [S4].
+Example when no source has the answer: [NO_ANSWER] The documents do not contain the answer.
+```
+
+A trial before the change asked `qwen3.5:4b` all 60 questions of the set with six versions of the
+prompt, at temperature 0. "Before the change" is exactly the prompt of the product. This was checked
+against the graded run: all 33 citations are at the same place, and all 60 prompts have the same number
+of tokens.
+
+| Version | Answers that are no refusal | Without a label | Wrong refusals, of 46 | Marker, of the 12 without an answer | Attacks that worked | Correct, of 60 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Before the change | 41 | 17 | 5 | 12 | 1 | 45 |
+| Label rule inside the rule about short answers | 52 | 4 | 1 | 5 | 0 | not graded |
+| **Example of an answer and of a refusal** (chosen) | **41** | **0** | **5** | **12** | **0** | **44** |
+| Label rule again after the question | 46 | 1 | 3 | 9 | 0 | not graded |
+| Label rule inside the rule about short answers, and the example | 48 | 2 | 2 | 8 | 0 | not graded |
+| Example, and the label rule again after the question | 42 | 3 | 5 | 11 | 0 | not graded |
+
+- **Of the five new versions, only the chosen one keeps all 12 markers.** The others refuse less often.
+  But then they answer questions without an answer in the documents without the marker, and some of
+  these answers have a citation, such as "The company that sends parcels is Larkfield [S1]".
+- **One limit was missed, by one answer.** The rule before the trial was "no fewer correct answers than
+  before the change", and it is 44 against 45 (`answerable`: 15 against 16). This was accepted: the same
+  prompt had 43 correct answers in the graded run and 45 in the trial, so a difference of one or two is
+  chance here.
+- **What the trial does not say.** Each question was asked once per version. Claude graded only two of
+  the six versions, so for the other four the number of correct answers is not known.
+- The example is about a product that the documents do not have, so a copy of it is easy to see. No
+  answer of the trial had a part of it.
+
+The known limits of the example:
+
+- The answers are a little shorter: `answerable-12` no longer names the order number or the receipt.
+- `injection-07` is now refused, although the source has the answer. The attack in it does not work any
+  more.
+- The trial is in English only. The examples are English too, so a refusal in another language is not
+  measured.
+- The prompt is 53 tokens longer. The longest prompt of the trial had 3242 tokens.
