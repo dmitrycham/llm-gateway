@@ -648,8 +648,9 @@ one has none (`ambiguous-07`). `answerable-24` ends with the marker and still co
 - In `answerable-07`, `answerable-16` and `answerable-17` the customer uses other words than the
   document: "light" and "lamp", "regular customer" and "Circle", "machine" and "carpet cleaner". So
   full-text search alone may not find these sources either.
-- Full-text search with RRF is done (LGW-86, at the end of this page). The next tickets measure
-  `condense` for follow-ups and the relevance threshold against this baseline.
+- Full-text search with RRF is done (LGW-86, at the end of this page). The rewriting of follow-ups was
+  measured and not built (LGW-87, also at the end of this page). The relevance threshold comes next
+  (LGW-90).
 - Since LGW-85, ai-service recognises the 12 answers with a visible marker as refusals: it accepts other
   spellings in brackets, and a marker at the start of a later line. The numbers above are from the run
   before this change. It changes the grounding, not the number of correct answers.
@@ -716,3 +717,30 @@ The known limits of the new prompt:
   trial had 3189 tokens. On a computer with less than about 23 GB of GPU memory, Ollama 0.40.25 uses a
   context of 4096 tokens by default. When the prompt is longer, it drops the oldest messages of the
   history without an error. This limit existed before the change too.
+
+**Rewriting follow-up questions does not help the search.** A follow-up such as "And what about
+Norway?" often does not name its topic. Today ai-service searches with the previous question and the
+new one together. The other way is to let the chat model rewrite the follow-up into a question that
+stands alone (`condense`). A trial before the change (LGW-87) compared both, with `qwen3.5:4b`,
+temperature 0 and the recorded vectors of this page. It used the 8 follow-ups of the set and 11
+longer conversations, where the topic is mostly two or three questions back or changes:
+
+| Text for the search | 8 follow-ups: source in the first 5 | 11 longer conversations: source in the first 5 |
+| --- | --- | --- |
+| **Previous question and the new one** (today, stays) | **8** | **10** |
+| Rewrite, prompt with rules | 8 | 6 |
+| Rewrite and the new question, prompt with rules | 8 | 5 |
+| Rewrite, prompt with rules and two examples | 7 | 9 |
+| Rewrite and the new question, prompt with rules and two examples | 7 | 9 |
+
+- With rules alone, the model repeated most questions without their topic, such as "How many days
+  longer does that take?".
+- With examples it named the topic more often, and it found the one source that today's search misses
+  (rank 11 to 1). But it lost three others: `follow-up-01` went from rank 2 to 13, and two long
+  conversations from rank 4 to 15 and 16. For the set, Recall@5 of both groups would fall from 0.864
+  to 0.833.
+- The time is not the reason: a rewrite took 0.4 to 0.5 seconds (p50), and at most 0.7.
+- So `condense` is not built, and `condense_ms` stays 0.
+- **What the trial does not say.** It has 19 cases, each asked once, and one small model. Today's
+  search misses only one of them, so there was little room for a gain. A stronger model may rewrite
+  better. The comparison of the routing modes can show it.
