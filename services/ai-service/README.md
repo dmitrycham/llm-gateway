@@ -191,6 +191,16 @@ make the model cite another source. Old answers in the history lose their labels
 an earlier search. The question stands before and after the sources: the model then knows what to
 look for while it reads, and in a trial it refused less often when the documents had the answer.
 
+The system message ends with one example of an answer with labels and one of a refusal with the
+marker. Without them a small model often answers from the documents but writes no label, and the
+answer is then `uncited`. In a trial with all 60 questions of the evaluation set and `qwen3.5:4b`, 17
+of 41 answers had no label without the examples, and 0 of 41 with them. All 12 questions without an
+answer in the documents kept the marker, and 44 answers were correct instead of 45. The example is
+about a desk that no document has, so a copy of it is easy to see. Known limits: the answers are a
+little shorter, one question that the sources answer is now refused (`injection-07`), the prompt is 53
+tokens longer (longest with the examples: 3242), and the examples and the trial are in English only. The
+trial is described in [`docs/rag-evaluation.md`](../../docs/rag-evaluation.md).
+
 **Grounding.** Labels that are not in the source map are removed from the answer.
 
 | `grounding` | When |
