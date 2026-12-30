@@ -239,7 +239,9 @@ of the calls that this request made: zero after a lookup hit. Both count the cac
   equal scores, the nearest chunk by vector comes first. It needs at least 2.
 - No relevance threshold: the nearest chunks go to the model even when they are far away, and the
   model decides whether they are enough.
-- A follow-up is searched with the previous question only. There is no `condense` call yet, and
+- A follow-up is searched with the previous question and the new one, so a topic that is further back
+  can be missed. A rewrite by the chat model (`condense`) was tried and found fewer sources
+  ([`docs/rag-evaluation.md`](../../docs/rag-evaluation.md)), so there is no such call, and
   `condense_ms` is always 0.
 - An answer needs both the embedding model and a chat model.
 - An answer that was cut at `AI_SERVICE_ANSWER_MAX_OUTPUT_TOKENS` is visible only in the log
